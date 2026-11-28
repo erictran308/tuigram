@@ -1310,6 +1310,16 @@ pub struct ScrollAnchor {
     pub offset: usize,
 }
 
+/// Every message's lines as the last frame laid them out, and how many
+/// lines the pane holds. Written by the ui each frame; a wheel turn turns
+/// it into a new scroll position ([`OpenChat::scroll_lines`]).
+pub struct LineLayout {
+    /// (message id, first line, past the last), oldest to newest.
+    pub spans: Vec<(i64, usize, usize)>,
+    /// Lines the pane holds.
+    pub height: usize,
+}
+
 /// The loaded messages are one unbroken stretch of the history. It usually
 /// runs up to the newest message, but jumping to an old search match starts a
 /// new stretch around it, and scrolling down then loads the newer ones.
@@ -1325,6 +1335,9 @@ pub struct OpenChat {
     pub selected: Option<i64>,
     /// Scroll position from the last frame; the UI keeps it up to date.
     pub scroll: Option<ScrollAnchor>,
+    /// The last frame's layout of the history: where each message's lines
+    /// are, for the wheel to scroll by ([`OpenChat::scroll_lines`]).
+    pub layout: Option<LineLayout>,
     /// The `getChatHistory` request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
@@ -1396,6 +1409,7 @@ impl OpenChat {
             messages: BTreeMap::new(),
             selected: None,
             scroll: None,
+            layout: None,
             loading: None,
             all_loaded: false,
             at_newest: true,
@@ -1767,6 +1781,7 @@ impl OpenChat {
                 }
                 self.messages.clear();
                 self.scroll = None;
+                self.layout = None;
                 self.at_newest = false;
                 self.all_loaded = false;
                 self.messages.extend(messages);
@@ -2078,6 +2093,80 @@ impl OpenChat {
         // Landing on the newest message switches back to following.
         self.selected = (index != last || !self.at_newest).then(|| ids[index]);
         Some(index)
+    }
+
+    /// A wheel turn scrolls the view `delta` lines (negative = up, toward
+    /// older), the cursor moving only as much as it has to to stay on
+    /// screen, as `move_cursor` keeps it in view for the keys. Back at the
+    /// bottom with the newest loaded, the view follows new messages again.
+    /// Returns the position from the oldest message of the one at the top
+    /// of the view, so more history loads ahead of it.
+    pub fn scroll_lines(&mut self, delta: isize) -> Option<usize> {
+        let layout = self.layout.as_ref().filter(|l| l.height > 0)?;
+        let (spans, height) = (&layout.spans, layout.height);
+        let total = spans.last().map(|(_, _, end)| *end)?;
+        let max_top = total.saturating_sub(height);
+        // The top the last frame showed: the anchor it wrote. Without it,
+        // or with its message gone, the view is at the bottom.
+        let top = self
+            .scroll
+            .and_then(|anchor| {
+                spans
+                    .iter()
+                    .find(|(id, _, _)| *id == anchor.msg_id)
+                    .map(|(_, start, _)| start + anchor.offset)
+            })
+            .unwrap_or(max_top)
+            .min(max_top);
+        let top = top.saturating_add_signed(delta).min(max_top);
+        // The anchor keeps the view there while older messages load above.
+        let anchor_at = spans.iter().rposition(|(_, start, _)| *start <= top)?;
+        let (anchor_id, anchor_start, _) = spans[anchor_at];
+        self.scroll = Some(ScrollAnchor {
+            msg_id: anchor_id,
+            offset: top - anchor_start,
+        });
+        if top == max_top && self.at_newest {
+            // Landing at the bottom follows new messages again, as landing
+            // on the newest message does.
+            self.selected = None;
+        } else {
+            // Fully on screen, or part way down a bubble taller than the
+            // pane: the cursor stays. Else it goes to the nearest whole
+            // message in the direction scrolled, or to the one the window
+            // is inside of.
+            let whole = |(_, start, end): &(i64, usize, usize)| {
+                *start >= top && *end <= top + height
+            };
+            let through = |(_, start, end): &(i64, usize, usize)| {
+                end - start > height && *start < top && top + height <= *end
+            };
+            let keeps = self
+                .selected
+                .and_then(|id| spans.iter().find(|(m, _, _)| *m == id))
+                .is_some_and(|span| whole(span) || through(span));
+            if !keeps {
+                let mut whole = spans.iter().filter(|s| whole(s));
+                self.selected = if delta > 0 {
+                    whole.next()
+                } else {
+                    whole.next_back()
+                }
+                .map(|(id, _, _)| *id)
+                .or_else(|| {
+                    // Nothing is whole on screen: the window is inside one
+                    // message taller than the pane, or straddling two. Take
+                    // the one the scroll moves into: at the bottom edge
+                    // scrolling down, at the top scrolling up.
+                    let edge = if delta > 0 { top + height - 1 } else { top };
+                    spans
+                        .iter()
+                        .rposition(|(_, start, _)| *start <= edge)
+                        .map(|at| spans[at].0)
+                });
+            }
+        }
+        Some(anchor_at)
     }
 }
 
@@ -3595,5 +3684,99 @@ pub(crate) mod tests {
         assert_eq!(duration(5), "0:05");
         assert_eq!(duration(65), "1:05");
         assert_eq!(duration(3725), "1:02:05");
+    }
+
+    /// A layout where every loaded message is `lines` lines tall, in a
+    /// pane `height` lines high.
+    fn layout(open: &mut OpenChat, lines: usize, height: usize) {
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for &id in open.messages.keys() {
+            spans.push((id, start, start + lines));
+            start += lines;
+        }
+        open.layout = Some(LineLayout { spans, height });
+    }
+
+    #[test]
+    fn the_wheel_scrolls_lines_with_the_cursor_staying_on_screen() {
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(0..20));
+        // 20 messages of 3 lines each in a pane 10 lines high.
+        layout(&mut open, 3, 10);
+        // Following at the bottom: a turn up leaves following, and the
+        // cursor goes to the newest message still whole on screen.
+        assert!(open.selected.is_none());
+        assert_eq!(open.scroll_lines(-3), Some(15));
+        // 47 = 50 (the bottom) - 3: two lines into message 15 (45..48).
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((15, 2)));
+        // The window holds 47..57: messages 16, 17 and 18 whole; scrolling
+        // up, the cursor is on the lowest of them.
+        assert_eq!(open.selected, Some(18));
+
+        // Another turn: the cursor moves up only as much as it has to.
+        assert_eq!(open.scroll_lines(-3), Some(14));
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((14, 2)));
+        assert_eq!(open.selected, Some(17));
+
+        // Back down: the cursor stays while it's whole on screen, and at
+        // the bottom the view follows new messages again.
+        assert_eq!(open.scroll_lines(3), Some(15));
+        assert_eq!(open.selected, Some(17));
+        assert_eq!(open.scroll_lines(3), Some(16));
+        assert_eq!(open.selected, None, "follows new messages again");
+    }
+
+    #[test]
+    fn the_wheel_stops_at_the_top_and_the_bottom() {
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(0..20));
+        layout(&mut open, 3, 10);
+        // Up to the oldest message, then no further.
+        while open.scroll_lines(-3) != Some(0) {}
+        assert_eq!(open.scroll_lines(-3), Some(0));
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
+        assert_eq!(open.scroll_lines(-3), Some(0), "clamped at the top");
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
+
+        // Back at the bottom it follows again, and goes no further.
+        while open.selected.is_some() {
+            open.scroll_lines(3);
+        }
+        let bottom = open.scroll.map(|a| (a.msg_id, a.offset));
+        open.scroll_lines(3);
+        assert_eq!(
+            open.scroll.map(|a| (a.msg_id, a.offset)),
+            bottom,
+            "clamped at the bottom"
+        );
+        assert!(open.selected.is_none());
+    }
+
+    #[test]
+    fn the_wheel_scrolls_part_way_through_a_message_taller_than_the_pane() {
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(0..2));
+        // A message taller than the pane, and one after it.
+        open.layout = Some(LineLayout {
+            spans: vec![(0, 0, 30), (1, 30, 33)],
+            height: 10,
+        });
+        // The bottom, 23, is part way down the tall message: a turn up
+        // scrolls out of following, into it.
+        assert_eq!(open.scroll_lines(-3), Some(0));
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 20)));
+        assert_eq!(open.selected, Some(0));
+        // Up through it to its top.
+        assert_eq!(open.scroll_lines(-20), Some(0));
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
+        assert_eq!(open.selected, Some(0), "nothing older to move to");
+        // Back down through it…
+        assert_eq!(open.scroll_lines(20), Some(0));
+        assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 20)));
+        assert_eq!(open.selected, Some(0), "still inside it");
+        // …to following at the bottom.
+        assert_eq!(open.scroll_lines(3), Some(0));
+        assert_eq!(open.selected, None, "follows new messages again");
     }
 }

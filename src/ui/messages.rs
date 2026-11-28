@@ -20,8 +20,8 @@ use crate::chats::{Chats, Presence, Seen};
 use crate::images::Images;
 use crate::lang;
 use crate::messages::{
-    Card, Fetched, Format, ImageFile, Msg, OpenChat, Origin, Preview, Replied, ReplyTo, SPOILER,
-    ScrollAnchor, SendState, Sender, Styled,
+    Card, Fetched, Format, ImageFile, LineLayout, Msg, OpenChat, Origin, Preview, Replied, ReplyTo,
+    SPOILER, ScrollAnchor, SendState, Sender, Styled,
 };
 use crate::reactions::{self, Reaction};
 use crate::search;
@@ -335,6 +335,11 @@ pub fn draw(
     let photos = std::mem::take(&mut laid.photos);
     let visible = laid.lines(first, rows, block_gaps, colors);
     open.scroll = anchor;
+    // The wheel scrolls by this layout ([`OpenChat::scroll_lines`]).
+    open.layout = Some(LineLayout {
+        spans: placed.iter().map(|p| (p.id, p.start, p.end)).collect(),
+        height,
+    });
     if let Some(date) = date {
         let row = Rect { height: 1, ..body };
         frame.render_widget(Line::from(date).fg(colors.muted).centered(), row);
@@ -657,9 +662,14 @@ fn scroll_top(
         _ => max_top,
     };
     if let Some(sel) = selected {
-        if sel.start < top {
+        // Part way down a bubble taller than the pane under the cursor:
+        // only a wheel turn leaves the view there ([`OpenChat::scroll_lines`]).
+        let through = open.selected == Some(sel.id)
+            && sel.end - sel.start > height
+            && open.scroll.is_some_and(|a| a.msg_id == sel.id && a.offset > 0);
+        if sel.start < top && !through {
             top = sel.start;
-        } else if sel.end > top + height {
+        } else if sel.end > top + height && !through {
             // A bubble taller than the pane shows from its top.
             top = if sel.end - sel.start > height {
                 sel.start
@@ -3859,6 +3869,75 @@ mod tests {
                 .any(|r| r.contains("▌") && r.contains("message 0 ")),
             "cursor marks it"
         );
+    }
+
+    /// The first line of the history on screen, from the anchor and layout
+    /// the last render wrote.
+    fn top_of(open: &OpenChat) -> usize {
+        let layout = open.layout.as_ref().unwrap();
+        let max_top = (layout.spans.last().unwrap().2).saturating_sub(layout.height);
+        open.scroll.map_or(max_top, |anchor| {
+            let (_, start, _) = layout
+                .spans
+                .iter()
+                .find(|span| span.0 == anchor.msg_id)
+                .unwrap();
+            start + anchor.offset
+        })
+    }
+
+    #[test]
+    fn the_wheel_scrolls_lines_not_messages() {
+        let mut open = OpenChat::new(42);
+        for i in 0..40 {
+            open.messages.insert(
+                i,
+                msg(
+                    i % 2 == 0,
+                    1_790_000_000 + i as i32,
+                    &format!("message {i}"),
+                ),
+            );
+        }
+        let rows = render(&mut open, true);
+        assert!(rows.iter().any(|r| r.contains("message 39")));
+        let bottom = top_of(&open);
+        // A turn scrolls a few lines, not whole messages, out of following.
+        assert!(open.scroll_lines(-3).is_some());
+        assert_eq!(top_of(&open), bottom - 3);
+        assert!(open.selected.is_some(), "leaves following");
+        // The next frame keeps just that, instead of snapping back.
+        render(&mut open, true);
+        assert_eq!(top_of(&open), bottom - 3);
+        // Back at the bottom it follows again.
+        open.scroll_lines(3);
+        let rows = render(&mut open, true);
+        assert!(open.selected.is_none());
+        assert!(rows.iter().any(|r| r.contains("message 39")));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_part_way_through_a_tall_message() {
+        let mut open = OpenChat::new(42);
+        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        open.messages.insert(0, msg(false, 1_790_000_000, &text));
+        for i in 1..11i32 {
+            open.messages.insert(i as i64, msg(false, 1_790_000_000 + i, &format!("after {i}")));
+        }
+        open.selected = Some(0);
+        let rows = render(&mut open, true);
+        assert_eq!(top_of(&open), 0, "a tall bubble shows from its top");
+        assert!(rows.iter().any(|r| r.contains("line 0")));
+        // Part way down it: the frame keeps the offset instead of snapping
+        // back to the top of the bubble.
+        open.scroll_lines(3);
+        render(&mut open, true);
+        assert_eq!(top_of(&open), 3);
+        // And back up to its top.
+        open.scroll_lines(-3);
+        let rows = render(&mut open, true);
+        assert_eq!(top_of(&open), 0);
+        assert!(rows.iter().any(|r| r.contains("line 0")));
     }
     fn voice_message(outgoing: bool, caption: &str) -> Msg {
         Msg {

@@ -73,6 +73,8 @@ const MIN_LOADED: usize = 30;
 const LOAD_AHEAD: usize = 10;
 /// Rows moved by Ctrl-d / Ctrl-u.
 const HALF_PAGE: isize = 10;
+/// Lines a wheel tick scrolls the message history by.
+const WHEEL_LINES: isize = 3;
 /// How long to wait for TDLib to flush its database on quit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a toast stays up.
@@ -2687,12 +2689,14 @@ impl App {
         }
     }
 
-    /// The wheel over a pane moves its cursor, as `j` and `k` do.
+    /// The wheel over the chats or topics moves the cursor, as `j` and `k`
+    /// do. Over the messages it scrolls a few lines at a time instead, so a
+    /// long message isn't skipped whole ([`App::wheel_messages`]).
     fn mouse_scroll(&mut self, x: u16, y: u16, delta: isize) {
         match self.mouse.pane_at(x, y) {
             Some(crate::mouse::Pane::Chats) => self.move_chat_cursor(delta),
             Some(crate::mouse::Pane::Topics) => self.move_topic_cursor(delta),
-            Some(crate::mouse::Pane::Messages) => self.move_message_cursor(delta),
+            Some(crate::mouse::Pane::Messages) => self.wheel_messages(delta * WHEEL_LINES),
             None => {}
         }
     }
@@ -4301,6 +4305,7 @@ impl App {
         }
         open.messages.clear();
         open.scroll = None;
+        open.layout = None;
         open.at_newest = true;
         open.all_loaded = false;
         open.loading = None;
@@ -7415,6 +7420,27 @@ impl App {
         }
     }
 
+    /// A wheel turn over the history: scrolls `lines` lines, the cursor and
+    /// history loading following as after `j` and `k`
+    /// ([`OpenChat::scroll_lines`]).
+    fn wheel_messages(&mut self, lines: isize) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        // Moved by hand: no page loading later takes the cursor away.
+        open.unread_after = None;
+        let Some(index) = open.scroll_lines(lines) else {
+            return;
+        };
+        let len = open.messages.len();
+        if index < LOAD_AHEAD {
+            self.load_older_messages();
+        }
+        if index + LOAD_AHEAD >= len {
+            self.load_newer_messages();
+        }
+    }
+
     /// Moves the chat list cursor by `delta` rows, clamped to the list.
     fn move_chat_cursor(&mut self, delta: isize) {
         let ids = self.chats.ids();
@@ -8390,6 +8416,64 @@ mod tests {
         app.on_mouse(click(shortcuts_tab));
         assert_eq!(menu(&app).0, HelpTab::Shortcuts);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The first line of the history on screen, from the anchor and layout
+    /// the last frame wrote.
+    fn top_of(app: &App) -> usize {
+        let open = app.open.as_ref().unwrap();
+        let layout = open.layout.as_ref().unwrap();
+        let max_top = (layout.spans.last().unwrap().2).saturating_sub(layout.height);
+        open.scroll.map_or(max_top, |anchor| {
+            let (_, start, _) = layout
+                .spans
+                .iter()
+                .find(|span| span.0 == anchor.msg_id)
+                .unwrap();
+            start + anchor.offset
+        })
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_history_lines_at_a_time() {
+        let mut app = test_app("wheel");
+        // Drawn once, the mouse map and the layout the wheel uses are in place.
+        grid(&mut app, 100);
+        let history = app.mouse.history;
+        let cell = (history.x + 2, history.y + 2);
+        let bottom = top_of(&app);
+        assert!(bottom >= WHEEL_LINES as usize, "enough history to scroll");
+        // Over the history a tick scrolls lines, not whole messages, out of
+        // following.
+        app.on_mouse(mouse_at(MouseEventKind::ScrollUp, cell));
+        assert_eq!(top_of(&app), bottom - WHEEL_LINES as usize);
+        assert!(
+            app.open.as_ref().unwrap().selected.is_some(),
+            "leaves following"
+        );
+        // Back down to the bottom: following new messages again.
+        app.on_mouse(mouse_at(MouseEventKind::ScrollDown, cell));
+        assert_eq!(top_of(&app), bottom);
+        assert!(app.open.as_ref().unwrap().selected.is_none());
+
+        // Over the chat list it still moves the cursor chat by chat.
+        let ids = app.chats.ids();
+        let at = ids
+            .iter()
+            .position(|id| Some(*id) == app.selected)
+            .unwrap();
+        let next = ids[(at + 1).min(ids.len() - 1)];
+        let row = app
+            .mouse
+            .chat_rows
+            .iter()
+            .find(|(_, _, id)| *id == ids[at])
+            .map(|(from, _, _)| *from)
+            .unwrap();
+        let cell = (app.mouse.chats.x, row);
+        drop(ids);
+        app.on_mouse(mouse_at(MouseEventKind::ScrollDown, cell));
+        assert_eq!(app.selected, Some(next));
     }
 
     #[test]
