@@ -64,6 +64,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "end it" => "kết thúc",
         "use it" => "dùng",
         "connect directly" => "kết nối trực tiếp",
+        "mark it read" => "đánh dấu đã đọc",
         "Show what this chat is, and who's in it (also I)" => {
             "Xem thông tin cuộc trò chuyện này và ai ở trong đó (hoặc I)"
         }
@@ -184,6 +185,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Bạn sẽ không nhận được bài đăng của kênh nữa.",
         "Leave this group?" => "Rời nhóm này?",
         "Its messages stop coming to you." => "Bạn sẽ không nhận được tin nhắn của nhóm nữa.",
+        "A forum is read topic by topic, in its topics" => {
+            "Diễn đàn được đọc theo từng chủ đề, trong danh sách chủ đề của nó"
+        }
+        "Nothing unread in it" => "Không có gì chưa đọc trong đó",
+        "Its messages aren't loaded yet" => "Tin nhắn của nó chưa được tải",
+        "Mark all messages as read?" => "Đánh dấu tất cả tin nhắn là đã đọc?",
+        "Everything in it shows as read," => "Mọi thứ trong đó sẽ hiển thị là đã đọc,",
+        "on all your devices." => "trên tất cả thiết bị của bạn.",
+        "Its unread marker goes too." => "Dấu chưa đọc của nó cũng biến mất.",
         "Open a chat with someone to start a secret chat with them" => {
             "Hãy mở cuộc trò chuyện với một người để bắt đầu cuộc trò chuyện bí mật với họ"
         }
@@ -686,6 +696,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Archive the chat, or move it out of the archive" => {
             "Lưu trữ cuộc trò chuyện, hoặc đưa ra khỏi lưu trữ"
         }
+        "Mark the whole chat as read (asks first)" => {
+            "Đánh dấu toàn bộ cuộc trò chuyện là đã đọc (hỏi trước)"
+        }
         "Clear the filter" => "Xóa bộ lọc",
         "Forum topics" => "Chủ đề diễn đàn",
         "First / last topic" => "Chủ đề đầu / cuối",
@@ -693,6 +706,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Mở tin nhắn của chủ đề (Enter / h nếu danh sách ở bên phải)"
         }
         "Open the topic and write" => "Mở chủ đề và soạn tin",
+        "Mark the topic as read (asks first)" => "Đánh dấu chủ đề là đã đọc (hỏi trước)",
         "Resize the topics pane: h / l, = as at first" => {
             "Đổi cỡ khung chủ đề: h / l, = như ban đầu"
         }

@@ -55,8 +55,8 @@ pub struct Topic {
     /// What was left written in it.
     pub draft: Option<Draft>,
     /// The newest message that was sent (not one still on its way), to
-    /// tell when reading reached it.
-    newest: i64,
+    /// tell when reading reached it; 0 if it isn't known.
+    pub newest: i64,
     read_inbox: i64,
 }
 

@@ -49,7 +49,7 @@ pub struct Chat {
     pub marked_unread: bool,
     /// The id of the chat's newest message; 0 if it has none, or it isn't
     /// known.
-    last_message: i64,
+    pub last_message: i64,
     /// Where the chat is in each list it's in: the main list or the archive,
     /// and any of your folders.
     positions: HashMap<List, Position>,

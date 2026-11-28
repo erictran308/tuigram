@@ -68,6 +68,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "end it" => "завершить",
         "use it" => "использовать",
         "connect directly" => "подключиться напрямую",
+        "mark it read" => "отметить прочитанным",
         "Show what this chat is, and who's in it (also I)" => {
             "Показать, что это за чат и кто в нём (также I)"
         }
@@ -188,6 +189,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Его публикации перестанут к вам приходить.",
         "Leave this group?" => "Покинуть группу?",
         "Its messages stop coming to you." => "Её сообщения перестанут к вам приходить.",
+        "A forum is read topic by topic, in its topics" => {
+            "Форум читается по темам — из его списка тем"
+        }
+        "Nothing unread in it" => "В нём нет непрочитанного",
+        "Its messages aren't loaded yet" => "Его сообщения ещё не загружены",
+        "Mark all messages as read?" => "Отметить все сообщения прочитанными?",
+        "Everything in it shows as read," => "Всё в нём покажется прочитанным,",
+        "on all your devices." => "на всех ваших устройствах.",
+        "Its unread marker goes too." => "Метка «непрочитано» тоже снимется.",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
         }
@@ -736,6 +746,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Mute or unmute the chat" => "Выключить / включить уведомления чата",
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
+        "Mark the whole chat as read (asks first)" => {
+            "Отметить весь чат прочитанным (сначала спросит)"
+        }
         "Clear the filter" => "Сбросить фильтр",
         "Forum topics" => "Темы форума",
         "First / last topic" => "Первая / последняя тема",
@@ -743,6 +756,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открыть сообщения темы (Enter / h, если список справа)"
         }
         "Open the topic and write" => "Открыть тему и писать",
+        "Mark the topic as read (asks first)" => "Отметить тему прочитанной (сначала спросит)",
         "Resize the topics pane: h / l, = as at first" => "Ширина панели тем: h / l, = как было",
         "Back to the chat list (l with the list on the right)" => {
             "Назад к списку чатов (l, если список справа)"

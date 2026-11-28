@@ -83,6 +83,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
             ),
+            ("R", lang::key("Mark the whole chat as read (asks first)")),
             ("Esc", lang::key("Clear the filter")),
         ],
     ),
@@ -96,6 +97,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Open the topic's messages (Enter / h with the list on the right)"),
             ),
             ("i", lang::key("Open the topic and write")),
+            ("R", lang::key("Mark the topic as read (asks first)")),
             (
                 "Ctrl-r",
                 lang::key("Resize the topics pane: h / l, = as at first"),
