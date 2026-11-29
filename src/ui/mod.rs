@@ -663,6 +663,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
                 &names,
                 composer,
                 app.focus == Focus::Input && panel_rows == 0,
+                app.recording.as_ref().map(|r| r.duration()),
                 &mut app.images,
                 popup_over_chat,
                 colors,
@@ -2392,13 +2393,19 @@ fn draw_composer(
     names: &messages::Names,
     area: Rect,
     insert: bool,
+    recording: Option<std::time::Duration>,
     images: &mut Images,
     covered: bool,
     colors: &Colors,
 ) {
     // Text starts a column in, in line with the message bubbles above.
+    // While a voice message is recording, the frame says so in red.
     let mut block = bordered(colors)
-        .border_style(border(insert, colors))
+        .border_style(if recording.is_some() {
+            Style::new().fg(colors.warning)
+        } else {
+            border(insert, colors)
+        })
         .padding(Padding::horizontal(1));
     // Where it matters most what kind of chat it is: what you write goes
     // only to the other person's device, or into Telegram's cloud.
@@ -2436,6 +2443,18 @@ fn draw_composer(
     });
     frame.render_widget(&*composer, text);
     if !composer.is_empty() {
+        return;
+    }
+    // A recording's own line instead of the placeholder, where it's seen,
+    // not only in the status bar.
+    if let Some(length) = recording {
+        let length = crate::messages::duration(length.as_secs() as i32);
+        let line = lang::f(
+            "● Recording {length} · `V` stop · `Esc` cancel",
+            &[("length", &length)],
+        );
+        let warning = Style::new().fg(colors.warning);
+        frame.render_widget(Line::from(hint_spans(&line, warning, colors)), text);
         return;
     }
     let caption = !attachments.is_empty();
@@ -3618,6 +3637,7 @@ mod tests {
                     &names,
                     area,
                     true,
+                    None,
                     &mut no_images(),
                     false,
                     &colors,
@@ -3634,6 +3654,47 @@ mod tests {
             .find(|&x| buf[(x, 1)].symbol() == "▎")
             .unwrap();
         assert_eq!(buf[(bar, 1)].fg, colors.edit);
+    }
+
+    #[test]
+    fn a_voice_message_recording_takes_the_composer_over() {
+        let colors = Colors::default();
+        let chats = crate::chats::Chats::default();
+        let users = std::collections::HashMap::new();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        let mut composer = TextArea::default();
+        let mut terminal = Terminal::new(TestBackend::new(50, 3)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                draw_composer(
+                    f,
+                    &mut composer,
+                    false,
+                    None,
+                    &[],
+                    false,
+                    &names,
+                    area,
+                    false,
+                    Some(std::time::Duration::from_secs(65)),
+                    &mut no_images(),
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows = buffer_rows(buf);
+
+        assert!(rows[1].contains("● Recording 1:05"), "{}", rows[1]);
+        assert!(rows[1].contains("V stop"), "{}", rows[1]);
+        assert!(!rows[1].contains("Press `i`"), "no placeholder under it");
+        // The frame around it is the warning color, not the usual border.
+        assert_eq!(buf[(0, 1)].fg, colors.warning);
     }
 
     #[test]
@@ -3666,6 +3727,7 @@ mod tests {
                     &names,
                     area,
                     true,
+                    None,
                     &mut no_images(),
                     false,
                     &colors,
@@ -3746,6 +3808,7 @@ mod tests {
                         &names,
                         area,
                         true,
+                        None,
                         &mut images,
                         false,
                         &colors,
@@ -3858,6 +3921,7 @@ mod tests {
                         &names,
                         area,
                         true,
+                        None,
                         &mut images,
                         false,
                         &colors,
