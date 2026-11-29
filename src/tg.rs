@@ -1808,6 +1808,37 @@ impl Tg {
         ));
     }
 
+    /// Sends a poll: its question and answers plain, `anonymous` or with
+    /// the voters shown, taking one answer or, with `several`, more.
+    /// TDLib first reports it with a temporary id (`updateNewMessage`),
+    /// then `updateMessageSendSucceeded` or `…Failed`.
+    pub fn send_poll(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        question: String,
+        answers: Vec<String>,
+        anonymous: bool,
+        several: bool,
+    ) {
+        let content = enums::InputMessageContent::InputMessagePoll(types::InputMessagePoll {
+            question: plain(question),
+            options: answers.into_iter().map(plain).collect(),
+            is_anonymous: anonymous,
+            r#type: enums::PollType::Regular(types::PollTypeRegular {
+                allow_multiple_answers: several,
+            }),
+        });
+        self.spawn(functions::send_message(
+            chat_id,
+            forum_topic(topic),
+            None,
+            None,
+            content,
+            self.client_id,
+        ));
+    }
+
     /// Votes in a poll for these answers, by index; none takes your vote
     /// back. TDLib then sends the poll's new counts.
     pub fn vote(&self, chat_id: i64, message_id: i64, answers: Vec<i32>) {

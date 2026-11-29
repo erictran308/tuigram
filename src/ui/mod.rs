@@ -27,7 +27,7 @@ use crate::messages::{Editing, OpenChat, Replied, SendState, Sender};
 use crate::notify::Notifications;
 use crate::picker::{ChatPicker, Choice, Purpose};
 use crate::pins::{PinMenu, PinnedMenu};
-use crate::poll::VoteMenu;
+use crate::poll::{PollStep, VoteMenu};
 use crate::reactions::{self, ReactMenu};
 use crate::search;
 use crate::secret::{self, KeyView, TimerMenu};
@@ -2698,6 +2698,24 @@ fn draw_prompt(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             colors.command,
             " ",
             lang::t("  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Question) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  the question · `Enter` next · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Answer) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  an answer · `Enter` adds it, empty `Enter` ends them · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Flags) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  `a` anonymous · `m` several answers · `Enter` send · `Esc` cancel "),
         ),
     };
     let hints = Line::from(hint_spans(hints, Style::new().fg(colors.muted), colors));
