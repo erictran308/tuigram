@@ -41,6 +41,7 @@ use crate::pins::{PinMenu, Pinned, PinnedMenu, Place};
 use crate::poll::{PollDraft, PollFlags, PollStep, Vote, VoteMenu};
 use crate::proxy;
 use crate::reactions::{self, ReactMenu, ReactionKind};
+use crate::record::{Recorder, Take};
 use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
@@ -278,6 +279,28 @@ impl Site {
     }
 }
 
+/// A voice message being recorded, to send to the chat it was started in.
+pub struct Recording {
+    recorder: Recorder,
+    chat_id: i64,
+    topic: Option<i32>,
+}
+
+impl Recording {
+    /// How much has been recorded, for the status bar.
+    pub fn duration(&self) -> std::time::Duration {
+        self.recorder.duration()
+    }
+}
+
+/// A recorded voice message's temporary file being uploaded; deleted once
+/// the upload ends.
+struct VoiceUpload {
+    temp: PathBuf,
+    /// TDLib said the upload is on: only an end after a beginning counts.
+    began: bool,
+}
+
 /// What `y` does in a [`Confirm`].
 pub enum Confirmed {
     OpenFile(String),
@@ -331,6 +354,12 @@ pub enum Confirmed {
     UseProxy(String),
     /// Stop using the saved proxy, and connect directly from now on.
     NoProxy,
+    /// Send the voice message recorded for this chat.
+    Voice {
+        chat_id: i64,
+        topic: Option<i32>,
+        take: Take,
+    },
 }
 
 impl Confirmed {
@@ -351,6 +380,7 @@ impl Confirmed {
             Confirmed::EndSecret { .. } => lang::t("end it"),
             Confirmed::UseProxy(_) => lang::t("use it"),
             Confirmed::NoProxy => lang::t("connect directly"),
+            Confirmed::Voice { .. } => lang::t("send"),
         }
     }
 }
@@ -842,6 +872,12 @@ pub struct App {
     pub images: Images,
     /// Plays voice messages.
     pub player: Player,
+    /// A voice message being recorded for the chat it was started in;
+    /// `V` starts and stops it.
+    pub recording: Option<Recording>,
+    /// Temporary files of recorded voice messages being uploaded, by TDLib
+    /// file id; deleted once the upload ends.
+    voice_uploads: HashMap<i32, VoiceUpload>,
     /// Files being downloaded to open in their default app when done.
     pub opening: HashSet<i32>,
     /// Files being downloaded to show in the file manager when done.
@@ -1040,6 +1076,8 @@ impl App {
             composer: new_composer(),
             images,
             player,
+            recording: None,
+            voice_uploads: HashMap::new(),
             opening: HashSet::new(),
             revealing: HashSet::new(),
             clipboard,
@@ -1123,6 +1161,8 @@ impl App {
         };
         app.use_saved_theme();
         app.use_saved_sound();
+        // Recordings of a tuigram that was killed before sending them.
+        crate::record::clean_stale(&std::env::temp_dir(), SystemTime::now());
         app
     }
 
@@ -1301,6 +1341,11 @@ impl App {
                 .and_then(|o| o.next_tick(SystemTime::now()))
                 .map(|left| Instant::now() + left);
             let playing = self.player.next_tick().map(|soon| Instant::now() + soon);
+            // And to count a recording up in the status bar.
+            let recording = self
+                .recording
+                .as_ref()
+                .map(|_| Instant::now() + Duration::from_millis(500));
             let open = self.open.as_ref().map(|o| o.chat_id);
             let moving = self.motion.next_frame(Instant::now(), open);
             let sliding = self
@@ -1317,6 +1362,7 @@ impl App {
             let wake = [
                 countdown,
                 playing,
+                recording,
                 moving,
                 sliding,
                 away,
@@ -1352,6 +1398,11 @@ impl App {
                 _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break,
                 _ = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
                 else => break,
+            }
+            // A recorder whose device went away says so, and is dropped.
+            if let Some(why) = self.recording.as_ref().and_then(|r| r.recorder.failed()) {
+                self.recording = None;
+                self.status = Some(format!("{}{why}", lang::t("Can't record: ")));
             }
         }
         // The terminal would keep the images after tuigram is gone.
@@ -1704,6 +1755,10 @@ impl App {
                     }
                 }
                 self.images.on_downloaded(file_id, path);
+            }
+            TgEvent::VoiceUpload { file_id, temp } => {
+                self.voice_uploads
+                    .insert(file_id, VoiceUpload { temp, began: false });
             }
             TgEvent::Members {
                 chat_id,
@@ -2228,6 +2283,19 @@ impl App {
             Update::File(u) => {
                 if let Some(open) = self.open.as_mut() {
                     open.set_upload(&u.file);
+                }
+                // A recorded voice message's temporary file goes once its
+                // upload ends (an end never begun means nothing).
+                let ended = self.voice_uploads.get_mut(&u.file.id).and_then(|upload| {
+                    if u.file.remote.is_uploading_active {
+                        upload.began = true;
+                    }
+                    (upload.began && !u.file.remote.is_uploading_active)
+                        .then_some(upload.temp.clone())
+                });
+                if let Some(temp) = ended {
+                    self.voice_uploads.remove(&u.file.id);
+                    let _ = std::fs::remove_file(temp);
                 }
             }
             Update::MessageContent(u) => {
@@ -2843,6 +2911,8 @@ impl App {
             return;
         }
         match (self.focus, key.code) {
+            // While recording, Esc cancels it rather than leave the pane.
+            (_, KeyCode::Esc) if self.recording.is_some() => self.cancel_recording(),
             // Before `r`, which replies.
             // In a forum's topics, the topics pane; else the chat list.
             (Focus::Topics, KeyCode::Char('r')) if ctrl && self.forum.is_some() => {
@@ -2937,6 +3007,7 @@ impl App {
             (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
+            (Focus::Messages, KeyCode::Char('V')) => self.toggle_recording(),
             (Focus::Messages, KeyCode::Char('p')) if pending_g => self.open_pinned_menu(),
             (Focus::Messages, KeyCode::Char('u')) if pending_g => self.go_to_unread(),
             (Focus::Messages, KeyCode::Char('m')) if pending_g => self.go_to_mention(true),
@@ -3479,6 +3550,77 @@ impl App {
         }
     }
 
+    /// `V`: starts recording a voice message for the open chat, or stops
+    /// the recording and asks whether to send it.
+    fn toggle_recording(&mut self) {
+        if self.recording.is_some() {
+            self.stop_recording();
+            return;
+        }
+        let Some(open) = &self.open else {
+            return;
+        };
+        if let Some(why) = self.cant_send(open.chat_id) {
+            self.status = Some(why);
+            return;
+        }
+        let (chat_id, topic) = (open.chat_id, open.topic);
+        match Recorder::start() {
+            Ok(recorder) => {
+                self.recording = Some(Recording {
+                    recorder,
+                    chat_id,
+                    topic,
+                });
+            }
+            Err(e) => {
+                self.status = Some(format!("{}{e:#}", lang::t("Can't record: ")));
+            }
+        }
+    }
+
+    /// Ends the recording and asks whether to send it. A failed or
+    /// empty one is said why instead.
+    fn stop_recording(&mut self) {
+        let Some(recording) = self.recording.take() else {
+            return;
+        };
+        let take = match recording.recorder.stop() {
+            Ok(take) => take,
+            Err(e) => {
+                self.status = Some(format!("{}{e:#}", lang::t("Can't record: ")));
+                return;
+            }
+        };
+        let length = crate::messages::duration(take.duration);
+        let confirm = Confirm::new(
+            lang::t("Send the voice message?"),
+            vec![lang::f("Voice message, {length}", &[("length", &length)])],
+            Confirmed::Voice {
+                chat_id: recording.chat_id,
+                topic: recording.topic,
+                take,
+            },
+        );
+        self.confirm = Some(confirm);
+    }
+
+    /// Esc while recording: dropped unheard, its file deleted.
+    fn cancel_recording(&mut self) {
+        self.recording = None;
+    }
+
+    /// Sends the recording to the chat it was made in; its temporary file
+    /// is deleted once the upload ends (`App::on_update`, `Update::File`).
+    fn send_voice(&mut self, chat_id: i64, topic: Option<i32>, take: Take) {
+        let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
+        self.tg.send_voice(chat_id, topic, temp, duration, waveform);
+        if self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+            // Jump to the bottom to watch it arrive.
+            self.jump_to_newest();
+        }
+    }
+
     fn send(&mut self, schedule_at: Option<i32>) {
         if self.open.as_ref().is_some_and(|o| o.editing.is_some()) {
             if schedule_at.is_none() {
@@ -3486,6 +3628,7 @@ impl App {
             }
             return;
         }
+
         let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
             return;
         };
@@ -7142,6 +7285,11 @@ impl App {
                         }
                         Confirmed::UseProxy(link) => self.set_proxy(&link),
                         Confirmed::NoProxy => self.set_proxy(""),
+                        Confirmed::Voice {
+                            chat_id,
+                            topic,
+                            take,
+                        } => self.send_voice(chat_id, topic, take),
                     }
                 }
             }
@@ -8208,6 +8356,8 @@ impl App {
 
     fn quit(&mut self) {
         self.player.stop();
+        // A recording on its way out is dropped unheard.
+        self.recording = None;
         if self.quit_deadline.is_some() {
             // Second press: stop waiting for TDLib.
             self.exit = true;

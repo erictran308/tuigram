@@ -47,6 +47,9 @@ futures = "0.3.34"
 image = "0.25"
 notify-rust = "4.19.0"
 open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
+# Encodes recorded voice messages (builds its bundled libopus with cmake;
+# voice.rs decodes with the port in src/opus).
+opus = "0.4.0"
 qrcode = { version = "0.14.1", default-features = false }
 ratatui = "0.30.2"
 ratatui-image = { version = "11.1", default-features = false, features = ["image-defaults", "crossterm"] }

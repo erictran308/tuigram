@@ -46,7 +46,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Who's who.** `I` shows what a chat is: a person's username, phone and bio, or a group's description and its members, with when they were last seen and who the admins are. `Enter` on someone opens your chat with them.
 - **Feels like Telegram.** Message bubbles with yours on the right, sender names in color, **bold**, *italic*, `code` and spoilers (hidden until `Enter`), reactions under them, ✓ / ✓✓ when yours are sent and read, date separators, "typing…" while someone writes to you, when they were last seen, and unread chats on top.
 - **Open anything.** Press `Enter` on a photo to see it as big as the window allows, right in tuigram: `h` / `l` go through the chat's photos, `j` / `k` zoom in and out, and `o` opens it in your default app, or on a video, file or link to open it in your default app. Telegram links (`t.me/…`) open right in tuigram: the chat, the message, or an invite, which asks before joining.
-- **Voice messages.** They show their waveform and length. `Enter` plays one right in tuigram and pauses it, and the sender sees you listened, as in Telegram.
+- **Voice messages.** They show their waveform and length. `Enter` plays one right in tuigram and pauses it, and the sender sees you listened, as in Telegram. `V` records one from your microphone (`V` again stops, then `y` sends, `Esc` cancels), with its waveform and length.
 - **Send photos and files.** Drop them on the window, paste a screenshot with `p`, or type a path with `a` (Tab completes it). Photos show in the composer before they go, what you write goes with them as the caption, and several photos go as one album.
 - **Notifications.** New messages pop up as system notifications while you're in another window, and the window title counts your unread chats. Telegram's mute settings apply.
 - **Make it yours.** Catppuccin, Tokyo Night, Dracula, Gruvbox, Nord and Rosé Pine themes or [your own](#themes), and highlights that make your important chats stand out.
@@ -177,6 +177,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `h` / `Esc` | Back to the chat list, or from a topic to its forum's topics. To have the list on the right, tick **On the right side of the window** in `?` > **Settings**; `h` and `l` then swap, to follow the screen |
 | `i` | Write a message: `Enter` sends, `Alt-Enter` or `Ctrl-j` starts a new line, `Esc` stops, leaving what you wrote as the chat's draft, on your other devices too. `@name` or `:emoji` shows suggestions, and so does `/` starting a message (the bots' commands); `Tab` puts one in. You stay in Insert mode to write the next one, unless you tick **Back to Normal mode after sending** in `?` > **Settings**. Long lines wrap onto the next row; untick **Wrap long lines onto the next row** there to keep each on one row, scrolled sideways |
 | `Tab` | While writing: stickers. `h/j/k/l` pick one, `H` / `L` switch between Recent, Favorites and your sets, `/` finds stickers by emoji or word, `Enter` sends |
+| `V` | Record a voice message: the status bar counts up while it records, `V` again stops, then `y` sends it (`n` or `Esc` drops it); `Esc` while recording cancels |
 | `y` | Copy the selected message: its text, a link, or the photo or file |
 | `v` | Copy part of the selected message's text: it shows in a popup, where `h/j/k/l`, `w/b/e`, `0/$` and `g/G` move as in vim, `v` starts selecting and `y` copies what's selected. `Esc` stops selecting, then closes |
 | `r` | Reply to the selected message (`Esc` twice cancels the reply) |
@@ -361,7 +362,7 @@ Copy `.env.example` to `.env` to keep a separate development session (for exampl
 
 - [TDLib](https://github.com/tdlib/td) through [tdlib-rs](https://github.com/FedericoBruzzone/tdlib-rs)
 - [ratatui](https://ratatui.rs) and [ratatui-image](https://github.com/benjajaja/ratatui-image)
-- Voice messages decoded with a trimmed copy of [opus-decoder](https://crates.io/crates/opus-decoder) (ported from [libopus](https://opus-codec.org)), and played through [cpal](https://github.com/RustAudio/cpal) on macOS and Windows, ALSA on Linux
+- Voice messages decoded with a trimmed copy of [opus-decoder](https://crates.io/crates/opus-decoder) (ported from [libopus](https://opus-codec.org)), played through [cpal](https://github.com/RustAudio/cpal) on macOS and Windows, ALSA on Linux, and recorded through the same devices, encoded with [libopus](https://opus-codec.org) via the [opus](https://crates.io/crates/opus) crate
 - Colors from [Catppuccin](https://catppuccin.com), [Tokyo Night](https://github.com/folke/tokyonight.nvim), [Dracula](https://draculatheme.com), [Gruvbox](https://github.com/morhetz/gruvbox), [Nord](https://www.nordtheme.com) and [Rosé Pine](https://rosepinetheme.com)
 
 ## License

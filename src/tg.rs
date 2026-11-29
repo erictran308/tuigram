@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -140,6 +140,12 @@ pub enum TgEvent {
     Downloaded {
         file_id: i32,
         path: Option<String>,
+    },
+    /// A voice message recorded here is on its way: `file_id` uploads the
+    /// temporary file `temp`, to be deleted once the upload ends.
+    VoiceUpload {
+        file_id: i32,
+        temp: PathBuf,
     },
     /// Whom Telegram found for a search in the `s` picker: contacts by
     /// user id, and public chats. Failures find nothing.
@@ -1405,6 +1411,59 @@ impl Tg {
             content,
             self.client_id,
         ));
+    }
+
+    /// Sends a recorded voice message: Opus in an Ogg file at `temp`, with
+    /// its length and the waveform the bubble will draw. The temporary
+    /// file is deleted once its upload ends ([`TgEvent::VoiceUpload`] and
+    /// the app's updateFile handling see to it), or at once if the message
+    /// is refused.
+    pub fn send_voice(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        temp: PathBuf,
+        duration: i32,
+        waveform: String,
+    ) {
+        let local = enums::InputFile::Local(types::InputFileLocal {
+            path: temp.to_string_lossy().into_owned(),
+        });
+        let content =
+            enums::InputMessageContent::InputMessageVoiceNote(types::InputMessageVoiceNote {
+                voice_note: local,
+                duration,
+                waveform,
+                caption: None,
+                self_destruct_type: None,
+            });
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let result = functions::send_message(
+                chat_id,
+                forum_topic(topic),
+                None,
+                None,
+                content,
+                client_id,
+            )
+            .await;
+            match result {
+                Ok(enums::Message::Message(m)) => {
+                    if let enums::MessageContent::MessageVoiceNote(voice) = m.content {
+                        let _ = tx.send(TgEvent::VoiceUpload {
+                            file_id: voice.voice_note.voice.id,
+                            temp,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp);
+                    let _ = tx.send(TgEvent::Error(e.message));
+                }
+            }
+        });
     }
 
     /// Asks for the stickers of a tab of the sticker panel.

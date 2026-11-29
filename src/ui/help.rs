@@ -171,6 +171,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Attach a file by its path (Tab completes it)"),
             ),
             (
+                "V",
+                lang::key("Record a voice message: V again stops it, y sends it"),
+            ),
+            (
                 "p",
                 lang::key("Paste a photo, files or text from the clipboard"),
             ),

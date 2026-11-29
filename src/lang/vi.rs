@@ -5,6 +5,10 @@
 pub(super) fn text(en: &str) -> Option<&'static str> {
     Some(match en {
         // app.rs
+        "Can't record: " => "Không ghi được: ",
+        "Send the voice message?" => "Gửi tin nhắn thoại?",
+        "Voice message, {length}" => "Tin nhắn thoại, {length}",
+        "send" => "gửi",
         "Found {request}: press s to open it" => "Đã tìm thấy {request}: nhấn s để mở",
         "Nobody called {name} wrote in the messages loaded: try from:@username" => {
             "Không có tin nhắn đã tải nào của người tên {name}: hãy thử from:@username"
@@ -563,6 +567,21 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
         }
         "That time has already passed" => "Thời điểm đó đã qua rồi",
+        // record.rs
+        "the file can't be made" => "không tạo được tệp",
+        "the file can't be written" => "không ghi được vào tệp",
+        "there's no thread to record on" => "không có luồng để ghi",
+        "the recording couldn't be made" => "không thực hiện được bản ghi",
+        "nothing was recorded" => "không ghi được gì",
+        "no microphone found" => "không tìm thấy micrô",
+        "the microphone can't be used" => "không dùng được micrô",
+        "the microphone can't be opened" => "không mở được micrô",
+        "the microphone stopped" => "micrô đã dừng",
+        "the microphone didn't start" => "micrô không khởi động được",
+        "the microphone gives {format} samples, which tuigram can't take" => {
+            "micrô cho mẫu {format} mà tuigram không nhận được"
+        }
+        "tuigram can't record on this system yet" => "tuigram chưa ghi âm được trên hệ thống này",
         // search.rs
         "Only one {key} at a time" => "Chỉ được dùng {key} một lần",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -798,6 +817,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Paste a photo, files or text from the clipboard" => {
             "Dán ảnh, tệp hoặc văn bản từ bộ nhớ tạm"
+        }
+        "Record a voice message: V again stops it, y sends it" => {
+            "Ghi một tin nhắn thoại: V lần nữa để dừng, y để gửi"
         }
         "Search the whole chat; a has: search lists every match in a media browser" => {
             "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện"
@@ -1231,6 +1253,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `y` start it · `n` or `Esc` cancel" => "  `y` bắt đầu · `n` hoặc `Esc` hủy",
         "  `y` end it · `n` or `Esc` cancel" => "  `y` kết thúc · `n` hoặc `Esc` hủy",
         "  `y` use it · `n` or `Esc` cancel" => "  `y` dùng · `n` hoặc `Esc` hủy",
+        "  `y` send · `n` or `Esc` cancel" => "  `y` gửi · `n` hoặc `Esc` hủy",
+        "● Recording {length} · `V` stop · `Esc` cancel" => {
+            "● Đang ghi {length} · `V` dừng · `Esc` hủy"
+        }
         "  `y` open · `n` or `Esc` cancel" => "  `y` mở · `n` hoặc `Esc` hủy",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"

@@ -2944,6 +2944,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 }
                 Some(Confirmed::EndSecret { .. }) => lang::t("  `y` end it · `n` or `Esc` cancel"),
                 Some(Confirmed::UseProxy(_)) => lang::t("  `y` use it · `n` or `Esc` cancel"),
+                Some(Confirmed::Voice { .. }) => lang::t("  `y` send · `n` or `Esc` cancel"),
                 _ => lang::t("  `y` open · `n` or `Esc` cancel"),
             },
         ),
@@ -3222,7 +3223,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         }
         None => {}
     }
-    if app.quit_deadline.is_some() {
+    if let Some(recording) = &app.recording {
+        let length = crate::messages::duration(recording.duration().as_secs() as i32);
+        let hint = lang::f(
+            "● Recording {length} · `V` stop · `Esc` cancel",
+            &[("length", &length)],
+        );
+        spans.push(Span::from(format!("  {hint}")).fg(colors.warning));
+    } else if app.quit_deadline.is_some() {
         spans.push(Span::from(lang::t("  Closing… (q again to force)")).fg(colors.warning));
     } else if !app.opening.is_empty() {
         spans.push(Span::from(lang::t("  Downloading… opens when done")).fg(colors.warning));

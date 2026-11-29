@@ -5,6 +5,10 @@
 pub(super) fn text(en: &str) -> Option<&'static str> {
     Some(match en {
         // app.rs
+        "Can't record: " => "Не удаётся записать: ",
+        "Send the voice message?" => "Отправить голосовое сообщение?",
+        "Voice message, {length}" => "Голосовое сообщение, {length}",
+        "send" => "отправить",
         "Found {request}: press s to open it" => "Найдено: {request}. Нажмите s, чтобы открыть",
         "Nobody called {name} wrote in the messages loaded: try from:@username" => {
             "Никто с именем {name} не писал в загруженных сообщениях: попробуйте from:@username"
@@ -578,6 +582,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
         }
         "That time has already passed" => "Это время уже прошло",
+        // record.rs
+        "the file can't be made" => "не удаётся создать файл",
+        "the file can't be written" => "не удаётся записать файл",
+        "there's no thread to record on" => "не удалось запустить поток для записи",
+        "the recording couldn't be made" => "не удалось сделать запись",
+        "nothing was recorded" => "ничего не записано",
+        "no microphone found" => "микрофон не найден",
+        "the microphone can't be used" => "не удаётся использовать микрофон",
+        "the microphone can't be opened" => "не удаётся открыть микрофон",
+        "the microphone stopped" => "микрофон остановился",
+        "the microphone didn't start" => "микрофон не запустился",
+        "the microphone gives {format} samples, which tuigram can't take" => {
+            "микрофон выдаёт сэмплы {format}, а tuigram такие не принимает"
+        }
+        "tuigram can't record on this system yet" => {
+            "tuigram пока не умеет записывать звук в этой системе"
+        }
         // search.rs
         "Only one {key} at a time" => "{key} можно указать только один раз",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -838,6 +859,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Write a message" => "Написать сообщение",
         "Attach a file by its path (Tab completes it)" => "Прикрепить файл по пути (Tab дополняет)",
+        "Record a voice message: V again stops it, y sends it" => {
+            "Записать голосовое сообщение: повторное V останавливает, y отправляет"
+        }
         "Paste a photo, files or text from the clipboard" => {
             "Вставить фото, файлы или текст из буфера"
         }
@@ -1277,6 +1301,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `y` start it · `n` or `Esc` cancel" => "  `y` начать · `n` или `Esc` отмена",
         "  `y` end it · `n` or `Esc` cancel" => "  `y` завершить · `n` или `Esc` отмена",
         "  `y` use it · `n` or `Esc` cancel" => "  `y` использовать · `n` или `Esc` отмена",
+        "  `y` send · `n` or `Esc` cancel" => "  `y` отправить · `n` или `Esc` отмена",
+        "● Recording {length} · `V` stop · `Esc` cancel" => {
+            "● Запись {length} · `V` стоп · `Esc` отмена"
+        }
         "  `y` open · `n` or `Esc` cancel" => "  `y` открыть · `n` или `Esc` отмена",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` листать · `Tab` настройки · `Esc` закрыть"
