@@ -266,7 +266,9 @@ impl PollFlags {
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         if !text.chars().all(|c| matches!(c, 'a' | 'm')) {
-            return Err(lang::t("Poll flags are only a (anonymous) and m (several answers)").into());
+            return Err(
+                lang::t("Poll flags are only a (anonymous) and m (several answers)").into(),
+            );
         }
         Ok(Self {
             anonymous: text.contains('a'),

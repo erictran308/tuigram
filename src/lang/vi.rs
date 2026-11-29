@@ -523,9 +523,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "closed" => "đã kết thúc",
         "quiz|This poll is closed" => "Câu đố này đã kết thúc",
         "A poll needs a question" => "Cuộc bình chọn cần một câu hỏi",
-        "A poll takes at least {min} answers" => {
-            "Cuộc bình chọn cần ít nhất {min} lựa chọn"
-        }
+        "A poll takes at least {min} answers" => "Cuộc bình chọn cần ít nhất {min} lựa chọn",
         "Poll flags are only a (anonymous) and m (several answers)" => {
             "Cờ bình chọn chỉ gồm a (ẩn danh) và m (chọn nhiều)"
         }
@@ -690,8 +688,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Gõ lệnh: info, secret, key, timer, schedule, leave, proxy hoặc logout"
+        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Gõ lệnh: info, poll, secret, key, timer, schedule, leave, proxy hoặc logout"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"

@@ -221,9 +221,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Сначала напишите сообщение, затем задайте время через :schedule"
         }
         "Open a chat to make a poll in" => "Откройте чат, чтобы создать в нём опрос",
-        "Polls can't be sent in secret chats" => {
-            "В секретных чатах нельзя отправлять опросы"
-        }
+        "Polls can't be sent in secret chats" => "В секретных чатах нельзя отправлять опросы",
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
         "Open a secret chat first (:secret starts one)" => {
@@ -740,8 +738,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Везде",
         "This help, and settings" => "Эта справка и настройки",
-        "Type a command: info, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Команда: info, secret, key, timer, schedule, leave, proxy или logout"
+        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Команда: info, poll, secret, key, timer, schedule, leave, proxy или logout"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Отправить написанное позже: ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут"

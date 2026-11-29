@@ -21,7 +21,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("?", lang::key("This help, and settings")),
             (
                 ":",
-                lang::key("Type a command: info, secret, key, timer, schedule, leave, proxy or logout"),
+                lang::key("Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout"),
             ),
             (
                 "s",
@@ -191,6 +191,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("In a search: before:2025-10-01, after:2025-09-01 (that day counts)"),
             ),
             ("n / N", lang::key("Next older / newer match")),
+            (
+                ":poll",
+                lang::key("Make a poll in this chat: question, answers, flags"),
+            ),
             ("Q", lang::key("Close the chat, leaving only the chat list")),
             (
                 "Esc",

@@ -4211,7 +4211,7 @@ mod tests {
     #[test]
     fn the_command_list_shows_every_command_and_marks_what_is_typed() {
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
         terminal
             .draw(|f| draw_commands(f, f.area(), "lo", None, &colors))
             .unwrap();
