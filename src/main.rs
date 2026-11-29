@@ -22,6 +22,7 @@ mod pins;
 mod poll;
 mod proxy;
 mod reactions;
+mod schedule;
 mod search;
 mod secret;
 mod select;

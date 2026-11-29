@@ -198,6 +198,21 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open a chat with someone to start a secret chat with them" => {
             "Hãy mở cuộc trò chuyện với một người để bắt đầu cuộc trò chuyện bí mật với họ"
         }
+        "Send what's written later, at a time you set" => {
+            "Gửi nội dung đã viết muộn hơn, vào thời điểm bạn đặt"
+        }
+        "Open a chat to schedule a message in it" => {
+            "Hãy mở một cuộc trò chuyện để lên lịch tin nhắn trong đó"
+        }
+        "Scheduling sends a new message: finish the edit first" => {
+            "Lên lịch gửi một tin nhắn mới: hãy hoàn tất chỉnh sửa trước"
+        }
+        "Scheduled messages take text only: drop the files (Esc in Normal mode) first" => {
+            "Tin nhắn hẹn giờ chỉ có văn bản: hãy bỏ các tệp trước (Esc ở chế độ thường)"
+        }
+        "Write the message first, then :schedule when to send it" => {
+            "Hãy viết tin nhắn trước, rồi dùng :schedule để đặt giờ gửi"
+        }
         "Bots can't be in secret chats" => "Bot không thể tham gia cuộc trò chuyện bí mật",
         "Start a secret chat?" => "Bắt đầu cuộc trò chuyện bí mật?",
         "Open a secret chat first (:secret starts one)" => {
@@ -529,6 +544,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Bạn đang đăng ẩn danh ở đây nên không thể thả cảm xúc"
         }
         "Join the chat to react" => "Hãy tham gia cuộc trò chuyện để thả cảm xúc",
+        // schedule.rs
+        "Send times are like 18:30, 2026-12-31 09:00 or +45 minutes, not \"{input}\"" => {
+            "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
+        }
+        "That time has already passed" => "Thời điểm đó đã qua rồi",
         // search.rs
         "Only one {key} at a time" => "Chỉ được dùng {key} một lần",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -654,8 +674,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, secret, key, timer, leave, proxy or logout" => {
-            "Gõ lệnh: info, secret, key, timer, leave, proxy hoặc logout"
+        "Type a command: info, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Gõ lệnh: info, secret, key, timer, schedule, leave, proxy hoặc logout"
+        }
+        "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
+            "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"
         }
         "Find a chat or person: a name, @username or t.me link" => {
             "Tìm cuộc trò chuyện hoặc người: tên, @username hoặc liên kết t.me"
@@ -1150,6 +1173,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` điền tiếp · `Enter` đính kèm · `Esc` hủy "
         }
         " PROXY " => " PROXY ",
+        " SCHEDULE " => " HẸN GIỜ ",
+        "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
+            "  HH:MM, YYYY-MM-DD HH:MM hoặc +N phút · `Enter` hẹn giờ · `Esc` hủy "
+        }
         "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel " => {
             "  liên kết socks5://, http:// hoặc t.me/proxy · `Enter` dùng, để trống nếu không dùng · `Esc` hủy "
         }

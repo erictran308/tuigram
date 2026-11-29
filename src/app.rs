@@ -41,6 +41,7 @@ use crate::pins::{PinMenu, Pinned, PinnedMenu, Place};
 use crate::poll::{Vote, VoteMenu};
 use crate::proxy;
 use crate::reactions::{self, ReactMenu, ReactionKind};
+use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
 use crate::select::{self, TextSelect};
@@ -638,6 +639,8 @@ pub enum PromptKind {
     Attach,
     /// `:proxy`: the link of the proxy to connect through.
     Proxy,
+    /// `:schedule`: when to send what the composer holds.
+    Schedule,
 }
 
 /// The prompt in the status bar. Searching chats filters the list as you
@@ -729,17 +732,19 @@ pub enum Command {
     Leave,
     Logout,
     Proxy,
+    Schedule,
     Secret,
     Timer,
 }
 
 impl Command {
-    pub const ALL: [Command; 7] = [
+    pub const ALL: [Command; 8] = [
         Command::Info,
         Command::Key,
         Command::Leave,
         Command::Logout,
         Command::Proxy,
+        Command::Schedule,
         Command::Secret,
         Command::Timer,
     ];
@@ -751,6 +756,7 @@ impl Command {
             Command::Leave => "leave",
             Command::Logout => "logout",
             Command::Proxy => "proxy",
+            Command::Schedule => "schedule",
             Command::Secret => "secret",
             Command::Timer => "timer",
         }
@@ -767,6 +773,7 @@ impl Command {
             Command::Proxy => {
                 lang::t("Connect through a proxy where Telegram is blocked, or directly")
             }
+            Command::Schedule => lang::t("Send what's written later, at a time you set"),
             Command::Secret => lang::t("Start a secret chat with this person (asks first)"),
             Command::Timer => lang::t("Set how long messages in a secret chat last once seen"),
         }
@@ -3015,7 +3022,7 @@ impl App {
                 self.composer.insert_newline();
                 self.on_composer_edit();
             }
-            KeyCode::Enter => self.send(),
+            KeyCode::Enter => self.send(None),
             // Ctrl-v pages down in the text area, which a composer this
             // small doesn't need.
             KeyCode::Char('v') if ctrl => self.paste_clipboard(),
@@ -3464,9 +3471,11 @@ impl App {
         }
     }
 
-    fn send(&mut self) {
+    fn send(&mut self, schedule_at: Option<i32>) {
         if self.open.as_ref().is_some_and(|o| o.editing.is_some()) {
-            self.save_edit();
+            if schedule_at.is_none() {
+                self.save_edit();
+            }
             return;
         }
         let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
@@ -3493,10 +3502,17 @@ impl App {
             ));
             return;
         }
+        if schedule_at.is_some() && !open.attachments.is_empty() {
+            self.status = Some(
+                lang::t("Scheduled messages take text only: drop the files (Esc in Normal mode) first")
+                    .into(),
+            );
+            return;
+        }
         let reply_to = open.take_reply();
         if open.attachments.is_empty() {
             self.tg
-                .send_text(open.chat_id, open.topic, text, reply_to, secret);
+                .send_text(open.chat_id, open.topic, text, reply_to, secret, schedule_at);
             // Sending a text clears the draft.
             open.draft = (String::new(), None);
         } else {
@@ -3519,6 +3535,48 @@ impl App {
         }
         // Jump to the bottom to watch it arrive.
         self.jump_to_newest();
+    }
+
+    /// `:schedule`: asks when to send what the composer holds, which
+    /// [`App::schedule_send`] then sends at that time. The status bar says
+    /// why not when there's nothing to schedule.
+    fn open_schedule_prompt(&mut self) {
+        let Some(open) = self.open.as_ref() else {
+            self.status = Some(lang::t("Open a chat to schedule a message in it").into());
+            return;
+        };
+        if open.editing.is_some() {
+            self.status =
+                Some(lang::t("Scheduling sends a new message: finish the edit first").into());
+            return;
+        }
+        if !open.attachments.is_empty() {
+            self.status = Some(
+                lang::t("Scheduled messages take text only: drop the files (Esc in Normal mode) first")
+                    .into(),
+            );
+            return;
+        }
+        if self.composer.lines().join("\n").trim().is_empty() {
+            self.status =
+                Some(lang::t("Write the message first, then :schedule when to send it").into());
+            return;
+        }
+        if let Some(why) = self.cant_send(open.chat_id) {
+            self.status = Some(why);
+            return;
+        }
+        self.open_prompt(PromptKind::Schedule);
+    }
+
+    /// The `:schedule` prompt's answer: the composer's message goes out
+    /// scheduled for the time typed, or the status bar says what's wrong
+    /// with it.
+    fn schedule_send(&mut self, query: &str) {
+        match schedule::parse(query, chrono::Local::now()) {
+            Ok(at) => self.send(Some(at)),
+            Err(why) => self.status = Some(why),
+        }
     }
 
     fn open_prompt(&mut self, kind: PromptKind) {
@@ -3648,6 +3706,8 @@ impl App {
             }
             PromptKind::Proxy if !submit => {}
             PromptKind::Proxy => self.ask_to_change_proxy(&query),
+            PromptKind::Schedule if !submit || query.is_empty() => {}
+            PromptKind::Schedule => self.schedule_send(&query),
             PromptKind::Command if !submit || query.is_empty() => {}
             PromptKind::Command => match Command::parse(&query) {
                 Some(Command::Info) => self.open_chat_info(),
@@ -3655,6 +3715,7 @@ impl App {
                 Some(Command::Leave) => self.ask_to_leave(),
                 Some(Command::Logout) => self.ask_to_log_out(),
                 Some(Command::Proxy) => self.open_proxy_prompt(),
+                Some(Command::Schedule) => self.open_schedule_prompt(),
                 Some(Command::Secret) => self.ask_secret_chat(),
                 Some(Command::Timer) => self.open_timer_menu(),
                 None => self.status = Some(format!("{}{query}", lang::t("Not a command: "))),

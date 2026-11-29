@@ -202,6 +202,21 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
         }
+        "Send what's written later, at a time you set" => {
+            "Отправить написанное позже, в заданное время"
+        }
+        "Open a chat to schedule a message in it" => {
+            "Откройте чат, чтобы запланировать в нём сообщение"
+        }
+        "Scheduling sends a new message: finish the edit first" => {
+            "Планируется новое сообщение: сначала завершите правку"
+        }
+        "Scheduled messages take text only: drop the files (Esc in Normal mode) first" => {
+            "Отложенное сообщение — только текст: сначала уберите файлы (Esc в обычном режиме)"
+        }
+        "Write the message first, then :schedule when to send it" => {
+            "Сначала напишите сообщение, затем задайте время через :schedule"
+        }
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
         "Open a secret chat first (:secret starts one)" => {
@@ -548,6 +563,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Вы пишете здесь анонимно, поэтому не можете ставить реакции"
         }
         "Join the chat to react" => "Вступите в чат, чтобы ставить реакции",
+        // schedule.rs
+        "Send times are like 18:30, 2026-12-31 09:00 or +45 minutes, not \"{input}\"" => {
+            "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
+        }
+        "That time has already passed" => "Это время уже прошло",
         // search.rs
         "Only one {key} at a time" => "{key} можно указать только один раз",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -708,8 +728,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Везде",
         "This help, and settings" => "Эта справка и настройки",
-        "Type a command: info, secret, key, timer, leave, proxy or logout" => {
-            "Команда: info, secret, key, timer, leave, proxy или logout"
+        "Type a command: info, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Команда: info, secret, key, timer, schedule, leave, proxy или logout"
+        }
+        "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
+            "Отправить написанное позже: ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут"
         }
         "Find a chat or person: a name, @username or t.me link" => {
             "Найти чат или человека: имя, @username или ссылка t.me"
@@ -1199,6 +1222,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` дополнить · `Enter` прикрепить · `Esc` отмена "
         }
         " PROXY " => " ПРОКСИ ",
+        " SCHEDULE " => " ОТЛОЖЕННОЕ ",
+        "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
+            "  ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут · `Enter` запланировать · `Esc` отмена "
+        }
         "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel " => {
             "  ссылка socks5://, http:// или t.me/proxy · `Enter` использовать, пусто — без прокси · `Esc` отмена "
         }

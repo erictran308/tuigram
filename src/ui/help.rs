@@ -21,7 +21,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("?", lang::key("This help, and settings")),
             (
                 ":",
-                lang::key("Type a command: info, secret, key, timer, leave, proxy or logout"),
+                lang::key("Type a command: info, secret, key, timer, schedule, leave, proxy or logout"),
             ),
             (
                 "s",
@@ -210,6 +210,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         lang::key("Writing"),
         &[
             ("Enter", lang::key("Send, or save the edit")),
+            (
+                ":schedule",
+                lang::key("Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes"),
+            ),
             ("Alt-Enter / Ctrl-j", lang::key("New line")),
             ("Ctrl-u", lang::key("Delete back to the start of the line")),
             (

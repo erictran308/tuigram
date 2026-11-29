@@ -2693,6 +2693,12 @@ fn draw_prompt(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel ",
             ),
         ),
+        PromptKind::Schedule => (
+            lang::t(" SCHEDULE "),
+            colors.command,
+            " ",
+            lang::t("  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel "),
+        ),
     };
     let hints = Line::from(hint_spans(hints, Style::new().fg(colors.muted), colors));
     let [mode, slash, input, keys] = Layout::horizontal([
