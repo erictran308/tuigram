@@ -805,10 +805,7 @@ mod tests {
         zeroed[22..26].fill(0);
         assert_eq!(crc(&zeroed), stored, "the page's checksum is its own");
         // Its granule and lacing.
-        assert_eq!(
-            u64::from_le_bytes(page[6..14].try_into().unwrap()),
-            960
-        );
+        assert_eq!(u64::from_le_bytes(page[6..14].try_into().unwrap()), 960);
         assert_eq!(page[26], 1, "one packet");
         assert_eq!(page[27], 8, "of 8 bytes");
     }
