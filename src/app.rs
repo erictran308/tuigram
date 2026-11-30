@@ -8697,6 +8697,17 @@ mod tests {
             .collect()
     }
 
+    /// The screen's rows as text, twice as tall: the media grid's cells
+    /// need the rows.
+    fn screen_tall(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
     #[test]
     fn the_look_rows_change_only_their_own_settings() {
         let dir = std::env::temp_dir().join(format!("tuigram-look-{}", std::process::id()));
@@ -10053,7 +10064,7 @@ mod tests {
 
         // The grid's metrics come from its drawing, newest at the top
         // left: the first row is photos 1 to 4, photo 5 under photo 1.
-        let shown = screen(&mut app);
+        let shown = screen_tall(&mut app);
         let at = |needle: &str| {
             shown
                 .iter()
@@ -10089,7 +10100,7 @@ mod tests {
             wanted,
             "a page down"
         );
-        let text = screen(&mut app).join("\n");
+        let text = screen_tall(&mut app).join("\n");
         assert!(text.contains("· 2/2"), "the second page: {text}");
 
         // - and = change the columns, 3 to 5.

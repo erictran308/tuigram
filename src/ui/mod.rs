@@ -2303,7 +2303,7 @@ fn draw_media_empty(frame: &mut Frame, area: Rect, menu: &search::MediaMenu, col
 }
 
 /// Rows of a media grid cell's picture.
-const MEDIA_IMAGE_ROWS: u16 = 4;
+const MEDIA_IMAGE_ROWS: u16 = 8;
 /// Rows of a grid cell: a gap above its picture, then the picture.
 const MEDIA_SLOT_ROWS: u16 = MEDIA_IMAGE_ROWS + 1;
 /// Rows of cells the grid shows at most, on a window high enough.
