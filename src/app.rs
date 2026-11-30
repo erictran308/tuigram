@@ -1299,6 +1299,8 @@ impl App {
             if let Some(inline) = self.inline_video.as_mut() {
                 inline.seen = false;
             }
+            // A video sticker under the cursor plays; one left behind stops.
+            self.update_sticker_focus();
             if failed.is_none()
                 && let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut self))
             {
@@ -1752,22 +1754,27 @@ impl App {
                     && inline.waits_for(file_id)
                 {
                     match &path {
-                        Some(_) if !present => {
+                        Some(_) if !present && !inline.is_sticker() => {
                             self.status =
                                 Some(lang::t("Video message downloaded: Space plays it").into());
                             self.inline_video = None;
                         }
                         Some(path) => {
+                            let sticker = inline.is_sticker();
                             if let Err(why) = inline.downloaded(PathBuf::from(path)) {
-                                self.status = Some(format!(
-                                    "{}{why}",
-                                    lang::t("Can't play this video message: ")
-                                ));
+                                if !sticker {
+                                    self.status = Some(format!(
+                                        "{}{why}",
+                                        lang::t("Can't play this video message: ")
+                                    ));
+                                }
                                 self.inline_video = None;
                             }
                         }
                         None => {
-                            self.status = Some(lang::t("Download failed").into());
+                            if !inline.is_sticker() {
+                                self.status = Some(lang::t("Download failed").into());
+                            }
                             self.inline_video = None;
                         }
                     }
@@ -6926,6 +6933,52 @@ impl App {
     /// bubble's, twice that, or the whole window, as Enter does. One
     /// without a thumbnail's cells to play in opens on the whole window
     /// too.
+    /// A video sticker plays on loop while the cursor is on its message,
+    /// as in Telegram's apps; the cursor moving on stops it. A video
+    /// message playing inline (Space) is never touched.
+    fn update_sticker_focus(&mut self) {
+        let under_cursor = self.open.as_ref().and_then(|open| {
+            let id = open.cursor_id()?;
+            let msg = open.messages.get(&id)?;
+            msg.video_sticker.map(|_| (open.chat_id, id))
+        });
+        if let Some(inline) = &self.inline_video {
+            if !inline.is_sticker() {
+                return;
+            }
+            if under_cursor == Some((inline.chat_id, inline.message_id)) {
+                return;
+            }
+            self.inline_video = None;
+        }
+        let Some((chat_id, message_id)) = under_cursor else {
+            return;
+        };
+        // Kitty frames only: a sticker is too small for Pepper's box, and
+        // one started while nobody's there has nobody to play to.
+        if !self.present() || self.over_ssh || !self.images.kitty() {
+            return;
+        }
+        let Some(msg) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.messages.get(&message_id))
+        else {
+            return;
+        };
+        let Some(inline) = Inline::of_sticker(
+            chat_id,
+            message_id,
+            msg,
+            self.video_tx.clone(),
+            self.images.tmux(),
+        ) else {
+            return;
+        };
+        self.tg.download(inline.note.file_id);
+        self.inline_video = Some(inline);
+    }
+
     fn toggle_inline_video(&mut self) {
         let Some(open) = self.open.as_mut() else {
             return;
@@ -11966,6 +12019,78 @@ mod tests {
             length: 240,
         });
         (open.chat_id, id)
+    }
+
+    /// A WebM video sticker on the message under the cursor.
+    fn video_sticker_message(app: &mut App) -> (i64, i64) {
+        let (chat_id, id) = video_message(app);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        msg.video = None;
+        msg.preview.as_mut().unwrap().sticker = true;
+        msg.video_sticker = Some(50);
+        (chat_id, id)
+    }
+
+    #[test]
+    fn a_video_sticker_plays_while_the_cursor_is_on_it() {
+        let mut app = test_app("sticker-focus");
+        app.focus = Focus::Messages;
+        let (_, id) = video_sticker_message(&mut app);
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_some(), "downloading to play");
+        assert!(app.inline_video.as_ref().unwrap().is_sticker());
+
+        // The same message keeps the same player.
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_some(), "not restarted");
+
+        // The cursor moving on stops it.
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&id)
+            .unwrap()
+            .video_sticker = None;
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_none(), "left behind");
+    }
+
+    #[test]
+    fn a_video_sticker_needs_a_terminal_that_shows_it() {
+        let mut app = test_app("sticker-nokitty");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        msg.preview = Some(crate::messages::Preview {
+            file_id: 51,
+            width: 512,
+            height: 512,
+            thumbnail: None,
+            sticker: true,
+        });
+        msg.video_sticker = Some(50);
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_none(), "no kitty frames here");
+    }
+
+    #[test]
+    fn a_playing_video_message_isnt_stopped_for_a_sticker_under_the_cursor() {
+        let mut app = test_app("sticker-vs-space");
+        app.focus = Focus::Messages;
+        let (_, id) = video_message(&mut app);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.inline_video.is_some(), "Space started it");
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&id)
+            .unwrap()
+            .video_sticker = Some(50);
+        app.update_sticker_focus();
+        let inline = app.inline_video.as_ref().unwrap();
+        assert!(!inline.is_sticker(), "Space's player is left alone");
     }
 
     #[test]

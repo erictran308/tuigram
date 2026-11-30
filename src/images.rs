@@ -74,8 +74,31 @@ fn sized(side: u32) -> image::Limits {
 /// Stickers are 512px a side; this leaves room to spare.
 const STICKER_SIDE: u32 = 1024;
 
+/// A sticker's image: the WebP itself, or a video sticker's (WebM) first
+/// frame, taken by ffmpeg — the image library doesn't read video.
 fn open_sticker(path: &str) -> image::ImageResult<image::DynamicImage> {
-    open_within(path, sized(STICKER_SIDE))
+    match open_within(path, sized(STICKER_SIDE)) {
+        Ok(image) => Ok(image),
+        Err(error) => match webm_still(path) {
+            Ok(image) => Ok(image),
+            Err(_) => Err(error),
+        },
+    }
+}
+
+/// The first frame of the WebM at `path`: ffmpeg writes it as a PNG on its
+/// stdout, read as strictly as a video message's (crate::video).
+fn webm_still(path: &str) -> image::ImageResult<image::DynamicImage> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(crate::video::ffmpeg_still_args(std::path::Path::new(path)))
+        .output()
+        .map_err(image::ImageError::IoError)?;
+    if !output.status.success() {
+        return Err(image::ImageError::IoError(std::io::Error::other(
+            "ffmpeg couldn't take a frame",
+        )));
+    }
+    decode_bytes(&output.stdout)
 }
 
 /// Like `image::open`, within [`limits`]. The format comes from the file's

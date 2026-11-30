@@ -693,6 +693,7 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         saveable: true,
         voice: None,
         video: None,
+        video_sticker: None,
         service: None,
         mention: false,
         unplayed: false,

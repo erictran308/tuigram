@@ -2148,6 +2148,7 @@ mod tests {
             saveable: true,
             voice: None,
             video: None,
+            video_sticker: None,
             service: None,
             mention: false,
             unplayed: false,

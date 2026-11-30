@@ -117,11 +117,12 @@ impl Preview {
     }
 
     /// Static stickers are WebP images themselves. Animated ones (TGS, WebM)
-    /// show their still thumbnail.
+    /// show their still thumbnail; a video sticker without a decodable one
+    /// shows a frame ffmpeg takes from the video ([`crate::images`]).
     fn from_sticker(sticker: &types::Sticker) -> Option<Self> {
         let file_id = match sticker.format {
             StickerFormat::Webp => sticker.sticker.id,
-            StickerFormat::Tgs | StickerFormat::Webm => {
+            StickerFormat::Tgs => {
                 sticker
                     .thumbnail
                     .as_ref()
@@ -129,6 +130,11 @@ impl Preview {
                     .file
                     .id
             }
+            StickerFormat::Webm => sticker
+                .thumbnail
+                .as_ref()
+                .filter(|t| decodable(&t.format))
+                .map_or(sticker.sticker.id, |t| t.file.id),
         };
         Some(Self {
             file_id,
@@ -141,12 +147,12 @@ impl Preview {
 
     /// A sticker small, as the sticker panel shows it: its thumbnail, a
     /// fraction of the download, else the sticker itself if it's a still
-    /// image.
+    /// image or a video a frame can be taken of.
     pub fn sticker_thumbnail(sticker: &types::Sticker) -> Option<Self> {
         let thumbnail = sticker.thumbnail.as_ref().filter(|t| decodable(&t.format));
         let file_id = match (thumbnail, &sticker.format) {
             (Some(thumbnail), _) => thumbnail.file.id,
-            (None, StickerFormat::Webp) => sticker.sticker.id,
+            (None, StickerFormat::Webp | StickerFormat::Webm) => sticker.sticker.id,
             (None, _) => return None,
         };
         Some(Self {
@@ -315,6 +321,9 @@ pub struct Msg {
     pub voice: Option<Voice>,
     /// A video message the terminal plays itself; see [`crate::video`].
     pub video: Option<crate::video::Note>,
+    /// A video (WebM) sticker's own file: it plays on loop while the
+    /// cursor is on the message.
+    pub video_sticker: Option<i32>,
     /// What happened in the chat, when it's a service message: drawn in the
     /// middle, like a date, not in a bubble.
     pub service: Option<Service>,
@@ -773,6 +782,8 @@ struct Body {
     voice: Option<Voice>,
     /// A video message the terminal plays itself; see [`crate::video`].
     video: Option<crate::video::Note>,
+    /// A video (WebM) sticker's own file: see [`Msg::video_sticker`].
+    video_sticker: Option<i32>,
 }
 
 /// The message as the bubble shows it. A photo or video shown only while
@@ -837,6 +848,7 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
         hidden: None,
         voice: None,
         video: None,
+        video_sticker: None,
         image_file: None,
     };
     let file = |id: i32, label: String, downloaded: bool| {
@@ -1010,6 +1022,9 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
             if body.preview.is_some() {
                 body.text = String::new();
             }
+            // A video sticker's own file plays while the cursor is on it.
+            body.video_sticker =
+                matches!(m.sticker.format, StickerFormat::Webm).then_some(m.sticker.sticker.id);
             body.file = file(
                 m.sticker.sticker.id,
                 lang::t("Sticker").into(),
@@ -1282,6 +1297,7 @@ impl From<Message> for Msg {
             saveable: message.can_be_saved,
             voice: body.voice,
             video: body.video,
+            video_sticker: body.video_sticker,
             image_file: body.image_file,
             service,
             mention: message.contains_unread_mention,
@@ -2696,6 +2712,21 @@ pub(crate) mod tests {
         let unknown = body(&sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Tgs)));
         assert!(unknown.preview.is_none());
         assert_eq!(unknown.text, "[Sticker 😀]");
+
+        // A video sticker without a decodable thumbnail shows a frame of
+        // the video itself (ffmpeg takes it where the images are drawn).
+        let video = body(&sticker(StickerFormat::Webm, Some(ThumbnailFormat::Mpeg4)));
+        let preview = video.preview.expect("a frame stands in");
+        assert_eq!(preview.file_id, 8, "the sticker's video file");
+        assert!(preview.sticker);
+    }
+
+    #[test]
+    fn a_video_sticker_says_it_can_play() {
+        let plays = |format| body(&sticker(format, None)).video_sticker;
+        assert_eq!(plays(StickerFormat::Webm), Some(8), "its own file");
+        assert_eq!(plays(StickerFormat::Webp), None, "already an image");
+        assert_eq!(plays(StickerFormat::Tgs), None, "not playable here");
     }
 
     #[test]
@@ -3022,6 +3053,7 @@ pub(crate) mod tests {
                     saveable: true,
                     voice: None,
                     video: None,
+                    video_sticker: None,
                     service: None,
                     mention: false,
                     unplayed: false,
