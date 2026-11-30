@@ -716,9 +716,16 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     // Told whether one is up even with animations off, so turning them on
     // in `?` doesn't fade the popup it's in again.
     let up = app.popup_open();
+    // The media grid pops up at once: fading its cells in would change
+    // kitty's placeholder colors, sending its pictures again.
+    let media_grid =
+        app.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && app.images.draws_photos();
     let fading = app.motion.popup(
         up,
-        app.settings.animations && app.photo_view.is_none() && app.video_view.is_none(),
+        app.settings.animations
+            && app.photo_view.is_none()
+            && app.video_view.is_none()
+            && !media_grid,
         now,
     );
     let under = fading.map(|_| frame.buffer_mut().clone());
@@ -2204,25 +2211,26 @@ fn draw_pinned(
 }
 
 /// The media browser: every match of a `/` search with `has:`, in one
-/// list. New pages stream in while it's open.
-fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
-    let Some(menu) = &app.media_menu else {
-        return;
-    };
+/// list. New pages stream in while it's open. A photo or video search
+/// shows a grid of the previews instead, where the terminal draws photos.
+fn draw_media(frame: &mut Frame, area: Rect, app: &mut App, colors: &Colors) {
+    let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && app.images.draws_photos();
     let names = messages::Names {
         users: &app.users,
         chats: &app.chats,
     };
+    let columns = app.media_columns;
+    let Some(menu) = &mut app.media_menu else {
+        return;
+    };
+    if grid {
+        draw_media_grid(frame, area, menu, &mut app.images, &names, columns, colors);
+        return;
+    }
     let width = 64.min(area.width);
     let rows = (menu.rows.len() as u16).clamp(1, area.height.saturating_sub(2));
     let popup = center(area, width, rows + 2);
-    let count = if menu.total >= 0 {
-        menu.total.to_string()
-    } else if menu.done {
-        menu.rows.len().to_string()
-    } else {
-        format!("{}…", menu.rows.len())
-    };
+    let count = media_count(menu);
     let title = format!(" {} ({count}) ", menu.query);
     let keys = lang::t(" `Enter` go to · `O` show file · `Esc` close ");
     let block = popup_block(title, keys, colors);
@@ -2230,14 +2238,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
     if menu.rows.is_empty() {
-        let text = if let Some(why) = &menu.error {
-            format!(" {why} ")
-        } else if menu.loading {
-            lang::t(" Searching… ").into()
-        } else {
-            lang::t(" Nothing found ").into()
-        };
-        frame.render_widget(Paragraph::new(text).fg(colors.muted), inner);
+        draw_media_empty(frame, inner, menu, colors);
         return;
     }
     let items: Vec<ListItem> = menu
@@ -2251,9 +2252,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
                 Span::from(" ")
             };
             let who = truncate(&names.author(row.sender, row.outgoing), 16);
-            let when = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(row.date), 0)
-                .single()
-                .map_or(String::new(), |t| lang::day_month(&t));
+            let when = media_date(row.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(3 + head.width());
             ListItem::new(Line::from(vec![
@@ -2269,6 +2268,151 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
         inner,
         &mut ListState::default().with_selected(Some(menu.selected)),
     );
+}
+
+/// How many matches a media browser has, for its title: TDLib's count, or
+/// what came in so far, with an ellipsis while more pages may.
+fn media_count(menu: &search::MediaMenu) -> String {
+    if menu.total >= 0 {
+        menu.total.to_string()
+    } else if menu.done {
+        menu.rows.len().to_string()
+    } else {
+        format!("{}…", menu.rows.len())
+    }
+}
+
+/// "2 Oct" for a match's date, for the media browser.
+fn media_date(date: i32) -> String {
+    chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0)
+        .single()
+        .map_or(String::new(), |t| lang::day_month(&t))
+}
+
+/// What an empty media browser says instead of its rows: why the search
+/// failed, that it's still going, or that nothing matched.
+fn draw_media_empty(frame: &mut Frame, area: Rect, menu: &search::MediaMenu, colors: &Colors) {
+    let text = if let Some(why) = &menu.error {
+        format!(" {why} ")
+    } else if menu.loading {
+        lang::t(" Searching… ").into()
+    } else {
+        lang::t(" Nothing found ").into()
+    };
+    frame.render_widget(Paragraph::new(text).fg(colors.muted), area);
+}
+
+/// Rows of a media grid cell's picture.
+const MEDIA_IMAGE_ROWS: u16 = 4;
+/// Rows of a grid cell: a gap above its picture, then the picture.
+const MEDIA_SLOT_ROWS: u16 = MEDIA_IMAGE_ROWS + 1;
+/// Rows of cells the grid shows at most, on a window high enough.
+const MEDIA_MAX_GRID_ROWS: u16 = 4;
+
+/// A photo or video search's matches as a grid of their previews: the
+/// newest at the top left, the oldest at the bottom right of the last
+/// page. The page is the cursor's: turning it snaps to whole pages. The
+/// cursor sits on the selection color under its cell; a cell whose
+/// picture hasn't come yet, or never will, says what it holds instead,
+/// and the line under the grid names the match the cursor is on.
+fn draw_media_grid(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &mut search::MediaMenu,
+    images: &mut Images,
+    names: &messages::Names,
+    columns: usize,
+    colors: &Colors,
+) {
+    // A cell's picture is about as wide as it's tall in pixels, like the
+    // sticker panel's.
+    let font = images.font_size();
+    let (fw, fh) = (f32::from(font.width.max(1)), f32::from(font.height.max(1)));
+    let cols = ((f32::from(MEDIA_IMAGE_ROWS) * fh / fw).round() as u16).clamp(4, 12);
+    // A column either side of a picture, for the cursor's color.
+    let slot_cols = cols + 2;
+    let columns = columns
+        .clamp(search::GRID_MIN_COLUMNS, search::GRID_MAX_COLUMNS)
+        .min(usize::from(
+            (area.width.saturating_sub(2) / slot_cols).max(1),
+        ));
+    let grid_rows =
+        ((area.height.saturating_sub(4)) / MEDIA_SLOT_ROWS).clamp(1, MEDIA_MAX_GRID_ROWS);
+    // The window keeps its size however many matches are in or stream in.
+    let width = (columns as u16 * slot_cols + 2).min(area.width);
+    let height = (grid_rows * MEDIA_SLOT_ROWS + 3).min(area.height);
+    let popup = center(area, width, height);
+
+    let page_size = columns * usize::from(grid_rows);
+    menu.grid_columns = columns;
+    menu.grid_page = page_size;
+    let (page, pages) = menu.page();
+
+    let count = media_count(menu);
+    let title = format!(" {} ({count}) · {page}/{pages} ", menu.query);
+    let keys = lang::t(" `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close ");
+    let block = popup_block(title, keys, colors);
+    let inner = block.inner(popup);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(block, popup);
+    if menu.rows.is_empty() {
+        draw_media_empty(frame, inner, menu, colors);
+        return;
+    }
+    let [grid, detail] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+
+    let first = menu.selected / page_size * page_size;
+    for (i, row) in menu.rows.iter().enumerate().skip(first).take(page_size) {
+        let (r, c) = ((i - first) / columns, (i - first) % columns);
+        let slot = Rect {
+            x: grid.x + c as u16 * slot_cols,
+            y: grid.y + r as u16 * MEDIA_SLOT_ROWS + 1,
+            width: slot_cols,
+            height: MEDIA_IMAGE_ROWS,
+        }
+        .intersection(grid);
+        if i == menu.selected {
+            frame
+                .buffer_mut()
+                .set_style(slot, Style::new().bg(colors.selection));
+        }
+        let picture = Rect {
+            x: slot.x + 1,
+            width: cols.min(slot.width.saturating_sub(1)),
+            ..slot
+        };
+        if let Some(preview) = &row.preview {
+            images.want(preview, cols, MEDIA_IMAGE_ROWS, false);
+            let at = ratatui_image::sliced::SignedPosition::from((0, 0));
+            if images.draw(frame, picture, at, |i| {
+                i.get(preview, cols, MEDIA_IMAGE_ROWS, false)
+            }) {
+                continue;
+            }
+        }
+        // No picture (yet, or this match has none): say what it holds.
+        let middle = Rect {
+            y: picture.y + picture.height / 2,
+            height: 1.min(picture.height),
+            ..picture
+        };
+        let text = truncate(&row.label, usize::from(picture.width));
+        frame.render_widget(Paragraph::new(text).fg(colors.muted).centered(), middle);
+    }
+
+    // The match the cursor is on, under the grid.
+    if let Some(row) = menu.current() {
+        let who = names.author(row.sender, row.outgoing);
+        let when = media_date(row.date);
+        let got = if row.downloaded { "✓ " } else { "" };
+        let line = format!(" {got}{who} · {when} · {}", row.label);
+        let room = usize::from(detail.width.saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(truncate(&line, room)).fg(colors.muted),
+            detail,
+        );
+    }
 }
 
 /// A bot's alert, answering a button: its words, wrapped, until Enter.
@@ -3052,10 +3196,18 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
-        _ if app.media_menu.is_some() => (
-            normal,
-            lang::t("  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close"),
-        ),
+        _ if app.media_menu.is_some() => {
+            let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
+                && app.images.draws_photos();
+            let hints = if grid {
+                lang::t(
+                    "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close",
+                )
+            } else {
+                lang::t("  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close")
+            };
+            (normal, hints)
+        }
         _ if app.button_menu.as_ref().is_some_and(|m| m.reply) => (
             normal,
             lang::t("  `h/j/k/l` choose · `Enter` send its words · `Esc` close"),

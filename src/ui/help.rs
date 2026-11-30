@@ -181,8 +181,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "/",
                 lang::key(
-                    "Search the whole chat; a has: search lists every match in a media browser",
+                    "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews",
                 ),
+            ),
+            (
+                "- / =",
+                lang::key("In the media grid: fewer / more columns of previews (3 to 5)"),
             ),
             (
                 "from: has:",

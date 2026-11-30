@@ -821,8 +821,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Record a voice message: V again stops it, y sends it" => {
             "Ghi một tin nhắn thoại: V lần nữa để dừng, y để gửi"
         }
-        "Search the whole chat; a has: search lists every match in a media browser" => {
-            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện"
+        "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews" => {
+            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện, ảnh và video thành lưới ảnh thu nhỏ"
+        }
+        "In the media grid: fewer / more columns of previews (3 to 5)" => {
+            "Trong lưới phương tiện: ít / nhiều cột ảnh thu nhỏ hơn (3 đến 5)"
         }
         "In a search: from:@alice, from:me, from:this or from:a name; has:photo (video, media, file, link, voice, note, gif, audio)" => {
             "Khi tìm: from:@alice, from:me, from:this hoặc from:tên; has:photo (video, media, file, link, voice, note, gif, audio)"
@@ -1175,6 +1178,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Enter` go to · `O` show file · `Esc` close " => {
             " `Enter` đi đến · `O` hiện tệp · `Esc` đóng "
         }
+        " `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close " => {
+            " `Enter` đi đến · `O` hiện tệp · `-`/`=` cột · `Esc` đóng "
+        }
         " Searching… " => " Đang tìm… ",
         " Nothing found " => " Không tìm thấy ",
         " Open " => " Mở ",
@@ -1308,6 +1314,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
+        }
+        "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close" => {
+            "  `h/l` ô · `j/k` hàng · `Ctrl-d/u` trang · `-`/`=` cột · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
         }
         "  `h/j/k/l` choose · `Enter` send its words · `Esc` close" => {
             "  `h/j/k/l` chọn · `Enter` gửi nội dung nút · `Esc` đóng"

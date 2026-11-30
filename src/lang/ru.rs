@@ -865,8 +865,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Paste a photo, files or text from the clipboard" => {
             "Вставить фото, файлы или текст из буфера"
         }
-        "Search the whole chat; a has: search lists every match in a media browser" => {
-            "Поиск по всему чату; с has: — все совпадения списком медиа"
+        "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews" => {
+            "Поиск по всему чату; с has: — все совпадения в медиабраузере, фото и видео сеткой превью"
+        }
+        "In the media grid: fewer / more columns of previews (3 to 5)" => {
+            "В сетке медиа: меньше / больше колонок превью (3–5)"
         }
         "In a search: from:@alice, from:me, from:this or from:a name; has:photo (video, media, file, link, voice, note, gif, audio)" => {
             "В поиске: from:@alice, from:me, from:this или from:имя; has:photo (video, media, file, link, voice, note, gif, audio)"
@@ -1220,6 +1223,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Enter` go to · `O` show file · `Esc` close " => {
             " `Enter` перейти · `O` показать файл · `Esc` закрыть "
         }
+        " `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close " => {
+            " `Enter` перейти · `O` показать файл · `-`/`=` колонки · `Esc` закрыть "
+        }
         " Searching… " => " Ищу… ",
         " Nothing found " => " Ничего не найдено ",
         " Open " => " Открыть ",
@@ -1356,6 +1362,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `O` показать файл · `Esc` закрыть"
+        }
+        "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close" => {
+            "  `h/l` ячейка · `j/k` ряд · `Ctrl-d/u` страница · `-`/`=` колонки · `Enter` перейти · `O` показать файл · `Esc` закрыть"
         }
         "  `h/j/k/l` choose · `Enter` send its words · `Esc` close" => {
             "  `h/j/k/l` выбор · `Enter` отправить её текст · `Esc` закрыть"

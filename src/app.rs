@@ -904,6 +904,10 @@ pub struct App {
     pub pinned_menu: Option<PinnedMenu>,
     /// The media browser a `/` search with `has:` opens.
     pub media_menu: Option<MediaMenu>,
+    /// Columns in the media browser's grid of previews; `-` and `=`
+    /// change them (search::GRID_MIN_COLUMNS..=GRID_MAX_COLUMNS), kept
+    /// between its windows.
+    pub media_columns: usize,
     /// `:timer`: how long messages in a secret chat last.
     pub timer_menu: Option<TimerMenu>,
     /// `:key`: a secret chat's key, to compare.
@@ -1031,6 +1035,9 @@ pub struct App {
     /// it was zoomed to, and its size in pixels, which an image sent as a
     /// file has only once it's decoded.
     shown_in_viewer: Option<(i32, Option<usize>, (u32, u32))>,
+    /// The media grid the last frame showed, by its page and columns, when
+    /// the terminal can draw it (Images::draws_photos).
+    shown_media_grid: Option<(usize, usize)>,
     /// The terminal's cells changed size in pixels, so the next frame is
     /// drawn on a cleared screen: sixel and iTerm2 pictures drawn the old
     /// size would stay on it.
@@ -1093,6 +1100,7 @@ impl App {
             pin_menu: None,
             pinned_menu: None,
             media_menu: None,
+            media_columns: search::GRID_DEFAULT_COLUMNS,
             timer_menu: None,
             key_view: None,
             photo_view: None,
@@ -1153,6 +1161,7 @@ impl App {
             unread_chats: 0,
             shown_viewing: None,
             shown_in_viewer: None,
+            shown_media_grid: None,
             cells_resized: false,
             motion: Motion::default(),
             relogin: false,
@@ -1239,14 +1248,23 @@ impl App {
                 let photo = self.images.measured_photo(&v.photo);
                 (v.photo.file_id, v.zoom, (photo.width, photo.height))
             });
+            // The media grid's pictures too: its page or columns changing,
+            // or it opening or closing, leaves the old ones behind.
+            let media_grid = self
+                .media_menu
+                .as_ref()
+                .filter(|m| m.wants_grid() && self.images.draws_photos())
+                .map(|m| (m.selected / m.grid_page.max(1), self.media_columns));
             if ((self.shown_viewing.is_some() && viewing != self.shown_viewing)
-                || in_viewer != self.shown_in_viewer)
+                || in_viewer != self.shown_in_viewer
+                || media_grid != self.shown_media_grid)
                 && self.images.paints_over()
             {
                 let _ = terminal.clear();
             }
             self.shown_viewing = viewing;
             self.shown_in_viewer = in_viewer;
+            self.shown_media_grid = media_grid;
             if std::mem::take(&mut self.cells_resized) {
                 let _ = terminal.clear();
             }
@@ -5378,29 +5396,54 @@ impl App {
 
     /// The media browser takes all keys while it's up: Enter goes to the
     /// message under the cursor, where its file opens as any message's.
+    /// The grid of previews a photo or video search shows moves by its
+    /// rows and pages; its `-` and `=` change the columns.
     fn on_media_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let grid =
+            self.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && self.images.draws_photos();
         let Some(menu) = self.media_menu.as_mut() else {
             return;
         };
+        // Enter goes to the message; `l` does too in the list, where it
+        // has no cell to the right to move to.
+        if matches!(key.code, KeyCode::Enter) || (matches!(key.code, KeyCode::Char('l')) && !grid) {
+            let id = menu.current().map(|r| r.id);
+            self.media_menu = None;
+            if let Some(id) = id {
+                // Ctrl-o comes back.
+                if let Some(here) = self.here() {
+                    self.jumps.leave(here);
+                }
+                self.jump_to_message(id);
+            }
+            return;
+        }
         match key.code {
+            KeyCode::Char('j') | KeyCode::Down if grid => menu.move_by_grid(menu.grid_columns, 1),
+            KeyCode::Char('k') | KeyCode::Up if grid => menu.move_by_grid(menu.grid_columns, -1),
+            KeyCode::Char('h') | KeyCode::Left if grid => menu.move_by(-1),
+            KeyCode::Char('l') | KeyCode::Right if grid => menu.move_by(1),
+            KeyCode::Char('d') if ctrl && grid => menu.move_by_grid(menu.grid_page, 1),
+            KeyCode::Char('u') if ctrl && grid => menu.move_by_grid(menu.grid_page, -1),
+            KeyCode::PageDown if grid => menu.move_by_grid(menu.grid_page, 1),
+            KeyCode::PageUp if grid => menu.move_by_grid(menu.grid_page, -1),
+            KeyCode::Char('-') if grid => {
+                self.media_columns = self
+                    .media_columns
+                    .saturating_sub(1)
+                    .max(search::GRID_MIN_COLUMNS)
+            }
+            KeyCode::Char('=') if grid => {
+                self.media_columns = (self.media_columns + 1).min(search::GRID_MAX_COLUMNS)
+            }
             KeyCode::Char('j') | KeyCode::Down => menu.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => menu.move_by(-1),
             KeyCode::Char('d') if ctrl => menu.move_by(20),
             KeyCode::Char('u') if ctrl => menu.move_by(-20),
             KeyCode::Char('g') => menu.jump(false),
             KeyCode::Char('G') => menu.jump(true),
-            KeyCode::Enter | KeyCode::Char('l') => {
-                let id = menu.current().map(|r| r.id);
-                self.media_menu = None;
-                if let Some(id) = id {
-                    // Ctrl-o comes back.
-                    if let Some(here) = self.here() {
-                        self.jumps.leave(here);
-                    }
-                    self.jump_to_message(id);
-                }
-            }
-            KeyCode::Esc | KeyCode::Char('q' | 'h') => self.media_menu = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.media_menu = None,
+            KeyCode::Char('h') if !grid => self.media_menu = None,
             // As `O` on its message: downloaded first if need be, then
             // shown in the file manager.
             KeyCode::Char('O') => {
@@ -9975,6 +10018,154 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_search_shows_a_grid_of_previews() {
+        use ratatui_image::picker::ProtocolType;
+
+        let mut app = test_app("mediagrid");
+        app.focus = Focus::Messages;
+        let none = KeyModifiers::NONE;
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        app.images = Images::new(picker, unbounded_channel().0);
+        let row = |id: i64| crate::search::MediaRow {
+            id,
+            label: format!("photo {id}"),
+            sender: crate::messages::Sender::User(1),
+            outgoing: false,
+            date: 0,
+            file_id: None,
+            downloaded: false,
+            preview: Some(crate::messages::Preview {
+                file_id: id as i32,
+                width: 800,
+                height: 600,
+                thumbnail: None,
+                sticker: false,
+            }),
+        };
+        let mut menu = crate::search::MediaMenu::new(
+            "has:photo".into(),
+            crate::search::parse("has:photo").unwrap(),
+        );
+        menu.rows = (1..=13).map(row).collect();
+        menu.done = true;
+        app.media_menu = Some(menu);
+
+        // The grid's metrics come from its drawing, newest at the top
+        // left: the first row is photos 1 to 4, photo 5 under photo 1.
+        let shown = screen(&mut app);
+        let at = |needle: &str| {
+            shown
+                .iter()
+                .enumerate()
+                .find_map(|(y, line)| line.find(needle).map(|x| (y, x)))
+                .unwrap_or_else(|| panic!("{needle} on screen: {}", shown.join("\n")))
+        };
+        let menu = app.media_menu.as_ref().unwrap();
+        assert_eq!(menu.grid_columns, 4);
+        let page = menu.grid_page;
+        assert_eq!(page % 4, 0, "whole rows: {page}");
+        let (one, five) = (at("photo 1"), at("photo 5"));
+        assert_eq!(one.0, at("photo 2").0, "a row across");
+        assert!(at("photo 2").1 > one.1, "newer on the left");
+        assert!(five.0 > one.0, "the next row under it");
+        let text = shown.join("\n");
+        assert!(text.contains("has:photo (13) · 1/2"), "title: {text}");
+        assert!(text.contains("· photo 1"), "the cursor's match: {text}");
+
+        // The keys move by cells, rows and pages; h and l move, not close
+        // or open.
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(app.media_menu.as_ref().unwrap().selected, 4, "a row down");
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.media_menu.as_ref().unwrap().selected, 3, "a cell left");
+        assert!(app.media_menu.is_some(), "h moves in the grid");
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(app.media_menu.as_ref().unwrap().selected, 4, "l moves too");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let wanted = (4 + page).min(12);
+        assert_eq!(
+            app.media_menu.as_ref().unwrap().selected,
+            wanted,
+            "a page down"
+        );
+        let text = screen(&mut app).join("\n");
+        assert!(text.contains("· 2/2"), "the second page: {text}");
+
+        // - and = change the columns, 3 to 5.
+        press(&mut app, KeyCode::Char('-'), none);
+        assert_eq!(app.media_columns, 3);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('='), none);
+        }
+        assert_eq!(app.media_columns, 5, "no more than 5");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('-'), none);
+        }
+        assert_eq!(app.media_columns, 3, "no fewer than 3");
+
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.media_menu.is_none());
+    }
+
+    #[test]
+    fn other_media_searches_keep_the_list() {
+        use ratatui_image::picker::ProtocolType;
+
+        let mut app = test_app("medialist");
+        app.focus = Focus::Messages;
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        app.images = Images::new(picker, unbounded_channel().0);
+        let row = |id: i64| crate::search::MediaRow {
+            id,
+            label: format!("photo {id}"),
+            sender: crate::messages::Sender::User(1),
+            outgoing: false,
+            date: 0,
+            file_id: Some(id as i32),
+            downloaded: true,
+            preview: Some(crate::messages::Preview {
+                file_id: id as i32,
+                width: 800,
+                height: 600,
+                thumbnail: None,
+                sticker: false,
+            }),
+        };
+        // A file search lists, even where photos would draw.
+        let mut menu = crate::search::MediaMenu::new(
+            "has:file".into(),
+            crate::search::parse("has:file").unwrap(),
+        );
+        menu.rows = vec![row(1)];
+        app.media_menu = Some(menu);
+        let text = screen(&mut app).join("\n");
+        assert!(text.contains("✓ photo 1"), "a list row: {text}");
+        assert_eq!(
+            app.media_menu.as_ref().unwrap().grid_columns,
+            0,
+            "no grid drawn"
+        );
+
+        // And a photo search lists where the terminal draws only blocks.
+        app.images = Images::new(Picker::halfblocks(), unbounded_channel().0);
+        let mut menu = crate::search::MediaMenu::new(
+            "has:photo".into(),
+            crate::search::parse("has:photo").unwrap(),
+        );
+        menu.rows = vec![row(1)];
+        app.media_menu = Some(menu);
+        let text = screen(&mut app).join("\n");
+        assert!(text.contains("✓ photo 1"), "a list row: {text}");
+        assert_eq!(
+            app.media_menu.as_ref().unwrap().grid_columns,
+            0,
+            "no grid without photos"
+        );
+    }
+
+    #[test]
     fn from_turns_me_a_name_or_a_known_username_into_a_sender() {
         let mut app = test_app("search-from");
         let resolve = |app: &App, typed: &str| {
@@ -11376,6 +11567,7 @@ mod tests {
             date: 0,
             file_id: Some(42),
             downloaded: true,
+            preview: None,
         }];
         app.media_menu = Some(menu);
         app.focus = Focus::Messages;

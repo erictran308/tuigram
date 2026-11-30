@@ -319,6 +319,10 @@ pub struct MediaRow {
     pub file_id: Option<i32>,
     /// The file is on this computer already.
     pub downloaded: bool,
+    /// Its photo or its video's thumbnail, for the grid's cell. None for
+    /// what shows none (a video TDLib couldn't take one of), or seen only
+    /// while open.
+    pub preview: Option<crate::messages::Preview>,
 }
 
 impl MediaRow {
@@ -349,9 +353,18 @@ impl MediaRow {
                 .filter(|_| crate::viewer::cant_copy(msg).is_none())
                 .map(|f| f.id),
             downloaded: msg.file.as_ref().is_some_and(|f| f.downloaded),
+            preview: msg.preview.clone(),
         }
     }
 }
+
+/// Columns the media browser's grid of previews starts with; `-` and `=`
+/// change them between GRID_MIN_COLUMNS and GRID_MAX_COLUMNS.
+pub const GRID_DEFAULT_COLUMNS: usize = 4;
+/// The fewest columns the grid takes.
+pub const GRID_MIN_COLUMNS: usize = 3;
+/// The most columns the grid takes.
+pub const GRID_MAX_COLUMNS: usize = 5;
 
 /// The media browser: every match of a `/` search with `has:` in one
 /// list, paged from Telegram until done. Enter goes to the message.
@@ -375,6 +388,11 @@ pub struct MediaMenu {
     pub loading: bool,
     /// Why the search failed, if it did: shown in the window.
     pub error: Option<String>,
+    /// Columns the grid was last drawn with; 0 before that, and in the
+    /// list the other `has:` filters get.
+    pub grid_columns: usize,
+    /// Cells of the grid per page in the last draw.
+    pub grid_page: usize,
 }
 
 impl MediaMenu {
@@ -390,6 +408,8 @@ impl MediaMenu {
             done: false,
             loading: false,
             error: None,
+            grid_columns: 0,
+            grid_page: 0,
         }
     }
 
@@ -432,6 +452,30 @@ impl MediaMenu {
     /// The row under the cursor.
     pub fn current(&self) -> Option<&MediaRow> {
         self.rows.get(self.selected)
+    }
+
+    /// True for the filters the grid of previews shows: photos and videos.
+    /// The terminal has its say too (`Images::draws_photos`): every check
+    /// for the grid is this and it.
+    pub fn wants_grid(&self) -> bool {
+        matches!(self.ask.has, Some(Has::Photo | Has::Video | Has::Media))
+    }
+
+    /// Down (`delta` > 0) or up the grid: by a row (`by` columns) or a
+    /// page of it. The cursor stops at the last match, however short the
+    /// last row is.
+    pub fn move_by_grid(&mut self, by: usize, delta: isize) {
+        self.move_by(delta.saturating_mul(by.max(1) as isize));
+    }
+
+    /// The page the cursor is on and how many pages there are, 1-based,
+    /// for the title.
+    pub fn page(&self) -> (usize, usize) {
+        let size = self.grid_page.max(1);
+        (
+            self.selected / size + 1,
+            self.rows.len().div_ceil(size).max(1),
+        )
     }
 }
 
@@ -503,6 +547,7 @@ mod tests {
             date: 0,
             file_id: Some(id as i32),
             downloaded: false,
+            preview: None,
         };
         menu.rows = vec![row(9), row(7), row(5)];
         assert_eq!(menu.current().unwrap().id, 9);
@@ -516,6 +561,80 @@ mod tests {
         assert_eq!(menu.current().unwrap().id, 5);
         menu.jump(false);
         assert_eq!(menu.current().unwrap().id, 9);
+    }
+
+    #[test]
+    fn a_search_of_photos_and_videos_wants_the_grid() {
+        for words in ["has:photo", "has:video", "has:media"] {
+            let menu = MediaMenu::new(words.into(), parse(words).unwrap());
+            assert!(menu.wants_grid(), "{words}");
+        }
+        for words in ["has:file", "has:gif", "cats"] {
+            let menu = MediaMenu::new(words.into(), parse(words).unwrap());
+            assert!(!menu.wants_grid(), "{words}");
+        }
+    }
+
+    #[test]
+    fn the_media_grid_moves_by_rows_and_pages() {
+        let mut menu = MediaMenu::new("has:photo".into(), parse("has:photo").unwrap());
+        let row = |id| MediaRow {
+            id,
+            label: format!("photo {id}"),
+            sender: Sender::User(1),
+            outgoing: false,
+            date: 0,
+            file_id: None,
+            downloaded: false,
+            preview: None,
+        };
+        menu.rows = (1..=10).map(row).collect();
+        menu.grid_columns = 3;
+        menu.grid_page = 6; // 3 columns of 2 rows
+
+        // Down a row from the second cell of the first.
+        menu.selected = 1;
+        menu.move_by_grid(menu.grid_columns, 1);
+        assert_eq!(menu.selected, 4);
+        menu.move_by_grid(menu.grid_columns, -1);
+        assert_eq!(menu.selected, 1);
+
+        // The last row is short (10 = 3 full rows and 1): down from its
+        // cell stops on the last match.
+        menu.selected = 9;
+        menu.move_by_grid(menu.grid_columns, 1);
+        assert_eq!(menu.selected, 9);
+        menu.selected = 7;
+        menu.move_by_grid(menu.grid_columns, 1);
+        assert_eq!(menu.selected, 9, "clamped, not past the end");
+
+        // Pages: 6 cells each, so two of them.
+        assert_eq!(menu.page(), (2, 2));
+        menu.selected = 0;
+        menu.move_by_grid(menu.grid_page, 1);
+        assert_eq!(menu.selected, 6);
+        assert_eq!(menu.page(), (2, 2));
+        menu.move_by_grid(menu.grid_page, 1);
+        assert_eq!(menu.selected, 9, "no page past the last match");
+        menu.move_by_grid(menu.grid_page, -1);
+        assert_eq!(menu.selected, 3, "a page up, not the start of one");
+        menu.selected = 0;
+        assert_eq!(menu.page(), (1, 2));
+    }
+
+    #[test]
+    fn a_media_row_keeps_its_messages_preview() {
+        let (_, mut msg) = crate::messages::tests::page([1]).remove(0);
+        assert!(MediaRow::of_msg(1, &msg).preview.is_none());
+        msg.preview = Some(crate::messages::Preview {
+            file_id: 7,
+            width: 800,
+            height: 600,
+            thumbnail: None,
+            sticker: false,
+        });
+        let row = MediaRow::of_msg(1, &msg);
+        assert_eq!(row.preview.as_ref().map(|p| p.file_id), Some(7));
     }
 
     #[test]
