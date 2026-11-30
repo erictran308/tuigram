@@ -323,6 +323,8 @@ pub struct MediaRow {
     /// what shows none (a video TDLib couldn't take one of), or seen only
     /// while open.
     pub preview: Option<crate::messages::Preview>,
+    /// The preview is cut to a circle: a video message's still.
+    pub round: bool,
 }
 
 impl MediaRow {
@@ -354,6 +356,7 @@ impl MediaRow {
                 .map(|f| f.id),
             downloaded: msg.file.as_ref().is_some_and(|f| f.downloaded),
             preview: msg.preview.clone(),
+            round: msg.video.is_some(),
         }
     }
 }
@@ -454,11 +457,14 @@ impl MediaMenu {
         self.rows.get(self.selected)
     }
 
-    /// True for the filters the grid of previews shows: photos and videos.
-    /// The terminal has its say too (`Images::draws_photos`): every check
-    /// for the grid is this and it.
+    /// True for the filters the grid of previews shows: photos, videos
+    /// and video messages. The terminal has its say too
+    /// (`Images::draws_photos`): every check for the grid is this and it.
     pub fn wants_grid(&self) -> bool {
-        matches!(self.ask.has, Some(Has::Photo | Has::Video | Has::Media))
+        matches!(
+            self.ask.has,
+            Some(Has::Photo | Has::Video | Has::Media | Has::Note)
+        )
     }
 
     /// Down (`delta` > 0) or up the grid: by a row (`by` columns) or a
@@ -548,6 +554,7 @@ mod tests {
             file_id: Some(id as i32),
             downloaded: false,
             preview: None,
+            round: false,
         };
         menu.rows = vec![row(9), row(7), row(5)];
         assert_eq!(menu.current().unwrap().id, 9);
@@ -565,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_search_of_photos_and_videos_wants_the_grid() {
-        for words in ["has:photo", "has:video", "has:media"] {
+        for words in ["has:photo", "has:video", "has:media", "has:note"] {
             let menu = MediaMenu::new(words.into(), parse(words).unwrap());
             assert!(menu.wants_grid(), "{words}");
         }
@@ -587,6 +594,7 @@ mod tests {
             file_id: None,
             downloaded: false,
             preview: None,
+            round: false,
         };
         menu.rows = (1..=10).map(row).collect();
         menu.grid_columns = 3;

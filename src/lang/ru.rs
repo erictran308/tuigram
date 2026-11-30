@@ -865,8 +865,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Paste a photo, files or text from the clipboard" => {
             "Вставить фото, файлы или текст из буфера"
         }
-        "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews" => {
-            "Поиск по всему чату; с has: — все совпадения в медиабраузере, фото и видео сеткой превью"
+        "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews" => {
+            "Поиск по всему чату; с has: — все совпадения в медиабраузере, фото, видео и видеосообщения сеткой превью"
         }
         "In the media grid: fewer / more columns of previews (3 to 5)" => {
             "В сетке медиа: меньше / больше колонок превью (3–5)"

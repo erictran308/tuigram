@@ -821,8 +821,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Record a voice message: V again stops it, y sends it" => {
             "Ghi một tin nhắn thoại: V lần nữa để dừng, y để gửi"
         }
-        "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews" => {
-            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện, ảnh và video thành lưới ảnh thu nhỏ"
+        "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews" => {
+            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện, ảnh, video và video tròn thành lưới ảnh thu nhỏ"
         }
         "In the media grid: fewer / more columns of previews (3 to 5)" => {
             "Trong lưới phương tiện: ít / nhiều cột ảnh thu nhỏ hơn (3 đến 5)"

@@ -2383,10 +2383,10 @@ fn draw_media_grid(
             ..slot
         };
         if let Some(preview) = &row.preview {
-            images.want(preview, cols, MEDIA_IMAGE_ROWS, false);
+            images.want(preview, cols, MEDIA_IMAGE_ROWS, row.round);
             let at = ratatui_image::sliced::SignedPosition::from((0, 0));
             if images.draw(frame, picture, at, |i| {
-                i.get(preview, cols, MEDIA_IMAGE_ROWS, false)
+                i.get(preview, cols, MEDIA_IMAGE_ROWS, row.round)
             }) {
                 continue;
             }

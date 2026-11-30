@@ -181,7 +181,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "/",
                 lang::key(
-                    "Search the whole chat; a has: search lists every match in a media browser, photos and videos as a grid of previews",
+                    "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews",
                 ),
             ),
             (
