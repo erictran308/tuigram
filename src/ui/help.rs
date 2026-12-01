@@ -21,7 +21,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("?", lang::key("This help, and settings")),
             (
                 ":",
-                lang::key("Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout"),
+                lang::key(
+                    "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout",
+                ),
             ),
             (
                 "s",

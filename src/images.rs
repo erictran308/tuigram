@@ -815,8 +815,10 @@ impl Images {
     }
 
     pub fn on_downloaded(&mut self, file_id: i32, path: Option<String>) {
-        let state =
-            path.map_or(FileState::Failed(std::time::Instant::now()), FileState::Ready);
+        let state = path.map_or(
+            FileState::Failed(std::time::Instant::now()),
+            FileState::Ready,
+        );
         self.files.insert(file_id, state);
     }
 
@@ -844,8 +846,7 @@ impl Images {
                 self.add_ready(event.key, image);
             }
             Err(_) => {
-                self.failed
-                    .insert(event.key, std::time::Instant::now());
+                self.failed.insert(event.key, std::time::Instant::now());
                 if !event.key.thumbnail {
                     self.files.insert(
                         event.key.file_id,
@@ -1030,9 +1031,7 @@ impl Images {
                         .get_mut(&key)
                         .and_then(|a| a.image.kitty.as_mut())
                 } else {
-                    self.ready
-                        .get_mut(&key)
-                        .and_then(|(e, _)| e.kitty.as_mut())
+                    self.ready.get_mut(&key).and_then(|(e, _)| e.kitty.as_mut())
                 };
                 if let Some(kitty) = kitty {
                     kitty.code = Some(code.clone());
@@ -1765,9 +1764,10 @@ mod tests {
             "still cooling down"
         );
 
-        images
-            .files
-            .insert(3, FileState::Failed(std::time::Instant::now() - RETRY_AFTER));
+        images.files.insert(
+            3,
+            FileState::Failed(std::time::Instant::now() - RETRY_AFTER),
+        );
         images.want(&preview(3), 4, 2, false);
         images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
         assert!(
@@ -1780,9 +1780,7 @@ mod tests {
     async fn a_failed_decode_is_built_again_after_its_cooldown() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut images = Images::new(Picker::halfblocks(), tx);
-        images
-            .failed
-            .insert(key(7), std::time::Instant::now());
+        images.failed.insert(key(7), std::time::Instant::now());
         images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
         assert!(
             !images.building.contains_key(&(0, key(7))),
@@ -1793,10 +1791,7 @@ mod tests {
             .failed
             .insert(key(7), std::time::Instant::now() - RETRY_AFTER);
         images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
-        assert!(
-            images.building.contains_key(&(0, key(7))),
-            "tried again"
-        );
+        assert!(images.building.contains_key(&(0, key(7))), "tried again");
         images.on_built(rx.recv().await.unwrap());
         assert!(images.get(&preview(7), 4, 2, false).is_some());
     }

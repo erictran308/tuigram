@@ -1332,7 +1332,14 @@ impl Tg {
         secret: bool,
         schedule_at: Option<i32>,
     ) {
-        self.send_formatted(chat_id, topic, markdown(text), reply_to, secret, schedule_at);
+        self.send_formatted(
+            chat_id,
+            topic,
+            markdown(text),
+            reply_to,
+            secret,
+            schedule_at,
+        );
     }
 
     /// Sends text as it is, without making its Markdown formatting: a

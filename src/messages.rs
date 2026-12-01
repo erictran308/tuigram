@@ -2151,9 +2151,8 @@ impl OpenChat {
             // pane: the cursor stays. Else it goes to the nearest whole
             // message in the direction scrolled, or to the one the window
             // is inside of.
-            let whole = |(_, start, end): &(i64, usize, usize)| {
-                *start >= top && *end <= top + height
-            };
+            let whole =
+                |(_, start, end): &(i64, usize, usize)| *start >= top && *end <= top + height;
             let through = |(_, start, end): &(i64, usize, usize)| {
                 end - start > height && *start < top && top + height <= *end
             };

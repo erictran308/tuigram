@@ -41,8 +41,7 @@ pub fn parse(input: &str, now: DateTime<Local>) -> Result<i32, String> {
             local((now.date_naive() + Duration::days(1)).and_time(time))?
         }
     } else {
-        let moment =
-            NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M").map_err(|_| wrong())?;
+        let moment = NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M").map_err(|_| wrong())?;
         local(moment)?
     };
     if when <= now {
@@ -106,13 +105,30 @@ mod tests {
 
     #[test]
     fn minutes_from_now() {
-        assert_eq!(parse("+45", now()).unwrap(), (now() + Duration::minutes(45)).timestamp() as i32);
-        assert_eq!(parse("+1", now()).unwrap(), (now() + Duration::minutes(1)).timestamp() as i32);
+        assert_eq!(
+            parse("+45", now()).unwrap(),
+            (now() + Duration::minutes(45)).timestamp() as i32
+        );
+        assert_eq!(
+            parse("+1", now()).unwrap(),
+            (now() + Duration::minutes(1)).timestamp() as i32
+        );
     }
 
     #[test]
     fn anything_else_is_an_error() {
-        for input in ["", "+", "+0", "+-5", "+1.5", "25:00", "12:60", "2026-13-01 10:00", "soon", "18:30:00"] {
+        for input in [
+            "",
+            "+",
+            "+0",
+            "+-5",
+            "+1.5",
+            "25:00",
+            "12:60",
+            "2026-13-01 10:00",
+            "soon",
+            "18:30:00",
+        ] {
             assert!(parse(input, now()).is_err(), "{input:?}");
         }
     }

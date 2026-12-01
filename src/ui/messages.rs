@@ -687,7 +687,9 @@ fn scroll_top(
         // only a wheel turn leaves the view there ([`OpenChat::scroll_lines`]).
         let through = open.selected == Some(sel.id)
             && sel.end - sel.start > height
-            && open.scroll.is_some_and(|a| a.msg_id == sel.id && a.offset > 0);
+            && open
+                .scroll
+                .is_some_and(|a| a.msg_id == sel.id && a.offset > 0);
         if sel.start < top && !through {
             top = sel.start;
         } else if sel.end > top + height && !through {
@@ -3944,7 +3946,10 @@ mod tests {
         let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
         open.messages.insert(0, msg(false, 1_790_000_000, &text));
         for i in 1..11i32 {
-            open.messages.insert(i as i64, msg(false, 1_790_000_000 + i, &format!("after {i}")));
+            open.messages.insert(
+                i as i64,
+                msg(false, 1_790_000_000 + i, &format!("after {i}")),
+            );
         }
         open.selected = Some(0);
         let rows = render(&mut open, true);

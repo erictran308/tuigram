@@ -3687,15 +3687,23 @@ impl App {
         }
         if schedule_at.is_some() && !open.attachments.is_empty() {
             self.status = Some(
-                lang::t("Scheduled messages take text only: drop the files (Esc in Normal mode) first")
-                    .into(),
+                lang::t(
+                    "Scheduled messages take text only: drop the files (Esc in Normal mode) first",
+                )
+                .into(),
             );
             return;
         }
         let reply_to = open.take_reply();
         if open.attachments.is_empty() {
-            self.tg
-                .send_text(open.chat_id, open.topic, text, reply_to, secret, schedule_at);
+            self.tg.send_text(
+                open.chat_id,
+                open.topic,
+                text,
+                reply_to,
+                secret,
+                schedule_at,
+            );
             // Sending a text clears the draft.
             open.draft = (String::new(), None);
         } else {
@@ -3735,8 +3743,10 @@ impl App {
         }
         if !open.attachments.is_empty() {
             self.status = Some(
-                lang::t("Scheduled messages take text only: drop the files (Esc in Normal mode) first")
-                    .into(),
+                lang::t(
+                    "Scheduled messages take text only: drop the files (Esc in Normal mode) first",
+                )
+                .into(),
             );
             return;
         }
@@ -9160,10 +9170,7 @@ mod tests {
 
         // Over the chat list it still moves the cursor chat by chat.
         let ids = app.chats.ids();
-        let at = ids
-            .iter()
-            .position(|id| Some(*id) == app.selected)
-            .unwrap();
+        let at = ids.iter().position(|id| Some(*id) == app.selected).unwrap();
         let next = ids[(at + 1).min(ids.len() - 1)];
         let row = app
             .mouse
