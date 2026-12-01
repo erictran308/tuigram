@@ -809,10 +809,10 @@ pub struct App {
     /// The forum open, whose topics show in a pane of their own; `open`
     /// is then one of its topics, if any.
     pub forum: Option<Forum>,
-    /// A forum read topic by topic after `R` in the chat list: its chat id
-    /// and the page request whose answer is still owed, until the last page
-    /// comes ([`App::read_forum_page`]).
-    read_forum: Option<(i64, u32)>,
+    /// A forum read topic by topic after `R` in the chat list: its chat id,
+    /// the page request whose answer is still owed, and the offset that was
+    /// asked with — until the last page comes ([`App::read_forum_page`]).
+    read_forum: Option<(i64, u32, topics::Offset)>,
     /// The message being written. Cleared when switching chats.
     pub composer: TextArea<'static>,
     pub images: Images,
@@ -1488,8 +1488,11 @@ impl App {
                 // A forum read from the chat list takes its own pages: the
                 // topics pane may not be open at all, and what arrives is
                 // read rather than shown.
-                if self.read_forum == Some((chat_id, request)) {
-                    self.read_forum_page(chat_id, request, page.as_ref());
+                let owed = self
+                    .read_forum
+                    .filter(|(id, asked, _)| *id == chat_id && *asked == request);
+                if let Some((chat_id, _, from)) = owed {
+                    self.read_forum_page(chat_id, from, page.as_ref());
                 } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
                     forum.add_page(request, page.as_ref());
                     // A forum's topics start with its first page; the cursor
@@ -4164,15 +4167,16 @@ impl App {
         }
         let request = self.topics_asked.wrapping_add(1);
         self.topics_asked = request;
-        self.read_forum = Some((chat_id, request));
-        self.tg
-            .forum_topics(chat_id, request, topics::Offset::default());
+        let from = topics::Offset::default();
+        self.read_forum = Some((chat_id, request, from));
+        self.tg.forum_topics(chat_id, request, from);
     }
 
-    /// A page of topics for [`App::read_forum`]: every unread one is read
-    /// up to its newest message, then the page after it is asked for,
-    /// until TDLib stops naming one.
-    fn read_forum_page(&mut self, chat_id: i64, request: u32, page: Option<&ForumTopics>) {
+    /// A page of topics for [`App::read_forum`]: every unread one is read up
+    /// to its newest message, then the page after it is asked for. A page
+    /// that names nothing new, or the same place again, ends it: TDLib's
+    /// next offset going in circles would otherwise ask forever.
+    fn read_forum_page(&mut self, chat_id: i64, from: topics::Offset, page: Option<&ForumTopics>) {
         self.read_forum = None;
         let Some(page) = page else {
             self.status = Some(lang::t("Its topics couldn't be read").into());
@@ -4191,10 +4195,11 @@ impl App {
             message_id: page.next_offset_message_id,
             topic_id: page.next_offset_forum_topic_id,
         };
-        if next != topics::Offset::default() {
-            let asked = request.wrapping_add(1);
-            self.read_forum = Some((chat_id, asked));
-            self.tg.forum_topics(chat_id, asked, next);
+        if next != topics::Offset::default() && next != from && !page.topics.is_empty() {
+            let request = self.topics_asked.wrapping_add(1);
+            self.topics_asked = request;
+            self.read_forum = Some((chat_id, request, next));
+            self.tg.forum_topics(chat_id, request, next);
             return;
         }
         self.finish_forum_read(chat_id);
@@ -10758,7 +10763,7 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), none);
         assert!(app.confirm.is_none(), "the ask is spent");
         assert_eq!(
-            app.read_forum.map(|(id, _)| id),
+            app.read_forum.map(|(id, _, _)| id),
             Some(forum_id),
             "its topics are asked for"
         );
