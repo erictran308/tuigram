@@ -7,7 +7,7 @@
 //! came with the message (or chat) stands in.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,9 +36,10 @@ use crate::tg::Tg;
 /// tiny). Triangle filtering keeps the enlarged thumbnail soft, not blocky.
 const RESIZE: Resize = Resize::Scale(Some(FilterType::Triangle));
 
-/// Chat photos kept encoded; the ones drawn longest ago go first. Enough for
-/// several screens of the list.
-const MAX_AVATARS: usize = 300;
+/// Chat photos kept encoded; the ones drawn longest ago go first. Room for
+/// a long chat list: past the cap, scrolling back to an evicted one made it
+/// a colored square until it decoded again.
+const MAX_AVATARS: usize = 512;
 
 /// One encoded image: a photo (or its thumbnail) at one size in cells.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -324,6 +325,12 @@ pub fn contained<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
 /// An image still building after this long counts as failed.
 const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A failed download or decode is tried again after this long, while the
+/// image is still on screen: downloads fail transiently (the network, a proxy
+/// change), and TDLib won't be asked again on its own, so without a retry a
+/// chat photo that failed once stayed a colored square forever.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Like `image::load_from_memory`, within [`limits`].
 fn decode_bytes(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
@@ -375,7 +382,8 @@ pub struct ImageEvent {
 enum FileState {
     Downloading,
     Ready(String),
-    Failed,
+    /// When it failed: retried after [`RETRY_AFTER`].
+    Failed(std::time::Instant),
 }
 
 /// An encoded chat photo.
@@ -451,8 +459,8 @@ pub struct Images {
     /// in, and when. One of an older generation keeps its place until it's
     /// done: its thread still decodes, taking as much memory.
     building: HashMap<(u64, Key), std::time::Instant>,
-    /// Keys that failed to decode; never retried.
-    failed: HashSet<Key>,
+    /// Keys that failed to decode, and when: retried after [`RETRY_AFTER`].
+    failed: HashMap<Key, std::time::Instant>,
     files: HashMap<i32, FileState>,
     /// Where TDLib keeps its database and downloads: see
     /// [`from_this_computer`]. None known, no file is.
@@ -494,7 +502,7 @@ impl Images {
             avatars: HashMap::new(),
             avatar_clock: 0,
             building: HashMap::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             files: HashMap::new(),
             tdlib_dirs: Arc::new([]),
             pixels: HashMap::new(),
@@ -626,7 +634,7 @@ impl Images {
 
     /// True when the photo can't be shown: its download or decode failed.
     pub fn is_broken(&self, photo: &Preview) -> bool {
-        matches!(self.files.get(&photo.file_id), Some(FileState::Failed))
+        matches!(self.files.get(&photo.file_id), Some(FileState::Failed(_)))
     }
 
     /// Called while drawing, for each photo on screen. `round` cuts it to a
@@ -711,8 +719,11 @@ impl Images {
                         (false, false) => Ok(open_photo(&path, &tdlib_dirs)?),
                     });
                 }
-                Some(FileState::Downloading | FileState::Failed) => {}
-                None => {
+                Some(FileState::Downloading) => {}
+                Some(FileState::Failed(at)) if at.elapsed() < RETRY_AFTER => {}
+                // A download that failed (or one past its cooldown) is asked
+                // for again: TDLib reports it no more otherwise.
+                Some(FileState::Failed(_)) | None => {
                     self.files.insert(photo.file_id, FileState::Downloading);
                     tg.download(photo.file_id);
                 }
@@ -748,6 +759,16 @@ impl Images {
                 u32::from(cols) * u32::from(font.width),
                 u32::from(rows) * u32::from(font.height),
             );
+            // A failed chat photo's download is asked for again once its
+            // cooldown passed: it stays a colored square forever otherwise.
+            let retry = matches!(
+                self.files.get(&photo.file_id),
+                Some(FileState::Failed(at)) if at.elapsed() >= RETRY_AFTER
+            );
+            if retry {
+                tg.download_quiet(photo.file_id);
+                self.files.insert(photo.file_id, FileState::Downloading);
+            }
             let file = self
                 .files
                 .entry(photo.file_id)
@@ -777,7 +798,8 @@ impl Images {
     }
 
     pub fn on_downloaded(&mut self, file_id: i32, path: Option<String>) {
-        let state = path.map_or(FileState::Failed, FileState::Ready);
+        let state =
+            path.map_or(FileState::Failed(std::time::Instant::now()), FileState::Ready);
         self.files.insert(file_id, state);
     }
 
@@ -805,9 +827,13 @@ impl Images {
                 self.add_ready(event.key, image);
             }
             Err(_) => {
-                self.failed.insert(event.key);
+                self.failed
+                    .insert(event.key, std::time::Instant::now());
                 if !event.key.thumbnail {
-                    self.files.insert(event.key.file_id, FileState::Failed);
+                    self.files.insert(
+                        event.key.file_id,
+                        FileState::Failed(std::time::Instant::now()),
+                    );
                 }
             }
         }
@@ -1062,18 +1088,23 @@ impl Images {
         self.building.retain(|&(started_in, key), started| {
             let alive = started.elapsed() < BUILD_TIMEOUT;
             if !alive && started_in == generation {
-                failed.insert(key);
+                failed.insert(key, std::time::Instant::now());
             }
             alive
         });
-        // Those still decoding for an older generation count too.
+        // Those still decoding for an older generation count too. A failed
+        // one is tried again once its cooldown passed.
+        let failed_recently = failed
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < RETRY_AFTER);
         if built
             || self.building.contains_key(&(generation, key))
-            || self.failed.contains(&key)
+            || failed_recently
             || self.building.len() >= MAX_BUILDING
         {
             return;
         }
+        self.failed.remove(&key);
         self.building
             .insert((generation, key), std::time::Instant::now());
         let picker = self.picker.clone();
@@ -1338,7 +1369,7 @@ mod tests {
         images.build(key(99), || Ok(DynamicImage::new_rgba8(8, 8)));
         assert!(images.building.contains_key(&(0, key(99))), "its turn came");
         assert!(
-            images.failed.contains(&key(0)),
+            images.failed.contains_key(&key(0)),
             "the stuck one counts as failed"
         );
     }
@@ -1629,6 +1660,54 @@ mod tests {
         assert!(decode_bytes(&png(512, 512)).is_ok());
         let error = decode_bytes(&png(5000, 1)).unwrap_err();
         assert!(matches!(error, image::ImageError::Limits(_)), "{error}");
+    }
+
+    #[test]
+    fn a_failed_download_is_tried_again_after_its_cooldown() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.on_downloaded(3, None);
+        images.want(&preview(3), 4, 2, false);
+        images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
+        assert!(
+            matches!(images.files.get(&3), Some(FileState::Failed(_))),
+            "still cooling down"
+        );
+
+        images
+            .files
+            .insert(3, FileState::Failed(std::time::Instant::now() - RETRY_AFTER));
+        images.want(&preview(3), 4, 2, false);
+        images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
+        assert!(
+            matches!(images.files.get(&3), Some(FileState::Downloading)),
+            "tried again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_decode_is_built_again_after_its_cooldown() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images
+            .failed
+            .insert(key(7), std::time::Instant::now());
+        images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
+        assert!(
+            !images.building.contains_key(&(0, key(7))),
+            "still cooling down"
+        );
+
+        images
+            .failed
+            .insert(key(7), std::time::Instant::now() - RETRY_AFTER);
+        images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
+        assert!(
+            images.building.contains_key(&(0, key(7))),
+            "tried again"
+        );
+        images.on_built(rx.recv().await.unwrap());
+        assert!(images.get(&preview(7), 4, 2, false).is_some());
     }
 
     /// Whether the image at `path` is shown, with TDLib keeping its files
