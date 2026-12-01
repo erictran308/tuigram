@@ -346,6 +346,8 @@ Environment variables:
 
 ## Development
 
+All of tuigram's code is written by [Claude](https://www.anthropic.com/claude), Anthropic's AI, through [Claude Code](https://claude.com/claude-code). [CLAUDE.md](CLAUDE.md) holds the instructions it works from.
+
 ```sh
 git clone https://github.com/erictran308/tuigram && cd tuigram
 cargo run       # uses the same data folder as the installed app, or TG_DATA_DIR
