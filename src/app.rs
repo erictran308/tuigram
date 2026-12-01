@@ -4269,13 +4269,12 @@ impl App {
         let Some(read) = self.read_forum.take() else {
             return;
         };
-        if self
-            .chats
-            .get(read.chat_id)
-            .is_some_and(|c| c.marked_unread)
-        {
-            self.tg.mark_unread(read.chat_id, false);
-        }
+        // The list row shows the chat's own unread count, and TDLib sends a
+        // new one only when the chat itself is viewed: reading its topics
+        // one by one leaves every topic empty and the row still marked. So
+        // the chat is read too, up to its newest message, which takes the
+        // marker set by hand with it.
+        self.mark_chat_read(read.chat_id, None);
         self.status = Some(lang::t("Its topics are read").into());
     }
 
