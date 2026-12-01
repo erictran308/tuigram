@@ -15,7 +15,7 @@ use tdlib_rs::enums::{
     AuthenticationCodeType, AuthorizationState, ChatMemberStatus, ConnectionState, MessageSender,
     MessageTopic, NotificationType, OptionValue, ProxyType, Update, UserType,
 };
-use tdlib_rs::types::{ForumTopics, Message, Proxy, UpdateNotificationGroup};
+use tdlib_rs::types::{ForumTopic, ForumTopics, Message, Proxy, UpdateNotificationGroup};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
@@ -796,6 +796,16 @@ pub enum Focus {
     Input,
 }
 
+/// A forum read topic by topic after `R` in the chat list: the page of
+/// topics still owed and the offset it was asked at, plus the topics whose
+/// newest message the page didn't say — `GetForumTopics` leaves it null,
+/// and only `getForumTopic` loads it. The read ends when both run dry.
+pub struct ForumRead {
+    pub chat_id: i64,
+    page: Option<(u32, topics::Offset)>,
+    topics: HashSet<(i64, i32)>,
+}
+
 pub struct App {
     tg: Tg,
     pub screen: Screen,
@@ -809,10 +819,9 @@ pub struct App {
     /// The forum open, whose topics show in a pane of their own; `open`
     /// is then one of its topics, if any.
     pub forum: Option<Forum>,
-    /// A forum read topic by topic after `R` in the chat list: its chat id,
-    /// the page request whose answer is still owed, and the offset that was
-    /// asked with — until the last page comes ([`App::read_forum_page`]).
-    read_forum: Option<(i64, u32, topics::Offset)>,
+    /// A forum read topic by topic after `R` in the chat list, until TDLib
+    /// has answered every page and every topic it had to ask about.
+    read_forum: Option<ForumRead>,
     /// The message being written. Cleared when switching chats.
     pub composer: TextArea<'static>,
     pub images: Images,
@@ -1488,11 +1497,12 @@ impl App {
                 // A forum read from the chat list takes its own pages: the
                 // topics pane may not be open at all, and what arrives is
                 // read rather than shown.
-                let owed = self
+                if self
                     .read_forum
-                    .filter(|(id, asked, _)| *id == chat_id && *asked == request);
-                if let Some((chat_id, _, from)) = owed {
-                    self.read_forum_page(chat_id, from, page.as_ref());
+                    .as_ref()
+                    .is_some_and(|r| r.chat_id == chat_id)
+                {
+                    self.read_forum_page(chat_id, request, page.as_ref());
                 } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
                     forum.add_page(request, page.as_ref());
                     // A forum's topics start with its first page; the cursor
@@ -1506,7 +1516,15 @@ impl App {
                 topic_id,
                 topic,
             } => {
-                if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
+                // A topic a forum read asked for itself, because its page
+                // didn't name the newest message: read up to it now.
+                if self
+                    .read_forum
+                    .as_ref()
+                    .is_some_and(|r| r.topics.contains(&(chat_id, topic_id)))
+                {
+                    self.read_forum_topic(chat_id, topic_id, topic.as_deref());
+                } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
                     match topic {
                         Some(topic) => forum.upsert(&topic),
                         None => forum.not_found(topic_id),
@@ -4143,73 +4161,114 @@ impl App {
 
     /// Reads every topic of a forum, which one `viewMessages` can't do:
     /// it reads a single topic, while the chat's unread count is the sum
-    /// of them all. From the pane the topics are known, so they're read
-    /// at once; from the chat list they come page by page as TDLib sends
-    /// them ([`App::read_forum_page`]).
+    /// of them all. TDLib is asked for the topics a page at a time, and
+    /// then for every topic whose newest message the page didn't name
+    /// ([`App::read_forum_page`], [`App::read_forum_topic`]).
     fn read_forum(&mut self, chat_id: i64) {
-        if self.forum.as_ref().is_some_and(|f| f.chat_id == chat_id) {
-            let unread: Vec<(i32, i64)> = self
-                .forum
-                .as_ref()
-                .map(|f| {
-                    f.topics()
-                        .iter()
-                        .filter(|t| t.unread > 0 && t.newest() != 0)
-                        .map(|t| (t.id, t.newest()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (topic, newest) in unread {
-                self.tg.view_messages(chat_id, Some(topic), vec![newest]);
-            }
-            self.finish_forum_read(chat_id);
-            return;
-        }
         let request = self.topics_asked.wrapping_add(1);
         self.topics_asked = request;
         let from = topics::Offset::default();
-        self.read_forum = Some((chat_id, request, from));
+        self.read_forum = Some(ForumRead {
+            chat_id,
+            page: Some((request, from)),
+            topics: HashSet::new(),
+        });
         self.tg.forum_topics(chat_id, request, from);
     }
 
-    /// A page of topics for [`App::read_forum`]: every unread one is read up
-    /// to its newest message, then the page after it is asked for. A page
-    /// that names nothing new, or the same place again, ends it: TDLib's
-    /// next offset going in circles would otherwise ask forever.
-    fn read_forum_page(&mut self, chat_id: i64, from: topics::Offset, page: Option<&ForumTopics>) {
-        self.read_forum = None;
-        let Some(page) = page else {
-            self.status = Some(lang::t("Its topics couldn't be read").into());
+    /// A page of topics for a read under way: the unread ones whose newest
+    /// message the page names are read at once; the rest are asked for one
+    /// by one, since only `getForumTopic` says what their newest is. A page
+    /// naming nothing new, or the same place again, ends the paging: TDLib's
+    /// offset going in circles would otherwise ask forever.
+    fn read_forum_page(&mut self, chat_id: i64, request: u32, page: Option<&ForumTopics>) {
+        let Some(read) = self.read_forum.as_mut() else {
             return;
         };
-        for topic in &page.topics {
-            if topic.unread_count > 0
-                && let Some(last) = &topic.last_message
-            {
-                self.tg
-                    .view_messages(chat_id, Some(topic.info.forum_topic_id), vec![last.id]);
-            }
+        if read.chat_id != chat_id || read.page.map(|(asked, _)| asked) != Some(request) {
+            return;
         }
+        // Where this page was asked from, kept for the next page's offset:
+        // TDLib naming the same place again means paging that goes in
+        // circles, which would ask forever.
+        let from = read.page.map(|(_, from)| from).unwrap_or_default();
+        read.page = None;
+        let Some(page) = page else {
+            self.status = Some(lang::t("Its topics couldn't be read").into());
+            self.finish_forum_read();
+            return;
+        };
         let next = topics::Offset {
             date: page.next_offset_date,
             message_id: page.next_offset_message_id,
             topic_id: page.next_offset_forum_topic_id,
         };
-        if next != topics::Offset::default() && next != from && !page.topics.is_empty() {
+        let more = !page.topics.is_empty() && next != topics::Offset::default() && next != from;
+        let mut read_now = Vec::new();
+        let mut alone = Vec::new();
+        for topic in &page.topics {
+            if topic.unread_count == 0 {
+                continue;
+            }
+            let id = topic.info.forum_topic_id;
+            match &topic.last_message {
+                Some(last) => read_now.push((id, last.id)),
+                None => alone.push(id),
+            }
+        }
+        read.topics.extend(alone.iter().map(|id| (chat_id, *id)));
+        if more {
             let request = self.topics_asked.wrapping_add(1);
             self.topics_asked = request;
-            self.read_forum = Some((chat_id, request, next));
-            self.tg.forum_topics(chat_id, request, next);
-            return;
+            read.page = Some((request, next));
         }
-        self.finish_forum_read(chat_id);
+        let page_ask = read.page;
+        for (id, newest) in read_now {
+            self.tg.view_messages(chat_id, Some(id), vec![newest]);
+        }
+        for id in alone {
+            self.tg.forum_topic(chat_id, id);
+        }
+        if let Some((request, from)) = page_ask {
+            self.tg.forum_topics(chat_id, request, from);
+        }
+        self.finish_forum_read();
     }
 
-    /// A forum read whole: a marker set by hand goes with it, as it does
+    /// A topic asked for by [`App::read_forum_page`], now saying what its
+    /// newest message is: read up to it. One that's gone reads nothing and
+    /// isn't asked again.
+    fn read_forum_topic(&mut self, chat_id: i64, topic_id: i32, topic: Option<&ForumTopic>) {
+        if let Some(read) = self.read_forum.as_mut() {
+            read.topics.remove(&(chat_id, topic_id));
+        }
+        if let Some(last) = topic.and_then(|t| t.last_message.as_ref()) {
+            self.tg
+                .view_messages(chat_id, Some(topic_id), vec![last.id]);
+        }
+        self.finish_forum_read();
+    }
+
+    /// A forum read whole, once TDLib has answered every page and every
+    /// topic asked about: a marker set by hand goes with it, as it does
     /// when a chat is read the same way.
-    fn finish_forum_read(&mut self, chat_id: i64) {
-        if self.chats.get(chat_id).is_some_and(|c| c.marked_unread) {
-            self.tg.mark_unread(chat_id, false);
+    fn finish_forum_read(&mut self) {
+        if !self
+            .read_forum
+            .as_ref()
+            .is_some_and(|r| r.page.is_none() && r.topics.is_empty())
+        {
+            return;
+        }
+        let Some(read) = self.read_forum.take() else {
+            return;
+        };
+        if self
+            .chats
+            .get(read.chat_id)
+            .is_some_and(|c| c.marked_unread)
+        {
+            self.tg.mark_unread(read.chat_id, false);
         }
         self.status = Some(lang::t("Its topics are read").into());
     }
@@ -10763,10 +10822,111 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), none);
         assert!(app.confirm.is_none(), "the ask is spent");
         assert_eq!(
-            app.read_forum.map(|(id, _, _)| id),
-            Some(forum_id),
+            app.read_forum
+                .as_ref()
+                .map(|r| (r.chat_id, r.page.is_some())),
+            Some((forum_id, true)),
             "its topics are asked for"
         );
+    }
+
+    /// `GetForumTopics` says "last message in the topic; may be null if
+    /// unknown", and for a forum nobody opened it usually is. A page of
+    /// such topics read nothing at all before: the read was over the moment
+    /// the page arrived. Now every topic the page left blank is asked for
+    /// itself, and the read waits for those answers.
+    #[test]
+    fn a_forum_read_asks_for_the_topics_a_page_left_blank() {
+        let mut app = test_app("mark-read");
+        let none = KeyModifiers::NONE;
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.selected = Some(forum_id);
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        let asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
+
+        let topics = vec![topic(11, "First", 3, 2), topic(12, "Second", 2, 1)];
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: asked,
+            page: Some(topics_page(topics, 2)),
+        });
+        assert!(app.read_forum.is_some(), "the page said nothing");
+        assert_eq!(
+            app.read_forum.as_ref().unwrap().topics.len(),
+            2,
+            "each topic is asked for"
+        );
+
+        // Half way: one answer in, the read still waits for the other.
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: 11,
+            topic: Some(Box::new(topic(11, "First", 3, 2))),
+        });
+        assert!(
+            app.read_forum.as_ref().is_some_and(|r| r.topics.len() == 1),
+            "one owed yet"
+        );
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: 12,
+            topic: Some(Box::new(topic(12, "Second", 2, 1))),
+        });
+        assert!(app.read_forum.is_none(), "nothing owed");
+        assert_eq!(app.status.as_deref(), Some("Its topics are read"));
+    }
+
+    /// A topic as `GetForumTopics` sends it: unread, but without its last
+    /// message, which only `getForumTopic` brings.
+    fn topic(id: i32, name: &str, order: i64, unread: i32) -> ForumTopic {
+        ForumTopic {
+            info: tdlib_rs::types::ForumTopicInfo {
+                chat_id: 0,
+                forum_topic_id: id,
+                name: name.into(),
+                icon: tdlib_rs::types::ForumTopicIcon {
+                    color: 0,
+                    custom_emoji_id: 0,
+                },
+                creation_date: 0,
+                creator_id: tdlib_rs::enums::MessageSender::User(
+                    tdlib_rs::types::MessageSenderUser { user_id: 2 },
+                ),
+                is_general: false,
+                is_outgoing: false,
+                is_closed: false,
+                is_hidden: false,
+                is_name_implicit: false,
+            },
+            last_message: None,
+            order,
+            is_pinned: false,
+            unread_count: unread,
+            last_read_inbox_message_id: 0,
+            last_read_outbox_message_id: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            notification_settings: tdlib_rs::types::ChatNotificationSettings::default(),
+            draft_message: None,
+        }
+    }
+
+    fn topics_page(topics: Vec<ForumTopic>, total: i32) -> ForumTopics {
+        ForumTopics {
+            total_count: total,
+            topics,
+            next_offset_date: 0,
+            next_offset_message_id: 0,
+            next_offset_forum_topic_id: 0,
+        }
     }
 
     #[test]
