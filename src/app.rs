@@ -4207,13 +4207,15 @@ impl App {
         let mut read_now = Vec::new();
         let mut alone = Vec::new();
         for topic in &page.topics {
-            if topic.unread_count == 0 {
-                continue;
-            }
             let id = topic.info.forum_topic_id;
             match &topic.last_message {
-                Some(last) => read_now.push((id, last.id)),
-                None => alone.push(id),
+                // The page told everything: the topic is unread and its
+                // newest message is named. Read it.
+                Some(last) if topic.unread_count > 0 => read_now.push((id, last.id)),
+                // Anything the page can't tell — no newest message, or the
+                // unread count of a forum it never opened, which comes as
+                // zero — is asked for the topic itself, which does say.
+                _ => alone.push(id),
             }
         }
         read.topics.extend(alone.iter().map(|id| (chat_id, *id)));
@@ -4236,13 +4238,17 @@ impl App {
     }
 
     /// A topic asked for by [`App::read_forum_page`], now saying what its
-    /// newest message is: read up to it. One that's gone reads nothing and
+    /// newest message is and whether anything in it is unread: read up to
+    /// it when there's something to read. One that's gone reads nothing and
     /// isn't asked again.
     fn read_forum_topic(&mut self, chat_id: i64, topic_id: i32, topic: Option<&ForumTopic>) {
         if let Some(read) = self.read_forum.as_mut() {
             read.topics.remove(&(chat_id, topic_id));
         }
-        if let Some(last) = topic.and_then(|t| t.last_message.as_ref()) {
+        if let Some(last) = topic
+            .filter(|t| t.unread_count > 0)
+            .and_then(|t| t.last_message.as_ref())
+        {
             self.tg
                 .view_messages(chat_id, Some(topic_id), vec![last.id]);
         }
@@ -10852,33 +10858,45 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), none);
         let asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
 
-        let topics = vec![topic(11, "First", 3, 2), topic(12, "Second", 2, 1)];
+        // A forum never opened comes back with neither the newest message
+        // nor the unread count — zero everywhere, which says nothing, not
+        // "nothing unread". None of the three may be skipped.
+        let topics = vec![
+            topic(11, "First", 3, 2),
+            topic(12, "Second", 2, 1),
+            topic(13, "Quiet", 1, 0),
+        ];
         app.on_tg(TgEvent::Topics {
             chat_id: forum_id,
             request: asked,
-            page: Some(topics_page(topics, 2)),
+            page: Some(topics_page(topics, 3)),
         });
         assert!(app.read_forum.is_some(), "the page said nothing");
         assert_eq!(
             app.read_forum.as_ref().unwrap().topics.len(),
-            2,
+            3,
             "each topic is asked for"
         );
 
-        // Half way: one answer in, the read still waits for the other.
+        // Half way: one answer in, the read still waits for the others.
         app.on_tg(TgEvent::Topic {
             chat_id: forum_id,
             topic_id: 11,
             topic: Some(Box::new(topic(11, "First", 3, 2))),
         });
         assert!(
-            app.read_forum.as_ref().is_some_and(|r| r.topics.len() == 1),
-            "one owed yet"
+            app.read_forum.as_ref().is_some_and(|r| r.topics.len() == 2),
+            "two owed yet"
         );
         app.on_tg(TgEvent::Topic {
             chat_id: forum_id,
             topic_id: 12,
             topic: Some(Box::new(topic(12, "Second", 2, 1))),
+        });
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: 13,
+            topic: Some(Box::new(topic(13, "Quiet", 1, 0))),
         });
         assert!(app.read_forum.is_none(), "nothing owed");
         assert_eq!(app.status.as_deref(), Some("Its topics are read"));
