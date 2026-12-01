@@ -15,7 +15,7 @@ use tdlib_rs::enums::{
     AuthenticationCodeType, AuthorizationState, ChatMemberStatus, ConnectionState, MessageSender,
     MessageTopic, NotificationType, OptionValue, ProxyType, Update, UserType,
 };
-use tdlib_rs::types::{Message, Proxy, UpdateNotificationGroup};
+use tdlib_rs::types::{ForumTopics, Message, Proxy, UpdateNotificationGroup};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
@@ -307,6 +307,13 @@ pub enum Confirmed {
         /// The forum topic read; `None` for a whole chat.
         topic: Option<i32>,
     },
+    /// Read every topic of this forum. The chat list knows one topic's
+    /// newest message only, so `ReadChat` can't read a forum whole: its
+    /// topics are read one by one, from the cache when the forum is the
+    /// open chat, else page by page as TDLib sends them.
+    ReadForum {
+        chat_id: i64,
+    },
     /// Log out of Telegram on this computer.
     Logout,
     /// Start a secret chat with this person, named `with`.
@@ -337,7 +344,7 @@ impl Confirmed {
             }
             Confirmed::Join { .. } | Confirmed::JoinLink { .. } => lang::t("join"),
             Confirmed::Leave(_) => lang::t("leave"),
-            Confirmed::ReadChat { .. } => lang::t("mark it read"),
+            Confirmed::ReadChat { .. } | Confirmed::ReadForum { .. } => lang::t("mark it read"),
             Confirmed::Logout => lang::t("log out"),
             Confirmed::StartSecret { .. } => lang::t("start it"),
             Confirmed::EndSecret { .. } => lang::t("end it"),
@@ -802,6 +809,10 @@ pub struct App {
     /// The forum open, whose topics show in a pane of their own; `open`
     /// is then one of its topics, if any.
     pub forum: Option<Forum>,
+    /// A forum read topic by topic after `R` in the chat list: its chat id
+    /// and the page request whose answer is still owed, until the last page
+    /// comes ([`App::read_forum_page`]).
+    read_forum: Option<(i64, u32)>,
     /// The message being written. Cleared when switching chats.
     pub composer: TextArea<'static>,
     pub images: Images,
@@ -1001,6 +1012,7 @@ impl App {
             selected: None,
             open: None,
             forum: None,
+            read_forum: None,
             composer: new_composer(),
             images,
             player,
@@ -1473,7 +1485,12 @@ impl App {
                 request,
                 page,
             } => {
-                if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
+                // A forum read from the chat list takes its own pages: the
+                // topics pane may not be open at all, and what arrives is
+                // read rather than shown.
+                if self.read_forum == Some((chat_id, request)) {
+                    self.read_forum_page(chat_id, request, page.as_ref());
+                } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
                     forum.add_page(request, page.as_ref());
                     // A forum's topics start with its first page; the cursor
                     // may already be near the end of a short one.
@@ -4055,10 +4072,10 @@ impl App {
                     return;
                 };
                 // The list only knows a forum's newest message, one
-                // topic's: reading it would leave the others unread.
+                // topic's: reading the chat itself would leave the rest of
+                // its topics unread, so they are read all together.
                 if self.chats.is_forum(chat_id) {
-                    self.status =
-                        Some(lang::t("A forum is read topic by topic, in its topics").into());
+                    self.ask_to_read_forum(chat_id);
                     return;
                 }
                 let Some(chat) = self.chats.get(chat_id) else {
@@ -4095,6 +4112,101 @@ impl App {
         );
         confirm.badge = self.chats.badge(chat_id);
         self.confirm = Some(confirm);
+    }
+
+    /// The ask for a forum picked in the chat list. Its topics aren't
+    /// known here, so the ask names none: it says what reading does and
+    /// reads them all once agreed ([`App::read_forum`]).
+    fn ask_to_read_forum(&mut self, chat_id: i64) {
+        let Some(chat) = self.chats.get(chat_id) else {
+            return;
+        };
+        let mut lines = vec![
+            chat.title.clone(),
+            lang::t("Every topic in it shows as read,").into(),
+            lang::t("on all your devices.").into(),
+        ];
+        if chat.marked_unread {
+            lines.push(lang::t("Its unread marker goes too.").into());
+        }
+        let mut confirm = Confirm::new(
+            lang::t("Mark all its topics as read?"),
+            lines,
+            Confirmed::ReadForum { chat_id },
+        );
+        confirm.badge = self.chats.badge(chat_id);
+        self.confirm = Some(confirm);
+    }
+
+    /// Reads every topic of a forum, which one `viewMessages` can't do:
+    /// it reads a single topic, while the chat's unread count is the sum
+    /// of them all. From the pane the topics are known, so they're read
+    /// at once; from the chat list they come page by page as TDLib sends
+    /// them ([`App::read_forum_page`]).
+    fn read_forum(&mut self, chat_id: i64) {
+        if self.forum.as_ref().is_some_and(|f| f.chat_id == chat_id) {
+            let unread: Vec<(i32, i64)> = self
+                .forum
+                .as_ref()
+                .map(|f| {
+                    f.topics()
+                        .iter()
+                        .filter(|t| t.unread > 0 && t.newest() != 0)
+                        .map(|t| (t.id, t.newest()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (topic, newest) in unread {
+                self.tg.view_messages(chat_id, Some(topic), vec![newest]);
+            }
+            self.finish_forum_read(chat_id);
+            return;
+        }
+        let request = self.topics_asked.wrapping_add(1);
+        self.topics_asked = request;
+        self.read_forum = Some((chat_id, request));
+        self.tg
+            .forum_topics(chat_id, request, topics::Offset::default());
+    }
+
+    /// A page of topics for [`App::read_forum`]: every unread one is read
+    /// up to its newest message, then the page after it is asked for,
+    /// until TDLib stops naming one.
+    fn read_forum_page(&mut self, chat_id: i64, request: u32, page: Option<&ForumTopics>) {
+        self.read_forum = None;
+        let Some(page) = page else {
+            self.status = Some(lang::t("Its topics couldn't be read").into());
+            return;
+        };
+        for topic in &page.topics {
+            if topic.unread_count > 0
+                && let Some(last) = &topic.last_message
+            {
+                self.tg
+                    .view_messages(chat_id, Some(topic.info.forum_topic_id), vec![last.id]);
+            }
+        }
+        let next = topics::Offset {
+            date: page.next_offset_date,
+            message_id: page.next_offset_message_id,
+            topic_id: page.next_offset_forum_topic_id,
+        };
+        if next != topics::Offset::default() {
+            let asked = request.wrapping_add(1);
+            self.read_forum = Some((chat_id, asked));
+            self.tg.forum_topics(chat_id, asked, next);
+            return;
+        }
+        self.finish_forum_read(chat_id);
+    }
+
+    /// A forum read whole: a marker set by hand goes with it, as it does
+    /// when a chat is read the same way.
+    fn finish_forum_read(&mut self, chat_id: i64) {
+        if self.chats.get(chat_id).is_some_and(|c| c.marked_unread) {
+            self.tg.mark_unread(chat_id, false);
+        }
+        self.status = Some(lang::t("Its topics are read").into());
     }
 
     /// The newest message of this chat, or of this topic in it, which
@@ -6866,6 +6978,7 @@ impl App {
                         Confirmed::ReadChat { chat_id, topic } => {
                             self.mark_chat_read(chat_id, topic)
                         }
+                        Confirmed::ReadForum { chat_id } => self.read_forum(chat_id),
                         Confirmed::Logout => self.log_out(),
                         Confirmed::StartSecret { user_id, with } => {
                             let request = format!("{} {with}", lang::t("a secret chat with"));
@@ -10624,7 +10737,9 @@ mod tests {
             Some("Its messages aren't loaded yet")
         );
 
-        // A forum's read inbox is per topic: its topics are read there.
+        // A forum's read inbox is per topic, so reading it whole means
+        // reading its topics: it asks first, like a chat, then waits for
+        // TDLib to name them.
         let forum_id = app
             .chats
             .ids()
@@ -10634,10 +10749,18 @@ mod tests {
             .unwrap();
         app.selected = Some(forum_id);
         press(&mut app, KeyCode::Char('R'), none);
-        assert!(app.confirm.is_none());
+        let confirm = app.confirm.as_ref().expect("a forum asks too");
+        assert!(matches!(
+            confirm.action,
+            Confirmed::ReadForum { chat_id } if chat_id == forum_id
+        ));
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        assert!(app.confirm.is_none(), "the ask is spent");
         assert_eq!(
-            app.status.as_deref(),
-            Some("A forum is read topic by topic, in its topics")
+            app.read_forum.map(|(id, _)| id),
+            Some(forum_id),
+            "its topics are asked for"
         );
     }
 

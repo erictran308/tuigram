@@ -185,15 +185,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Bạn sẽ không nhận được bài đăng của kênh nữa.",
         "Leave this group?" => "Rời nhóm này?",
         "Its messages stop coming to you." => "Bạn sẽ không nhận được tin nhắn của nhóm nữa.",
-        "A forum is read topic by topic, in its topics" => {
-            "Diễn đàn được đọc theo từng chủ đề, trong danh sách chủ đề của nó"
-        }
         "Nothing unread in it" => "Không có gì chưa đọc trong đó",
         "Its messages aren't loaded yet" => "Tin nhắn của nó chưa được tải",
         "Mark all messages as read?" => "Đánh dấu tất cả tin nhắn là đã đọc?",
         "Everything in it shows as read," => "Mọi thứ trong đó sẽ hiển thị là đã đọc,",
         "on all your devices." => "trên tất cả thiết bị của bạn.",
         "Its unread marker goes too." => "Dấu chưa đọc của nó cũng biến mất.",
+        "Mark all its topics as read?" => "Đánh dấu tất cả chủ đề của nó là đã đọc?",
+        "Every topic in it shows as read," => "Mọi chủ đề trong đó sẽ hiển thị là đã đọc,",
+        "Its topics are read" => "Các chủ đề của nó đã được đọc",
+        "Its topics couldn't be read" => "Không thể đọc các chủ đề của nó",
         "Open a chat with someone to start a secret chat with them" => {
             "Hãy mở cuộc trò chuyện với một người để bắt đầu cuộc trò chuyện bí mật với họ"
         }

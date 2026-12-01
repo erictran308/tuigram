@@ -189,15 +189,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Его публикации перестанут к вам приходить.",
         "Leave this group?" => "Покинуть группу?",
         "Its messages stop coming to you." => "Её сообщения перестанут к вам приходить.",
-        "A forum is read topic by topic, in its topics" => {
-            "Форум читается по темам — из его списка тем"
-        }
         "Nothing unread in it" => "В нём нет непрочитанного",
         "Its messages aren't loaded yet" => "Его сообщения ещё не загружены",
         "Mark all messages as read?" => "Отметить все сообщения прочитанными?",
         "Everything in it shows as read," => "Всё в нём покажется прочитанным,",
         "on all your devices." => "на всех ваших устройствах.",
         "Its unread marker goes too." => "Метка «непрочитано» тоже снимется.",
+        "Mark all its topics as read?" => "Отметить все его темы прочитанными?",
+        "Every topic in it shows as read," => "Все его темы покажутся прочитанными,",
+        "Its topics are read" => "Его темы прочитаны",
+        "Its topics couldn't be read" => "Его темы не удалось прочитать",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
         }
