@@ -528,19 +528,27 @@ pub(super) fn draw_photos(
         if y >= i64::from(area.height) || y + i64::from(slot.rows) <= 0 {
             continue;
         }
+        let (skip, shown) = visible_rows(slot.rows, y, area.height);
+        // A slot scrolled off the top keeps its still: the picture can only
+        // be cut from below, so from above it would paint over the border.
         if let Some(player) = inline
             .as_mut()
             .filter(|i| i.message_id == slot.id && i.started())
+            .filter(|_| skip == 0)
         {
-            // The whole slot, not the part on screen: the frame is fit into
-            // it, and cells scrolled away just don't show their slices.
-            player.placement = Some((slot.cols, slot.rows));
-            let (skip, shown) = visible_rows(slot.rows, y, area.height);
+            // The picture is drawn whole from its first placeholder cell, and
+            // the terminal doesn't clip it to the pane: sized to the slot, it
+            // reaches past the pane's bottom whenever the bubble puts the
+            // photo below the pane's first row — over the border and the
+            // status line. So it takes the rows the pane really shows, both
+            // ways, which keeps a note round.
+            let (cols, rows) = picture_cells(slot.cols, slot.rows, shown);
+            player.placement = Some((cols, rows));
             let rect = Rect {
                 x: area.x + slot.x,
                 y: (i64::from(area.y) + y.max(0)) as u16,
                 width: slot.cols.min(area.width.saturating_sub(slot.x)),
-                height: shown,
+                height: rows,
             };
             if rect.height > 0 {
                 if player.in_pepper() {
@@ -596,6 +604,19 @@ fn visible_rows(rows: u16, y: i64, height: u16) -> (u16, u16) {
     let skip = (-y).max(0);
     let shown = (y + i64::from(rows)).min(i64::from(height)) - y.max(0);
     (skip as u16, shown.max(0) as u16)
+}
+
+/// The cells an inline picture is fit into: the slot's own while the pane
+/// shows all of it, else shrunk to the rows it shows — both ways, so a note
+/// stays round. The terminal draws the picture whole from its first
+/// placeholder cell and doesn't clip it to the pane, so a picture sized to
+/// a slot the pane cuts paints over the border and the status line below.
+fn picture_cells(cols: u16, rows: u16, shown: u16) -> (u16, u16) {
+    if shown == 0 || shown >= rows {
+        return (cols, rows);
+    }
+    let shrunk = f64::from(cols) * f64::from(shown) / f64::from(rows.max(1));
+    (shrunk.round().max(1.0) as u16, shown)
 }
 
 /// Size of a photo in cells: as wide as allowed (but not past its own pixels),
@@ -4308,5 +4329,18 @@ mod tests {
         assert_eq!(visible_rows(20, 30, 40), (0, 10));
         // Scrolled past the top and reaching past the bottom at once.
         assert_eq!(visible_rows(60, -5, 40), (5, 40));
+    }
+
+    #[test]
+    fn an_inline_picture_stays_within_the_pane_that_shows_it() {
+        // The pane shows the whole slot: the picture keeps its cells.
+        assert_eq!(picture_cells(30, 20, 20), (30, 20));
+        // Ten rows fall past the pane's bottom: the picture takes what
+        // shows, the same each way, so a note stays round.
+        assert_eq!(picture_cells(30, 20, 10), (15, 10));
+        // Never past the rows the pane has, and never wider than a line.
+        assert_eq!(picture_cells(4, 20, 2), (1, 2));
+        // Nothing of it shows: left as it was, the frame isn't sent at all.
+        assert_eq!(picture_cells(30, 20, 0), (30, 20));
     }
 }
