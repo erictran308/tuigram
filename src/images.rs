@@ -209,11 +209,14 @@ type Dropped = Arc<Mutex<Vec<u32>>>;
 
 /// An image sent with kitty's protocol: the number the terminal knows it by
 /// and the bytes it takes there. Dropping it, wherever that happens, adds
-/// its number to those the terminal is told to delete.
+/// its number to those the terminal is told to delete. `code` is the code
+/// that sends it, kept so a terminal that took the pane over can be sent it
+/// again: ratatui-image makes the code only on an image's first drawing.
 struct KittyImage {
     id: u32,
     bytes: usize,
     dropped: Dropped,
+    code: Option<String>,
 }
 
 impl Drop for KittyImage {
@@ -234,6 +237,11 @@ struct Encoded {
 impl Encoded {
     fn kitty_bytes(&self) -> usize {
         self.kitty.as_ref().map_or(0, |k| k.bytes)
+    }
+
+    /// The code sending the image, kept since it was first made.
+    fn kitty_code(&self) -> Option<&str> {
+        self.kitty.as_ref().and_then(|k| k.code.as_deref())
     }
 }
 
@@ -262,7 +270,12 @@ fn encode(
     let image = Kitty::new(image, size, id, picker.tmux_detected(), compress)?;
     Ok(Encoded {
         image: SlicedProtocol::Kitty(image),
-        kitty: Some(KittyImage { id, bytes, dropped }),
+        kitty: Some(KittyImage {
+            id,
+            bytes,
+            dropped,
+            code: None,
+        }),
     })
 }
 
@@ -487,6 +500,9 @@ pub struct Images {
     /// doesn't revisit the cell when the image arrives after the frame,
     /// so they're sent before that frame (see [`Images::prime_transmits`]).
     untransmitted: Vec<Key>,
+    /// The codes of kitty images to be sent again, to a terminal that took
+    /// the pane over: see [`Images::retransmit`].
+    resend: Vec<String>,
 }
 
 impl Images {
@@ -513,6 +529,7 @@ impl Images {
             kitty_budget: KITTY_BUDGET,
             transmits: Vec::new(),
             untransmitted: Vec::new(),
+            resend: Vec::new(),
         }
     }
 
@@ -922,6 +939,30 @@ impl Images {
         self.ready.clear();
     }
 
+    /// The terminal the pane is attached to changed (a tmux client took it
+    /// over): kitty's protocol keeps the images only in the terminal they
+    /// were sent to, so the placeholders the new one was given name images
+    /// it never got and draws them blank. Queue them all to be sent again.
+    /// True if any are: the screen must then be drawn afresh, since kitty
+    /// doesn't revisit a placeholder that came before its image.
+    pub fn retransmit(&mut self) -> bool {
+        if self.picker.protocol_type() != ProtocolType::Kitty {
+            return false;
+        }
+        self.resend.clear();
+        self.resend.extend(
+            self.ready
+                .values()
+                .filter_map(|(e, _)| e.kitty_code().map(str::to_string))
+                .chain(
+                    self.avatars
+                        .values()
+                        .filter_map(|a| a.image.kitty_code().map(str::to_string)),
+                ),
+        );
+        !self.resend.is_empty()
+    }
+
     /// Drops every encoded image, chat photos too, as tuigram quits: a
     /// terminal speaking kitty's protocol would keep them after it's gone.
     pub fn drop_all(&mut self) {
@@ -948,7 +989,8 @@ impl Images {
     /// finished decoding with the viewer open stayed "Loading…" until a
     /// resize redrew every cell.
     pub fn prime_transmits(&mut self, terminal: &mut Terminal) {
-        let codes = self.pending_transmits();
+        let mut codes = std::mem::take(&mut self.resend);
+        codes.extend(self.pending_transmits());
         if !codes.is_empty() {
             let _ = term::send(terminal, codes);
         }
@@ -957,7 +999,8 @@ impl Images {
     /// The codes sending the [`Images::untransmitted`] images, rendering
     /// each off-screen so its transmit code is made, which its first cell
     /// then holds; the placeholders a frame draws later name an image the
-    /// terminal already has.
+    /// terminal already has. The code is kept on the image, for
+    /// [`Images::retransmit`]: ratatui-image makes it only here.
     fn pending_transmits(&mut self) -> Vec<String> {
         let mut codes = Vec::new();
         for key in std::mem::take(&mut self.untransmitted) {
@@ -972,13 +1015,29 @@ impl Images {
             let area = Rect::new(0, 0, key.cols.max(1), key.rows.max(1));
             let mut buf = Buffer::empty(area);
             SlicedImage::new(image, SignedPosition::from((0, 0))).render(area, &mut buf);
+            let mut code = None;
             'cells: for y in 0..area.height {
                 for x in 0..area.width {
-                    if let Some(code) = transmit_in(&mut buf[(x, y)]) {
-                        codes.push(code);
+                    if let Some(found) = transmit_in(&mut buf[(x, y)]) {
+                        code = Some(found);
                         break 'cells;
                     }
                 }
+            }
+            if let Some(code) = code {
+                let kitty = if key.avatar {
+                    self.avatars
+                        .get_mut(&key)
+                        .and_then(|a| a.image.kitty.as_mut())
+                } else {
+                    self.ready
+                        .get_mut(&key)
+                        .and_then(|(e, _)| e.kitty.as_mut())
+                };
+                if let Some(kitty) = kitty {
+                    kitty.code = Some(code.clone());
+                }
+                codes.push(code);
             }
         }
         codes
@@ -1515,6 +1574,38 @@ mod tests {
         images.insert_ready(key(8), photo());
         images.clear();
         assert!(images.pending_transmits().is_empty());
+    }
+
+    #[test]
+    fn a_new_terminal_is_sent_the_images_it_was_given_placeholders_of() {
+        let mut images = kitty();
+        images.insert_ready(key(7), photo());
+        let avatar = Key {
+            avatar: true,
+            ..key(9)
+        };
+        images.insert_ready(avatar, photo());
+        let codes = images.pending_transmits();
+        assert_eq!(codes.len(), 2, "sent once");
+        assert!(codes[0].contains("i=1,a=T"), "{codes:?}");
+
+        // Nothing waits to be sent anymore; a terminal that took the pane
+        // over never got them, so they're queued again.
+        assert!(images.retransmit());
+        assert_eq!(images.resend.len(), 2, "{:?}", images.resend);
+        assert!(images.resend.iter().all(|c| c.contains("a=T")));
+
+        // And again for the terminal after that one.
+        assert!(images.retransmit());
+        assert_eq!(images.resend.len(), 2);
+    }
+
+    #[test]
+    fn a_halfblocks_terminal_needs_no_retransmits() {
+        let tx = tokio::sync::mpsc::unbounded_channel().0;
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.insert_ready(key(7), photo());
+        assert!(!images.retransmit());
     }
 
     #[test]

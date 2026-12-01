@@ -1459,10 +1459,17 @@ impl App {
         // in pixels without changing its rows and columns. The terminal
         // then says it was resized, or at least, once it's clicked on,
         // that it has focus.
-        if matches!(event, Event::Resize(..) | Event::FocusGained)
-            && self.images.measured(images::measure_cells())
-        {
-            self.cells_resized = true;
+        if matches!(event, Event::Resize(..) | Event::FocusGained) {
+            if self.images.measured(images::measure_cells()) {
+                self.cells_resized = true;
+            } else if matches!(event, Event::Resize(..)) && self.images.retransmit() {
+                // A resize that left the cells as they were: another
+                // terminal took the pane (a tmux client attached), and it
+                // lacks the images its placeholders name. They are sent to
+                // it again, and the screen is drawn afresh so kitty picks
+                // them up.
+                self.cells_resized = true;
+            }
         }
         match event {
             Event::Key(key) => self.on_key(key),
