@@ -22,6 +22,8 @@ mod pins;
 mod poll;
 mod proxy;
 mod reactions;
+mod record;
+mod schedule;
 mod search;
 mod secret;
 mod select;
@@ -68,6 +70,7 @@ async fn main() -> Result<()> {
     // Load config and start TDLib before taking over the terminal, so setup
     // errors print as normal text.
     let config = config::Config::load()?;
+    let data_dir = config.data_dir.clone();
     let settings_path = settings::path(&config.data_dir);
     let settings = settings::Settings::load(&settings_path)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -115,6 +118,12 @@ async fn main() -> Result<()> {
     // cell size in pixels. Must happen before key reading starts.
     tmux::save();
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    // The protocol found, for the tmux client-attached hook that re-runs
+    // tuigram when it started detached and no terminal answered the query.
+    let _ = config::write_whole(
+        &data_dir.join("terminal-protocol"),
+        format!("{:?}", picker.protocol_type()).as_bytes(),
+    );
     // Pasted text arrives as one event instead of keystrokes, so a pasted line
     // break can't send a half-written message.
     execute!(stdout(), EnableBracketedPaste)?;

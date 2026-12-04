@@ -55,8 +55,8 @@ pub struct Topic {
     /// What was left written in it.
     pub draft: Option<Draft>,
     /// The newest message that was sent (not one still on its way), to
-    /// tell when reading reached it.
-    newest: i64,
+    /// tell when reading reached it; 0 if it isn't known.
+    pub newest: i64,
     read_inbox: i64,
 }
 
@@ -322,6 +322,11 @@ impl Forum {
             None => self.topics.push(new),
         }
         self.sort();
+    }
+
+    /// Topic `id` is one the pane shows, or asked TDLib about.
+    pub fn wants(&self, id: i32) -> bool {
+        self.asking.contains(&id) || self.topics.iter().any(|t| t.id == id)
     }
 
     /// TDLib couldn't say how a topic is: it's not asked again until

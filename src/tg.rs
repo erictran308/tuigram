@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1314,7 +1314,9 @@ impl Tg {
     /// a reply to message `reply_to` if given. TDLib first reports it with a
     /// temporary id (`updateNewMessage`), then `updateMessageSendSucceeded`
     /// or `…Failed`. In a `secret` chat, links go without a preview: it
-    /// would be made on Telegram's servers, which would see the link.
+    /// would be made on Telegram's servers, which would see the link. Given
+    /// `schedule_at` (a unix time), it's a scheduled message instead, sent
+    /// by Telegram when that time comes.
     pub fn send_text(
         &self,
         chat_id: i64,
@@ -1322,8 +1324,16 @@ impl Tg {
         text: String,
         reply_to: Option<i64>,
         secret: bool,
+        schedule_at: Option<i32>,
     ) {
-        self.send_formatted(chat_id, topic, markdown(text), reply_to, secret);
+        self.send_formatted(
+            chat_id,
+            topic,
+            markdown(text),
+            reply_to,
+            secret,
+            schedule_at,
+        );
     }
 
     /// Sends text as it is, without making its Markdown formatting: a
@@ -1335,7 +1345,7 @@ impl Tg {
         text: String,
         reply_to: Option<i64>,
     ) {
-        self.send_formatted(chat_id, topic, plain(text), reply_to, false);
+        self.send_formatted(chat_id, topic, plain(text), reply_to, false, None);
     }
 
     fn send_formatted(
@@ -1345,6 +1355,7 @@ impl Tg {
         text: types::FormattedText,
         reply_to: Option<i64>,
         no_preview: bool,
+        schedule_at: Option<i32>,
     ) {
         let link_preview_options = no_preview.then(|| types::LinkPreviewOptions {
             is_disabled: true,
@@ -1355,12 +1366,21 @@ impl Tg {
             link_preview_options,
             clear_draft: true,
         });
+        let options = schedule_at.map(|send_date| types::MessageSendOptions {
+            scheduling_state: Some(enums::MessageSchedulingState::SendAtDate(
+                types::MessageSchedulingStateSendAtDate {
+                    send_date,
+                    repeat_period: 0,
+                },
+            )),
+            ..Default::default()
+        });
         let reply_to = reply_to.map(reply_to_message);
         self.spawn(functions::send_message(
             chat_id,
             forum_topic(topic),
             reply_to,
-            None,
+            options,
             content,
             self.client_id,
         ));
@@ -1392,6 +1412,49 @@ impl Tg {
             content,
             self.client_id,
         ));
+    }
+
+    /// Sends a recorded voice message: Opus in an Ogg file at `temp`, with
+    /// its length and the waveform the bubble will draw. The file is
+    /// deleted once Telegram has the message (the app's
+    /// `updateMessageSendSucceeded` handling sees to it), or at once if the
+    /// message is refused.
+    pub fn send_voice(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        temp: PathBuf,
+        duration: i32,
+        waveform: String,
+    ) {
+        let local = enums::InputFile::Local(types::InputFileLocal {
+            path: temp.to_string_lossy().into_owned(),
+        });
+        let content =
+            enums::InputMessageContent::InputMessageVoiceNote(types::InputMessageVoiceNote {
+                voice_note: local,
+                duration,
+                waveform,
+                caption: None,
+                self_destruct_type: None,
+            });
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let result = functions::send_message(
+                chat_id,
+                forum_topic(topic),
+                None,
+                None,
+                content,
+                client_id,
+            )
+            .await;
+            if let Err(e) = result {
+                let _ = std::fs::remove_file(&temp);
+                let _ = tx.send(TgEvent::Error(e.message));
+            }
+        });
     }
 
     /// Asks for the stickers of a tab of the sticker panel.
@@ -1791,6 +1854,37 @@ impl Tg {
         self.spawn(functions::set_chat_notification_settings(
             chat_id,
             settings,
+            self.client_id,
+        ));
+    }
+
+    /// Sends a poll: its question and answers plain, `anonymous` or with
+    /// the voters shown, taking one answer or, with `several`, more.
+    /// TDLib first reports it with a temporary id (`updateNewMessage`),
+    /// then `updateMessageSendSucceeded` or `…Failed`.
+    pub fn send_poll(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        question: String,
+        answers: Vec<String>,
+        anonymous: bool,
+        several: bool,
+    ) {
+        let content = enums::InputMessageContent::InputMessagePoll(types::InputMessagePoll {
+            question: plain(question),
+            options: answers.into_iter().map(plain).collect(),
+            is_anonymous: anonymous,
+            r#type: enums::PollType::Regular(types::PollTypeRegular {
+                allow_multiple_answers: several,
+            }),
+        });
+        self.spawn(functions::send_message(
+            chat_id,
+            forum_topic(topic),
+            None,
+            None,
+            content,
             self.client_id,
         ));
     }

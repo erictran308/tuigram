@@ -147,6 +147,26 @@ pub fn new_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
     bail!("can't make a folder in {}", parent.display())
 }
 
+/// Writes `bytes` to `path` all at once, readable only by the user: as a new
+/// file renamed over the old one, so a crash halfway leaves the old one, and
+/// a link at `path` is replaced rather than written through.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    // One left by a crash, maybe with other permissions.
+    let _ = std::fs::remove_file(&new);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&new, path)
+}
+
 /// A file the user put in the data folder (a theme, a sound), whole. Links
 /// are followed, but only to a plain file of at most `max` bytes: a link to
 /// `/dev/zero` or a pipe would otherwise hang tuigram, or fill its memory.
@@ -222,6 +242,28 @@ fn var(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_write_replaces_a_link_rather_than_writing_through_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = new_private_dir(&std::env::temp_dir(), "tuigram-write").unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "theirs").unwrap();
+        let path = dir.join("terminal-protocol");
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        write_whole(&path, b"Kitty").unwrap();
+        let (theirs, ours) = (std::fs::read(&elsewhere), std::fs::read(&path));
+        let mode = std::fs::symlink_metadata(&path).map(|m| (m.is_file(), m.permissions().mode()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(theirs.unwrap(), b"theirs", "not written through");
+        assert_eq!(ours.unwrap(), b"Kitty");
+        assert_eq!(
+            mode.unwrap(),
+            (true, 0o100600),
+            "a file of its own, the user's"
+        );
+    }
 
     #[test]
     fn a_private_folder_is_new_and_only_the_users() {

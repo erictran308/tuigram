@@ -317,6 +317,9 @@ mod device {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use device::quietly;
+
+#[cfg(target_os = "linux")]
 mod device {
     use std::collections::VecDeque;
     use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -454,7 +457,7 @@ mod device {
     /// Runs `f` with stderr going nowhere. ALSA's own errors go to `quiet`,
     /// but the libraries it loads for the device (PulseAudio's, JACK's)
     /// print theirs, mostly while connecting, over the screen.
-    fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
         let _one = QUIET.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: plain descriptor calls; the saved stderr is put back and
         // both descriptors closed whatever `f` returns.

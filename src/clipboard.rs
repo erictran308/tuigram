@@ -212,7 +212,7 @@ fn save_image(image: RgbaImage, outbox: &Path) -> Result<PathBuf, Box<dyn std::e
 
 /// The outbox, readable only by you, like the data folder it's in, so what
 /// you pasted stays yours even if that folder's own protection fails.
-fn private_folder(path: &Path) -> std::io::Result<()> {
+pub(crate) fn private_folder(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -221,7 +221,7 @@ fn private_folder(path: &Path) -> std::io::Result<()> {
 }
 
 /// A new file only you can read. Never one that's there already, or a link.
-fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

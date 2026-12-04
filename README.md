@@ -46,7 +46,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Who's who.** `I` shows what a chat is: a person's username, phone and bio, or a group's description and its members, with when they were last seen and who the admins are. `Enter` on someone opens your chat with them.
 - **Feels like Telegram.** Message bubbles with yours on the right, sender names in color, **bold**, *italic*, `code` and spoilers (hidden until `Enter`), reactions under them, ✓ / ✓✓ when yours are sent and read, date separators, "typing…" while someone writes to you, when they were last seen, and unread chats on top.
 - **Open anything.** Press `Enter` on a photo to see it as big as the window allows, right in tuigram: `h` / `l` go through the chat's photos, `j` / `k` zoom in and out, and `o` opens it in your default app, or on a video, file or link to open it in your default app. Telegram links (`t.me/…`) open right in tuigram: the chat, the message, or an invite, which asks before joining.
-- **Voice messages.** They show their waveform and length. `Enter` plays one right in tuigram and pauses it, and the sender sees you listened, as in Telegram.
+- **Voice messages.** They show their waveform and length. `Enter` plays one right in tuigram and pauses it, and the sender sees you listened, as in Telegram. `V` records one from your microphone (`V` again stops, then `y` sends, `Esc` cancels), with its waveform and length.
 - **Send photos and files.** Drop them on the window, paste a screenshot with `p`, or type a path with `a` (Tab completes it). Photos show in the composer before they go, what you write goes with them as the caption, and several photos go as one album.
 - **Notifications.** New messages pop up as system notifications while you're in another window, and the window title counts your unread chats. Telegram's mute settings apply.
 - **Make it yours.** Catppuccin, Tokyo Night, Dracula, Gruvbox, Nord and Rosé Pine themes or [your own](#themes), and highlights that make your important chats stand out.
@@ -177,6 +177,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `h` / `Esc` | Back to the chat list, or from a topic to its forum's topics. To have the list on the right, tick **On the right side of the window** in `?` > **Settings**; `h` and `l` then swap, to follow the screen |
 | `i` | Write a message: `Enter` sends, `Alt-Enter` or `Ctrl-j` starts a new line, `Esc` stops, leaving what you wrote as the chat's draft, on your other devices too. `@name` or `:emoji` shows suggestions, and so does `/` starting a message (the bots' commands); `Tab` puts one in. You stay in Insert mode to write the next one, unless you tick **Back to Normal mode after sending** in `?` > **Settings**. Long lines wrap onto the next row; untick **Wrap long lines onto the next row** there to keep each on one row, scrolled sideways |
 | `Tab` | While writing: stickers. `h/j/k/l` pick one, `H` / `L` switch between Recent, Favorites and your sets, `/` finds stickers by emoji or word, `Enter` sends |
+| `V` | Record a voice message: the status bar counts up while it records, `V` again stops, then `y` sends it (`n` or `Esc` drops it); `Esc` while recording cancels |
 | `y` | Copy the selected message: its text, a link, or the photo or file |
 | `v` | Copy part of the selected message's text: it shows in a popup, where `h/j/k/l`, `w/b/e`, `0/$` and `g/G` move as in vim, `v` starts selecting and `y` copies what's selected. `Esc` stops selecting, then closes |
 | `r` | Reply to the selected message (`Esc` twice cancels the reply) |
@@ -192,14 +193,15 @@ The status bar always shows the keys for where you are. The essentials:
 | `d` | Delete the selected message, for everyone or just you (asks first) |
 | `P` | Pin the selected message: in a chat with one person, for both of you or just you; in a group or channel, with or without a notification. On a pinned message, unpins it. Pinned messages show 📌 by their time, and the newest is in a bar over the chat |
 | `gp` | List the chat's pinned messages: `Enter` goes to one (`Ctrl-o` comes back), `P` unpins it |
-| `/` | Search chat names, or messages in the open chat. In a chat, filters go with the words: `from:@alice` (or `from:me`, or part of a name), `has:photo` (also `video`, `media`, `file`, `link`, `voice`, `gif`, `audio`), `before:2025-10-01` and `after:2025-09-01` (that day counts), e.g. `/from:@alice has:photo trail`. `Tab` finishes a filter's name and what it takes |
+| `/` | Search chat names, or messages in the open chat. In a chat, filters go with the words: `from:@alice` (or `from:me`, or part of a name), `has:photo` (also `video`, `media`, `file`, `link`, `voice`, `gif`, `audio`), `before:2025-10-01` and `after:2025-09-01` (that day counts), e.g. `/from:@alice has:photo trail`. `Tab` finishes a filter's name and what it takes. A `has:photo`, `has:video`, `has:media` or `has:note` search shows a grid of previews: `h`/`l` a cell, `j`/`k` a row, `Ctrl-d/u` a page, `-`/`=` change the columns (3 to 5) |
 | `n` / `N` | Next older / newer match |
 | `H` | Highlight a chat |
 | `p` / `m` | Pin the selected chat to the top, or mute it, on Telegram, so your phone shows the same; again to undo. Pinned chats show 📌, muted ones 🔕 and a grey unread count |
 | `a` | Archive the selected chat, or in the archive, move it back to the main list |
+| `R` | Mark every message in the selected chat as read, without opening it (asks first: `y` confirms): Telegram marks it read on all your devices, and a chat you marked as unread by hand loses its marker too. A forum is read topic by topic: `R` on a topic in its topics reads that one. A secret chat is read by opening it, so its self-destruct timers don't start unseen |
 | `s` | Find a chat or person: type a name, an `@username` or a `t.me` link, then `Enter` opens it. In a public group or channel you're not in, `i` asks to join |
 | `Ctrl-r` | Resize the panes: `h` / `l` move the line between them left / right, `=` puts it back as at first, `Enter` keeps it (also next time), `Esc` cancels. In a forum's topics, it resizes their pane |
-| `:` | Run a command, typed in full (`Tab` completes the name, and goes on to the next one that fits): `:leave` leaves the group or channel, or ends a secret chat (asks first), `:logout` logs out of Telegram on this computer (asks first), `:info` shows what the chat is and who's in it, `:proxy` sets a [proxy](#proxy), and `:secret`, `:key` and `:timer` for [secret chats](#secret-chats) |
+| `:` | Run a command, typed in full (`Tab` completes the name, and goes on to the next one that fits): `:leave` leaves the group or channel, or ends a secret chat (asks first), `:logout` logs out of Telegram on this computer (asks first), `:info` shows what the chat is and who's in it, `:poll` makes a poll in a group, channel, bot's chat or Saved Messages (question, 2–10 answers, then `a` for anonymous and `m` for several answers), `:proxy` sets a [proxy](#proxy), `:schedule` sends what's written later, at a time you set (`18:30`, `2026-12-31 09:00` or `+45` minutes; not in secret chats), and `:secret`, `:key` and `:timer` for [secret chats](#secret-chats) |
 | `?` | Every shortcut, plus settings and themes |
 | `q` | Quit |
 
@@ -225,7 +227,7 @@ While tuigram's window is in the background, new messages show as notifications 
 
 They work in Ghostty, kitty, WezTerm, iTerm2, foot and Konsole, also over SSH. In Windows Terminal, turn on `compatibility.allowOSC777` in its settings. Other terminals ring the bell instead. In tmux, add `set -g allow-passthrough on` and `set -g focus-events on` to `~/.tmux.conf`. Where the terminal can't say when you switch away (tmux without `focus-events`, GNU screen), tuigram counts you as away after a minute without a key press: new messages then notify, and aren't marked as read until you're back. Where it can, messages stop being marked as read after five minutes without a key press, in case the screen was left on. Time the computer spent asleep counts as time away.
 
-To turn them off or on, press `?`, go to **Settings**, and press `Space` or `Enter` on **Notifications**; it's saved at once. To pick how they're sent, set `notifications` in `settings.toml` (in [your data folder](#your-data)) to `"bell"`, `"osc9"`, `"osc777"` or `"osc99"`; the default `"auto"` picks for your terminal.
+To turn them off or on, press `?`, go to **Settings**, and press `Space` or `Enter` on **Notifications**; it's saved at once. To pick how they're sent, set `notifications` in `settings.toml` (in [your data folder](#your-data)) to `"bell"`, `"osc9"`, `"osc777"`, `"osc99"` or `"dbus"`; the default `"auto"` picks for your terminal. With `"dbus"` they go to the desktop over D-Bus instead of to the terminal. Either way, inside a tmux session with no client attached — nobody watching the window — new messages notify the desktop over D-Bus instead, unless tuigram runs over SSH, where that desktop would be another computer's.
 
 ### Notification sound
 
@@ -360,7 +362,7 @@ Copy `.env.example` to `.env` to keep a separate development session (for exampl
 
 - [TDLib](https://github.com/tdlib/td) through [tdlib-rs](https://github.com/FedericoBruzzone/tdlib-rs)
 - [ratatui](https://ratatui.rs) and [ratatui-image](https://github.com/benjajaja/ratatui-image)
-- Voice messages decoded with a trimmed copy of [opus-decoder](https://crates.io/crates/opus-decoder) (ported from [libopus](https://opus-codec.org)), and played through [cpal](https://github.com/RustAudio/cpal) on macOS and Windows, ALSA on Linux
+- Voice messages decoded with a trimmed copy of [opus-decoder](https://crates.io/crates/opus-decoder) (ported from [libopus](https://opus-codec.org)), played through [cpal](https://github.com/RustAudio/cpal) on macOS and Windows, ALSA on Linux, and recorded through the same devices, encoded with [libopus](https://opus-codec.org) via the [opus](https://crates.io/crates/opus) crate
 - Colors from [Catppuccin](https://catppuccin.com), [Tokyo Night](https://github.com/folke/tokyonight.nvim), [Dracula](https://draculatheme.com), [Gruvbox](https://github.com/morhetz/gruvbox), [Nord](https://www.nordtheme.com) and [Rosé Pine](https://rosepinetheme.com)
 
 ## License

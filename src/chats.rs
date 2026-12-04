@@ -49,7 +49,7 @@ pub struct Chat {
     pub marked_unread: bool,
     /// The id of the chat's newest message; 0 if it has none, or it isn't
     /// known.
-    last_message: i64,
+    pub last_message: i64,
     /// Where the chat is in each list it's in: the main list or the archive,
     /// and any of your folders.
     positions: HashMap<List, Position>,
@@ -270,6 +270,9 @@ pub struct Chats {
     usernames: HashMap<Peer, String>,
     /// Groups and channels you're not in: public ones opened with `s`.
     left: HashSet<i64>,
+    /// Channels you only read, by supergroup id: not their owner, nor an
+    /// admin who may post.
+    read_only: HashSet<i64>,
     /// Groups split into topics, by supergroup id.
     forums: HashSet<i64>,
     /// How long chats of each kind are muted for unless they say
@@ -837,6 +840,23 @@ impl Chats {
             self.left.remove(&supergroup_id);
         } else {
             self.left.insert(supergroup_id);
+        }
+    }
+
+    /// Whether a channel is one you only read, from `updateSupergroup`.
+    pub fn set_read_only(&mut self, supergroup_id: i64, read_only: bool) {
+        if read_only {
+            self.read_only.insert(supergroup_id);
+        } else {
+            self.read_only.remove(&supergroup_id);
+        }
+    }
+
+    /// The chat is a channel you only read; posting is refused.
+    pub fn read_only(&self, chat_id: i64) -> bool {
+        match self.by_id.get(&chat_id).and_then(|c| c.peer) {
+            Some(Peer::Supergroup(id)) => self.read_only.contains(&id),
+            _ => false,
         }
     }
 

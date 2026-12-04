@@ -198,6 +198,117 @@ impl VoteMenu {
     }
 }
 
+/// The fewest answers a poll takes, as Telegram allows.
+pub const MIN_ANSWERS: usize = 2;
+/// The most answers a poll takes, as Telegram allows.
+pub const MAX_ANSWERS: usize = 10;
+/// The longest question Telegram takes, in characters.
+pub const MAX_QUESTION: usize = 255;
+/// The longest answer Telegram takes, in characters.
+pub const MAX_ANSWER: usize = 100;
+
+/// A text's length as Telegram counts it: in UTF-16 units, two for an emoji
+/// past U+FFFF.
+fn telegram_length(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Which line of a poll the `:poll` prompts are asking for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollStep {
+    Question,
+    /// One answer at a time; an empty line finishes them.
+    Answer,
+    Flags,
+}
+
+/// A poll being made through the `:poll` prompts: what's gathered so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PollDraft {
+    pub question: String,
+    pub answers: Vec<String>,
+}
+
+impl PollDraft {
+    /// The question line: kept if it isn't empty or longer than Telegram
+    /// takes, then answers are asked.
+    pub fn set_question(&mut self, text: &str) -> Result<PollStep, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(lang::t("A poll needs a question").into());
+        }
+        if telegram_length(text) > MAX_QUESTION {
+            return Err(lang::f(
+                "A poll's question takes at most {max} characters",
+                &[("max", &MAX_QUESTION)],
+            ));
+        }
+        self.question = text.into();
+        Ok(PollStep::Answer)
+    }
+
+    /// An answer line, or an empty one to stop adding: with at least
+    /// [`MIN_ANSWERS`] it's on to the flags; with fewer it says so and
+    /// stays. The [`MAX_ANSWERS`]th answer goes to the flags by itself.
+    /// One Telegram wouldn't take, too long or there already, stays to fix.
+    pub fn add_answer(&mut self, text: &str) -> Result<PollStep, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            if self.answers.len() < MIN_ANSWERS {
+                return Err(lang::f(
+                    "A poll takes at least {min} answers",
+                    &[("min", &MIN_ANSWERS)],
+                ));
+            }
+            return Ok(PollStep::Flags);
+        }
+        if telegram_length(text) > MAX_ANSWER {
+            return Err(lang::f(
+                "An answer takes at most {max} characters",
+                &[("max", &MAX_ANSWER)],
+            ));
+        }
+        if self.answers.iter().any(|a| a == text) {
+            return Err(lang::t("That answer is there already").into());
+        }
+        self.answers.push(text.into());
+        Ok(match self.answers.len() {
+            MAX_ANSWERS => PollStep::Flags,
+            _ => PollStep::Answer,
+        })
+    }
+}
+
+/// The flags line of the `:poll` wizard: `a` for an anonymous poll (on to
+/// start with), `m` to allow several answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollFlags {
+    pub anonymous: bool,
+    pub several: bool,
+}
+
+impl PollFlags {
+    /// The flags as typed, so `am` and `ma` are the same. Anything that
+    /// isn't `a` or `m` is a typo, and is said; so is a public poll in a
+    /// `channel`, which Telegram doesn't take.
+    pub fn parse(text: &str, channel: bool) -> Result<Self, String> {
+        let text = text.trim();
+        if !text.chars().all(|c| matches!(c, 'a' | 'm')) {
+            return Err(
+                lang::t("Poll flags are only a (anonymous) and m (several answers)").into(),
+            );
+        }
+        let anonymous = text.contains('a');
+        if channel && !anonymous {
+            return Err(lang::t("Polls in a channel are anonymous: keep the a").into());
+        }
+        Ok(Self {
+            anonymous,
+            several: text.contains('m'),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +330,99 @@ mod tests {
             anonymous: true,
             closed,
         }
+    }
+
+    #[test]
+    fn the_poll_wizard_gathers_a_question_then_two_to_ten_answers() {
+        let mut draft = PollDraft::default();
+        assert_eq!(
+            draft.set_question("  "),
+            Err("A poll needs a question".into())
+        );
+        assert_eq!(draft.set_question(" Lunch? "), Ok(PollStep::Answer));
+        assert_eq!(draft.question, "Lunch?");
+
+        // An empty line before two answers stays, saying why.
+        assert_eq!(
+            draft.add_answer(""),
+            Err("A poll takes at least 2 answers".into())
+        );
+        assert_eq!(draft.add_answer("Pizza"), Ok(PollStep::Answer));
+        assert_eq!(draft.add_answer(" Sushi "), Ok(PollStep::Answer));
+        assert_eq!(draft.answers, ["Pizza", "Sushi"]);
+
+        // With two, an empty line is on to the flags.
+        assert_eq!(draft.add_answer(""), Ok(PollStep::Flags));
+
+        // More answers, to the most: the tenth goes on by itself.
+        let mut draft = PollDraft::default();
+        for i in 1..MAX_ANSWERS {
+            assert_eq!(draft.add_answer(&format!("{i}")), Ok(PollStep::Answer));
+        }
+        assert_eq!(draft.add_answer("10"), Ok(PollStep::Flags));
+        assert_eq!(draft.answers.len(), MAX_ANSWERS);
+    }
+
+    #[test]
+    fn the_poll_wizard_refuses_what_telegram_would_and_keeps_the_rest() {
+        let mut draft = PollDraft::default();
+        let long = "?".repeat(MAX_QUESTION + 1);
+        assert!(draft.set_question(&long).is_err());
+        assert!(draft.question.is_empty(), "not kept");
+        let longest = "?".repeat(MAX_QUESTION);
+        assert_eq!(draft.set_question(&longest), Ok(PollStep::Answer));
+
+        assert!(draft.add_answer(&"!".repeat(MAX_ANSWER + 1)).is_err());
+        // Telegram counts UTF-16 units, which an emoji past U+FFFF takes two of.
+        let emoji = "🗳".repeat(MAX_ANSWER / 2 + 1);
+        assert!(
+            draft.add_answer(&emoji).is_err(),
+            "{} units",
+            MAX_ANSWER + 2
+        );
+        assert_eq!(
+            draft.add_answer(&"!".repeat(MAX_ANSWER)),
+            Ok(PollStep::Answer)
+        );
+        assert_eq!(draft.add_answer("Yes"), Ok(PollStep::Answer));
+        assert_eq!(
+            draft.add_answer(" Yes "),
+            Err("That answer is there already".into())
+        );
+        assert_eq!(draft.answers.len(), 2, "the one refused isn't kept");
+
+        // A channel's polls are anonymous.
+        assert!(PollFlags::parse("m", true).is_err());
+        assert!(PollFlags::parse("am", true).is_ok());
+        assert!(PollFlags::parse("m", false).is_ok());
+    }
+
+    #[test]
+    fn the_flags_line_toggles_anonymous_and_several_answers() {
+        let flags = |text| PollFlags::parse(text, false);
+        assert_eq!(
+            flags("a"),
+            Ok(PollFlags {
+                anonymous: true,
+                several: false
+            })
+        );
+        assert_eq!(
+            flags("m"),
+            Ok(PollFlags {
+                anonymous: false,
+                several: true
+            })
+        );
+        assert_eq!(flags("am"), flags("ma"), "the order doesn't matter");
+        assert_eq!(
+            flags(""),
+            Ok(PollFlags::default()),
+            "neither: public, one answer"
+        );
+        assert!(flags("am ").is_ok(), "spaces around are fine");
+        assert!(flags("x").is_err());
+        assert!(flags("a x").is_err());
     }
 
     #[test]

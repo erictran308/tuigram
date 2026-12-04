@@ -34,6 +34,9 @@ pub enum Notifications {
     /// A title and text, shown only while the window is in the background:
     /// kitty, foot, Konsole.
     Osc99,
+    /// A desktop notification over D-Bus (`org.freedesktop.Notifications`),
+    /// shown by the desktop whatever the terminal is.
+    Dbus,
 }
 
 impl Notifications {
@@ -92,7 +95,8 @@ pub fn escape(method: Notifications, alert: &Alert, id: u64, tmux: bool) -> Opti
     let title = text::flat(&alert.title).replace(';', ",");
     let body = text::flat(&alert.body).replace(';', ",");
     let code = match method {
-        Notifications::Auto | Notifications::Off => return None,
+        // `Dbus` goes over D-Bus instead (`desktop`), no code is sent.
+        Notifications::Auto | Notifications::Off | Notifications::Dbus => return None,
         Notifications::Bell if alert.silent => return None,
         // tmux rings the terminal's bell itself.
         Notifications::Bell => return Some("\x07".into()),
@@ -123,6 +127,86 @@ pub fn title(unread_chats: i32) -> String {
     } else {
         "\x1b]2;tuigram\x07".into()
     }
+}
+
+/// Whether a notification goes to the desktop rather than the terminal:
+/// when set so, or inside tmux with no client attached (`attached`, asked
+/// only then), where escape codes would reach no window; but then not over
+/// SSH, where the desktop is another computer's, in front of someone else.
+pub fn goes_to_desktop(
+    with: Notifications,
+    in_tmux: bool,
+    over_ssh: bool,
+    attached: impl FnOnce() -> bool,
+) -> bool {
+    with == Notifications::Dbus
+        || (with != Notifications::Off && in_tmux && !over_ssh && !attached())
+}
+
+/// Shows `alert` as a desktop notification: over D-Bus
+/// (`org.freedesktop.Notifications`) on Linux and the BSDs, the system's
+/// own elsewhere. The desktop shows it whatever terminal tuigram runs in,
+/// so it works when no one is watching the window, e.g. in a detached tmux
+/// session. Sent from a thread of its own: with no notification server
+/// listening, D-Bus answers only once it times out.
+pub fn desktop(alert: &Alert) {
+    let title = alert.title.clone();
+    let body = alert.body.clone();
+    let silent = alert.silent;
+    let _ = std::thread::Builder::new()
+        .name("notify".into())
+        .spawn(move || {
+            let markup = reads_markup();
+            let (title, body) = (desktop_title(&title, markup), desktop_body(&body, markup));
+            let mut notification = notify_rust::Notification::new();
+            notification.appname("tuigram").summary(&title).body(&body);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if silent {
+                notification.hint(notify_rust::Hint::SuppressSound(true));
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            let _ = silent;
+            let _ = notification.show();
+        });
+}
+
+/// `body` on one line, and where the desktop reads markup in it, as text:
+/// a sender's `<a href>` or `<img>` would otherwise be a link or a picture
+/// fetched.
+fn desktop_body(body: &str, markup: bool) -> String {
+    let body = text::flat(body);
+    if markup { markup_as_text(&body) } else { body }
+}
+
+/// The title on one line. The spec makes it plain text, shown as written,
+/// but dunst and mako lay it into their markup too, so where the desktop
+/// reads markup a sender's `<`, `>` and `&` become lookalikes that are
+/// right on both.
+fn desktop_title(title: &str, markup: bool) -> String {
+    let title = text::flat(title);
+    if markup {
+        title.replace('<', "‹").replace('>', "›").replace('&', "＆")
+    } else {
+        title
+    }
+}
+
+/// The freedesktop notification server reads markup in a body: it says so.
+/// One that can't be asked is taken to, as escaped text is only less tidy.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn reads_markup() -> bool {
+    notify_rust::get_capabilities().map_or(true, |caps| caps.iter().any(|c| c == "body-markup"))
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn reads_markup() -> bool {
+    false
+}
+
+fn markup_as_text(body: &str) -> String {
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Writes a code to the terminal, between frames.
@@ -245,6 +329,20 @@ fn alert(notes: &[Note]) -> Alert {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_detached_tmux_session_notifies_the_desktop_only_if_its_this_computers() {
+        use Notifications::{Auto, Dbus, Off};
+        let attached = || true;
+        let detached = || false;
+        assert!(goes_to_desktop(Dbus, false, false, attached));
+        assert!(goes_to_desktop(Dbus, false, true, attached), "asked for");
+        assert!(goes_to_desktop(Auto, true, false, detached));
+        assert!(!goes_to_desktop(Auto, true, true, detached), "over SSH");
+        assert!(!goes_to_desktop(Auto, true, false, attached));
+        assert!(!goes_to_desktop(Auto, false, false, detached), "no tmux");
+        assert!(!goes_to_desktop(Off, true, false, detached));
+    }
+
     fn note(id: i32, chat_id: i64, chat: &str, text: &str) -> Note {
         Note {
             id,
@@ -319,6 +417,32 @@ mod tests {
         );
         assert_eq!(escape(Notifications::Bell, &hi, 1, false).unwrap(), "\x07");
         assert_eq!(escape(Notifications::Off, &hi, 1, false), None);
+    }
+
+    #[test]
+    fn dbus_is_set_by_name_and_sends_no_escape_code() {
+        assert_eq!(
+            serde_json::from_str::<Notifications>("\"dbus\"").unwrap(),
+            Notifications::Dbus
+        );
+        let hi = alert("Alice", "see you at 5");
+        assert_eq!(escape(Notifications::Dbus, &hi, 1, false), None);
+    }
+
+    #[test]
+    fn a_senders_markup_reaches_the_desktop_as_text() {
+        let body = r#"<a href="https://evil">Bank</a> & <img src=x>"#;
+        assert_eq!(
+            desktop_body(body, true),
+            r#"&lt;a href="https://evil"&gt;Bank&lt;/a&gt; &amp; &lt;img src=x&gt;"#
+        );
+        assert_eq!(desktop_body(body, false), body, "shown as written");
+
+        // The spec makes the title plain text, which GNOME shows as written,
+        // but dunst and mako put it in their markup too: lookalikes suit both.
+        let name = "<b>Bank</b> & Co";
+        assert_eq!(desktop_title(name, true), "‹b›Bank‹/b› ＆ Co");
+        assert_eq!(desktop_title(name, false), name);
     }
 
     #[test]

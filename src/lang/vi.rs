@@ -5,6 +5,10 @@
 pub(super) fn text(en: &str) -> Option<&'static str> {
     Some(match en {
         // app.rs
+        "Can't record: " => "Không ghi được: ",
+        "Send the voice message?" => "Gửi tin nhắn thoại?",
+        "Voice message, {length}" => "Tin nhắn thoại, {length}",
+        "send" => "gửi",
         "Found {request}: press s to open it" => "Đã tìm thấy {request}: nhấn s để mở",
         "Nobody called {name} wrote in the messages loaded: try from:@username" => {
             "Không có tin nhắn đã tải nào của người tên {name}: hãy thử from:@username"
@@ -64,6 +68,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "end it" => "kết thúc",
         "use it" => "dùng",
         "connect directly" => "kết nối trực tiếp",
+        "mark it read" => "đánh dấu đã đọc",
         "Show what this chat is, and who's in it (also I)" => {
             "Xem thông tin cuộc trò chuyện này và ai ở trong đó (hoặc I)"
         }
@@ -75,6 +80,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Log out of Telegram on this computer (asks first)" => {
             "Đăng xuất Telegram trên máy tính này (hỏi trước)"
+        }
+        "Make a poll in this chat: question, answers, flags" => {
+            "Tạo cuộc bình chọn trong cuộc trò chuyện này: câu hỏi, các lựa chọn, cờ"
         }
         "Connect through a proxy where Telegram is blocked, or directly" => {
             "Kết nối qua proxy ở nơi Telegram bị chặn, hoặc kết nối trực tiếp"
@@ -184,8 +192,55 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Bạn sẽ không nhận được bài đăng của kênh nữa.",
         "Leave this group?" => "Rời nhóm này?",
         "Its messages stop coming to you." => "Bạn sẽ không nhận được tin nhắn của nhóm nữa.",
+        "Nothing unread in it" => "Không có gì chưa đọc trong đó",
+        "Open a secret chat to read it" => "Hãy mở cuộc trò chuyện bí mật để đọc",
+        "Its messages aren't loaded yet" => "Tin nhắn của nó chưa được tải",
+        "Mark all messages as read?" => "Đánh dấu tất cả tin nhắn là đã đọc?",
+        "Everything in it shows as read," => "Mọi thứ trong đó sẽ hiển thị là đã đọc,",
+        "on all your devices." => "trên tất cả thiết bị của bạn.",
+        "Its unread marker goes too." => "Dấu chưa đọc của nó cũng biến mất.",
+        "Mark all its topics as read?" => "Đánh dấu tất cả chủ đề của nó là đã đọc?",
+        "Every topic in it shows as read," => "Mọi chủ đề trong đó sẽ hiển thị là đã đọc,",
+        "Its topics are read" => "Các chủ đề của nó đã được đọc",
+        "Still reading the topics of {forum}" => "Vẫn đang đọc các chủ đề của {forum}",
+        "Its topics couldn't be read" => "Không thể đọc các chủ đề của nó",
         "Open a chat with someone to start a secret chat with them" => {
             "Hãy mở cuộc trò chuyện với một người để bắt đầu cuộc trò chuyện bí mật với họ"
+        }
+        "Send what's written later, at a time you set" => {
+            "Gửi nội dung đã viết muộn hơn, vào thời điểm bạn đặt"
+        }
+        "Open a chat to schedule a message in it" => {
+            "Hãy mở một cuộc trò chuyện để lên lịch tin nhắn trong đó"
+        }
+        "Scheduling sends a new message: finish the edit first" => {
+            "Lên lịch gửi một tin nhắn mới: hãy hoàn tất chỉnh sửa trước"
+        }
+        "Scheduled messages take text only: drop the files (Esc in Normal mode) first" => {
+            "Tin nhắn hẹn giờ chỉ có văn bản: hãy bỏ các tệp trước (Esc ở chế độ thường)"
+        }
+        "Write the message first, then :schedule when to send it" => {
+            "Hãy viết tin nhắn trước, rồi dùng :schedule để đặt giờ gửi"
+        }
+        "Open a chat to make a poll in" => {
+            "Hãy mở một cuộc trò chuyện để tạo cuộc bình chọn trong đó"
+        }
+        "Polls can't be sent in secret chats" => {
+            "Không thể gửi cuộc bình chọn trong cuộc trò chuyện bí mật"
+        }
+        "Polls go to groups, channels, bots and Saved Messages" => {
+            "Chỉ gửi được bình chọn vào nhóm, kênh, bot và Tin nhắn đã lưu"
+        }
+        "Only the channel's admins post in it" => "Chỉ quản trị viên của kênh mới đăng bài được",
+        "Scheduled for {when}" => "Đã hẹn gửi lúc {when}",
+        "Telegram schedules messages at most a year ahead" => {
+            "Telegram chỉ hẹn giờ gửi tin nhắn trong vòng một năm"
+        }
+        "Scheduled message not sent ({why}): its text is back in the composer" => {
+            "Tin nhắn hẹn giờ chưa được gửi ({why}): nội dung đã trở lại ô soạn tin"
+        }
+        "Messages can't be scheduled in secret chats" => {
+            "Không thể hẹn giờ tin nhắn trong cuộc trò chuyện bí mật"
         }
         "Bots can't be in secret chats" => "Bot không thể tham gia cuộc trò chuyện bí mật",
         "Start a secret chat?" => "Bắt đầu cuộc trò chuyện bí mật?",
@@ -487,6 +542,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "pick several" => "chọn nhiều",
         "closed" => "đã kết thúc",
         "quiz|This poll is closed" => "Câu đố này đã kết thúc",
+        "A poll needs a question" => "Cuộc bình chọn cần một câu hỏi",
+        "A poll takes at least {min} answers" => "Cuộc bình chọn cần ít nhất {min} lựa chọn",
+        "A poll's question takes at most {max} characters" => {
+            "Câu hỏi bình chọn dài tối đa {max} ký tự"
+        }
+        "An answer takes at most {max} characters" => "Mỗi lựa chọn dài tối đa {max} ký tự",
+        "That answer is there already" => "Lựa chọn này đã có rồi",
+        "Polls in a channel are anonymous: keep the a" => {
+            "Bình chọn trong kênh luôn ẩn danh: hãy giữ lại a"
+        }
+        "Poll flags are only a (anonymous) and m (several answers)" => {
+            "Cờ bình chọn chỉ gồm a (ẩn danh) và m (chọn nhiều)"
+        }
         // proxy.rs
         "{kind} proxy {address}" => "proxy {kind} {address}",
         "The link has no secret" => "Liên kết không có khóa bí mật",
@@ -518,6 +586,26 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Bạn đang đăng ẩn danh ở đây nên không thể thả cảm xúc"
         }
         "Join the chat to react" => "Hãy tham gia cuộc trò chuyện để thả cảm xúc",
+        // schedule.rs
+        "Send times are like 18:30, 2026-12-31 09:00 or +45 minutes, not \"{input}\"" => {
+            "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
+        }
+        "That time has already passed" => "Thời điểm đó đã qua rồi",
+        // record.rs
+        "the file can't be made" => "không tạo được tệp",
+        "the file can't be written" => "không ghi được vào tệp",
+        "there's no thread to record on" => "không có luồng để ghi",
+        "the recording couldn't be made" => "không thực hiện được bản ghi",
+        "nothing was recorded" => "không ghi được gì",
+        "no microphone found" => "không tìm thấy micrô",
+        "the microphone can't be used" => "không dùng được micrô",
+        "the microphone can't be opened" => "không mở được micrô",
+        "the microphone stopped" => "micrô đã dừng",
+        "the microphone didn't start" => "micrô không khởi động được",
+        "the microphone gives {format} samples, which tuigram can't take" => {
+            "micrô cho mẫu {format} mà tuigram không nhận được"
+        }
+        "tuigram can't record on this system yet" => "tuigram chưa ghi âm được trên hệ thống này",
         // search.rs
         "Only one {key} at a time" => "Chỉ được dùng {key} một lần",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -643,8 +731,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, secret, key, timer, leave, proxy or logout" => {
-            "Gõ lệnh: info, secret, key, timer, leave, proxy hoặc logout"
+        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Gõ lệnh: info, poll, secret, key, timer, schedule, leave, proxy hoặc logout"
+        }
+        "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
+            "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"
         }
         "Find a chat or person: a name, @username or t.me link" => {
             "Tìm cuộc trò chuyện hoặc người: tên, @username hoặc liên kết t.me"
@@ -686,6 +777,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Archive the chat, or move it out of the archive" => {
             "Lưu trữ cuộc trò chuyện, hoặc đưa ra khỏi lưu trữ"
         }
+        "Mark the whole chat as read (asks first)" => {
+            "Đánh dấu toàn bộ cuộc trò chuyện là đã đọc (hỏi trước)"
+        }
         "Clear the filter" => "Xóa bộ lọc",
         "Forum topics" => "Chủ đề diễn đàn",
         "First / last topic" => "Chủ đề đầu / cuối",
@@ -693,6 +787,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Mở tin nhắn của chủ đề (Enter / h nếu danh sách ở bên phải)"
         }
         "Open the topic and write" => "Mở chủ đề và soạn tin",
+        "Mark the topic as read (asks first)" => "Đánh dấu chủ đề là đã đọc (hỏi trước)",
         "Resize the topics pane: h / l, = as at first" => {
             "Đổi cỡ khung chủ đề: h / l, = như ban đầu"
         }
@@ -747,8 +842,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Paste a photo, files or text from the clipboard" => {
             "Dán ảnh, tệp hoặc văn bản từ bộ nhớ tạm"
         }
-        "Search the whole chat; a has: search lists every match in a media browser" => {
-            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện"
+        "Record a voice message: V again stops it, y sends it" => {
+            "Ghi một tin nhắn thoại: V lần nữa để dừng, y để gửi"
+        }
+        "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews" => {
+            "Tìm trong toàn bộ cuộc trò chuyện; tìm với has: liệt kê mọi kết quả trong trình duyệt tệp phương tiện, ảnh, video và video tròn thành lưới ảnh thu nhỏ"
+        }
+        "In the media grid: fewer / more columns of previews (3 to 5)" => {
+            "Trong lưới phương tiện: ít / nhiều cột ảnh thu nhỏ hơn (3 đến 5)"
         }
         "In a search: from:@alice, from:me, from:this or from:a name; has:photo (video, media, file, link, voice, note, gif, audio)" => {
             "Khi tìm: from:@alice, from:me, from:this hoặc from:tên; has:photo (video, media, file, link, voice, note, gif, audio)"
@@ -1101,6 +1202,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Enter` go to · `O` show file · `Esc` close " => {
             " `Enter` đi đến · `O` hiện tệp · `Esc` đóng "
         }
+        " `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close " => {
+            " `Enter` đi đến · `O` hiện tệp · `-`/`=` cột · `Esc` đóng "
+        }
         " Searching… " => " Đang tìm… ",
         " Nothing found " => " Không tìm thấy ",
         " Open " => " Mở ",
@@ -1135,8 +1239,22 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` điền tiếp · `Enter` đính kèm · `Esc` hủy "
         }
         " PROXY " => " PROXY ",
+        " SCHEDULE " => " HẸN GIỜ ",
+        "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
+            "  HH:MM, YYYY-MM-DD HH:MM hoặc +N phút · `Enter` hẹn giờ · `Esc` hủy "
+        }
         "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel " => {
             "  liên kết socks5://, http:// hoặc t.me/proxy · `Enter` dùng, để trống nếu không dùng · `Esc` hủy "
+        }
+        " POLL " => " BÌNH CHỌN ",
+        "  the question · `Enter` next · `Esc` cancel " => {
+            "  câu hỏi · `Enter` tiếp · `Esc` hủy "
+        }
+        "  an answer · `Enter` adds it, empty `Enter` ends them · `Esc` cancel " => {
+            "  một lựa chọn · `Enter` thêm, `Enter` trống để xong · `Esc` hủy "
+        }
+        "  `a` anonymous · `m` several answers · `Enter` send · `Esc` cancel " => {
+            "  `a` ẩn danh · `m` chọn nhiều · `Enter` gửi · `Esc` hủy "
         }
         " Commands · Tab completes " => " Lệnh · Tab để điền tiếp ",
         " Matches · type more, then Tab " => " Kết quả khớp · gõ thêm rồi nhấn Tab ",
@@ -1165,6 +1283,13 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `y` start it · `n` or `Esc` cancel" => "  `y` bắt đầu · `n` hoặc `Esc` hủy",
         "  `y` end it · `n` or `Esc` cancel" => "  `y` kết thúc · `n` hoặc `Esc` hủy",
         "  `y` use it · `n` or `Esc` cancel" => "  `y` dùng · `n` hoặc `Esc` hủy",
+        "  `y` send · `n` or `Esc` cancel" => "  `y` gửi · `n` hoặc `Esc` hủy",
+        "● Recording {length} · `Esc` then `V` stops it" => {
+            "● Đang ghi {length} · `Esc` rồi `V` để dừng"
+        }
+        "● Recording {length} · `V` stop · `Esc` cancel" => {
+            "● Đang ghi {length} · `V` dừng · `Esc` hủy"
+        }
         "  `y` open · `n` or `Esc` cancel" => "  `y` mở · `n` hoặc `Esc` hủy",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
@@ -1217,6 +1342,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
         }
+        "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close" => {
+            "  `h/l` ô · `j/k` hàng · `Ctrl-d/u` trang · `-`/`=` cột · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
+        }
         "  `h/j/k/l` choose · `Enter` send its words · `Esc` close" => {
             "  `h/j/k/l` chọn · `Enter` gửi nội dung nút · `Esc` đóng"
         }
@@ -1232,14 +1360,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` open · `Esc` clear search · `/` search again · `i` write · `q` quit" => {
             "  `j/k` di chuyển · `Enter` mở · `Esc` xóa tìm kiếm · `/` tìm lại · `i` soạn tin · `q` thoát"
         }
-        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `Tab/Shift-Tab` thư mục · `/` tìm · `s` tìm bất kỳ ai · `p` ghim · `m` tắt thông báo · `a` lưu trữ · `I` thông tin · `Ctrl-o/i` lùi/tiến · `H` highlight · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `Tab/Shift-Tab` thư mục · `/` tìm · `s` tìm bất kỳ ai · `p` ghim · `m` tắt thông báo · `a` lưu trữ · `R` đánh dấu đã đọc · `I` thông tin · `Ctrl-o/i` lùi/tiến · `H` highlight · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
-        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `/` tìm · `s` tìm bất kỳ ai · `p` ghim · `m` tắt thông báo · `a` lưu trữ · `I` thông tin · `H` highlight · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `/` tìm · `s` tìm bất kỳ ai · `p` ghim · `m` tắt thông báo · `a` lưu trữ · `R` đánh dấu đã đọc · `I` thông tin · `H` highlight · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
-        "  `j/k` move · `Enter` open · `i` write · `h` back · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `h` quay lại · `s` tìm bất kỳ ai · `I` thông tin · `Ctrl-o/i` lùi/tiến · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` di chuyển · `Enter` mở · `i` soạn tin · `h` quay lại · `R` đánh dấu đã đọc · `s` tìm bất kỳ ai · `I` thông tin · `Ctrl-o/i` lùi/tiến · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  `n/N` older/newer match · `Esc` end search · `/` search again · `j/k` newer/older · `Enter` open/play media · `r` reply · `i` write · `h` back" => {
             "  `n/N` kết quả cũ hơn/mới hơn · `Esc` kết thúc tìm · `/` tìm lại · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `r` trả lời · `i` soạn tin · `h` quay lại"
@@ -1256,8 +1384,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"

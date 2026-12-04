@@ -365,6 +365,39 @@ impl Round {
     }
 }
 
+/// What the decoder's frames come out as: a video message cut round, or a
+/// video sticker's own rectangle, which loops until it's stopped.
+#[derive(Clone, Copy)]
+enum Cut {
+    Round(Round),
+    Sticker { width: u32, height: u32 },
+}
+
+impl Cut {
+    /// The frame's size: the reader counts bytes by it, kitty's transmit
+    /// says it.
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Cut::Round(round) => (round.side, round.side),
+            Cut::Sticker { width, height } => (*width, *height),
+        }
+    }
+}
+
+/// The size a video sticker is decoded at: its own, capped so a big one
+/// doesn't flood the pipe — its slot is a dozen cells anyway.
+fn sticker_side(width: u32, height: u32) -> (u32, u32) {
+    const MAX: u32 = 256;
+    let (w, h) = (width.max(1), height.max(1));
+    let side = w.max(h);
+    if side <= MAX {
+        return (w, h);
+    }
+    // In u64: a sticker can claim any size.
+    let scaled = |n: u32| (u64::from(n) * u64::from(MAX) / u64::from(side)).max(1) as u32;
+    (scaled(w), scaled(h))
+}
+
 /// ffmpeg's arguments to decode `path` from `start` seconds through
 /// `filter`. The file is a sender's: it's read only as the MP4 a video
 /// message is, from the file alone, since one that's really a playlist
@@ -395,6 +428,123 @@ fn ffmpeg_args(path: &Path, start: &str, filter: &str) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec()
+}
+
+/// ffmpeg's arguments to decode the WebM at `path` over and over through
+/// `filter`: a video sticker loops until the cursor leaves it, and `-re`
+/// paces the frames. As strict as [`ffmpeg_args`]: the file is a sender's,
+/// read only as the WebM a video sticker is, from the file alone.
+fn ffmpeg_loop_args(path: &Path, filter: &str, libvpx: bool) -> Vec<String> {
+    let input = format!("file:{}", path.to_string_lossy());
+    let mut args: Vec<String> = [
+        "-v",
+        "error",
+        "-nostdin",
+        "-re",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "matroska,webm",
+        "-stream_loop",
+        "-1",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(sticker_decoder(libvpx));
+    args.extend(
+        [
+            "-i", &input, "-an", "-vf", filter, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+/// The biggest side a video sticker's still is taken at: stickers are
+/// 512px, and a sender's file may say it's any size.
+const STILL_SIDE: u32 = 512;
+
+/// ffmpeg's arguments to take the first frame of the WebM at `path` as a
+/// PNG on stdout, no bigger than [`STILL_SIDE`]. As strict as
+/// [`ffmpeg_args`]: the file is a sender's, read only as the WebM a video
+/// sticker is, from the file alone.
+pub fn ffmpeg_still_args(path: &Path, libvpx: bool) -> Vec<String> {
+    let input = format!("file:{}", path.to_string_lossy());
+    let scale = format!(
+        "scale=w='min(iw,{STILL_SIDE})':h='min(ih,{STILL_SIDE})':force_original_aspect_ratio=decrease"
+    );
+    let mut args: Vec<String> = [
+        "-v",
+        "error",
+        "-nostdin",
+        "-protocol_whitelist",
+        "file",
+        "-f",
+        "matroska,webm",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(sticker_decoder(libvpx));
+    args.extend(
+        [
+            "-i",
+            &input,
+            "-an",
+            "-vf",
+            &scale,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+/// The decoder for a video sticker: ffmpeg's own VP9 decoder drops its
+/// transparency, which libvpx's keeps, where ffmpeg has it.
+fn sticker_decoder(libvpx: bool) -> impl Iterator<Item = String> {
+    libvpx
+        .then_some(["-c:v", "libvpx-vp9"].map(String::from))
+        .into_iter()
+        .flatten()
+}
+
+/// What the ffmpeg on `PATH` can do, asked once; `None` without one.
+pub struct Ffmpeg {
+    /// It decodes VP9 with libvpx, keeping a sticker's transparency.
+    pub libvpx: bool,
+}
+
+static FFMPEG: std::sync::OnceLock<Option<Ffmpeg>> = std::sync::OnceLock::new();
+
+/// The ffmpeg on `PATH`, if there's one. Asked once, the first time:
+/// [`crate::app::App::run`] asks on a thread of its own as it starts. Waits
+/// for that answer, so the UI thread takes [`ffmpeg_if_known`] instead.
+pub fn ffmpeg() -> Option<&'static Ffmpeg> {
+    FFMPEG
+        .get_or_init(|| {
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-decoders"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            out.status.success().then(|| Ffmpeg {
+                libvpx: String::from_utf8_lossy(&out.stdout).contains(" libvpx-vp9 "),
+            })
+        })
+        .as_ref()
+}
+
+/// [`ffmpeg`] without waiting for its answer, for the UI thread: `None`
+/// until it has come.
+pub fn ffmpeg_if_known() -> Option<&'static Ffmpeg> {
+    FFMPEG.get().and_then(Option::as_ref)
 }
 
 /// mpv's options for a sender's file, in mpv or pepper-play: read only as
@@ -462,26 +612,27 @@ fn round_graph(
     )
 }
 
-/// Starts playing `path` from `start` seconds, cut as `round` says: through
-/// Pepper's player `pepper` where there's one and it starts, else as kitty
-/// frames of `round.side` pixels.
+/// Starts playing `path` from `start` seconds, cut as `cut` says: a video
+/// message through Pepper's player `pepper` where there's one and it
+/// starts, else as kitty frames. A video sticker is kitty frames only:
+/// Pepper's player reads videos as MP4, which a WebM sticker isn't.
 fn spawn(
     path: &Path,
     start: f64,
-    round: Round,
+    cut: Cut,
     tag: u8,
     tx: UnboundedSender<VideoEvent>,
     pepper: Option<&Path>,
 ) -> Result<Run> {
     #[cfg(unix)]
-    if let Some(play) = pepper
+    if let (Some(play), Cut::Round(round)) = (pepper, cut)
         && let Ok(player) = spawn_pepper(play, path, start, round, tag, tx.clone())
     {
         return Ok(Run::Pepper(player));
     }
     #[cfg(not(unix))]
     let _ = pepper;
-    spawn_frames(path, start, round, tag, tx).map(Run::Frames)
+    spawn_frames(path, start, cut, tag, tx).map(Run::Frames)
 }
 
 /// Starts pepper-play on `path` from `start` seconds. Its words come back
@@ -633,23 +784,35 @@ fn read_pepper(
     });
 }
 
-/// Starts decoding `path` from `start` seconds into round frames of
-/// `round.side` pixels, with the sound in mpv. No audio rather than no video
-/// when mpv is missing.
+/// Starts decoding `path` from `start` seconds into frames cut as `cut`
+/// says; a video message also gets its sound in mpv, a video sticker loops
+/// silently. No audio rather than no video when mpv is missing.
 fn spawn_frames(
     path: &Path,
     start: f64,
-    round: Round,
+    cut: Cut,
     tag: u8,
     tx: UnboundedSender<VideoEvent>,
 ) -> Result<Player> {
-    let dir = crate::config::new_private_dir(&frames_parent(), "tuigram-video")?;
-    // Always that square: the frame's size never changes, so the reader can
-    // count bytes.
-    let filter = format!("fps={FPS},{}", round_graph(round));
+    // Always the same size: the frame's size never changes, so the reader
+    // can count bytes.
     let start = format!("{start:.3}");
+    let args = match cut {
+        Cut::Round(round) => {
+            let filter = format!("fps={FPS},{}", round_graph(round));
+            ffmpeg_args(path, &start, &filter)
+        }
+        // Until ffmpeg has said whether it keeps transparency, the sticker
+        // keeps its still.
+        Cut::Sticker { width, height } => {
+            let ffmpeg = ffmpeg_if_known().context("ffmpeg hasn't answered yet")?;
+            let filter = format!("scale={width}:{height},fps={FPS}");
+            ffmpeg_loop_args(path, &filter, ffmpeg.libvpx)
+        }
+    };
+    let dir = crate::config::new_private_dir(&frames_parent(), "tuigram-video")?;
     let ffmpeg = Command::new("ffmpeg")
-        .args(ffmpeg_args(path, &start, &filter))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -677,17 +840,20 @@ fn spawn_frames(
         .stdout
         .take()
         .context("ffmpeg's frames are piped")?;
-    player.audio = Command::new("mpv")
-        .args(mpv_args(path, &start))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+    // A video sticker is silent: nothing for mpv to play.
+    if matches!(cut, Cut::Round(_)) {
+        player.audio = Command::new("mpv")
+            .args(mpv_args(path, &start))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    }
     let (frames, stop) = (Arc::clone(&player.frames), Arc::clone(&player.stop));
-    let (dir, run, side) = (player.dir.clone(), player.run, round.side);
+    let (dir, run) = (player.dir.clone(), player.run);
     player.pump = Some(std::thread::spawn(move || {
-        pump_frames(pipe, (side, side), &dir, &frames, &stop, (tag, run), &tx);
+        pump_frames(pipe, cut.size(), &dir, &frames, &stop, (tag, run), &tx);
     }));
     Ok(player)
 }
@@ -971,7 +1137,7 @@ impl VideoView {
             match spawn(
                 &self.path.clone().unwrap(),
                 position,
-                Round { side, ..self.round },
+                Cut::Round(Round { side, ..self.round }),
                 TAG_VIEW,
                 self.tx.clone(),
                 self.pepper.as_deref(),
@@ -1051,7 +1217,9 @@ const INLINE_KITTY_ID: u32 = 0x7000_0001;
 /// the cells each way, pushing the messages around it apart; it stops once
 /// its bubble isn't drawn — scrolled away, or the chat left — and plays
 /// once, then the still is back. Enter grows it to the whole terminal
-/// (see [`VideoView`]).
+/// (see [`VideoView`]). A video sticker is the same player the cursor
+/// starts and stops instead (see [`Inline::of_sticker`]): it loops until
+/// the cursor moves on, silently.
 pub struct Inline {
     pub chat_id: i64,
     /// The message it's in.
@@ -1062,9 +1230,9 @@ pub struct Inline {
     pub tell: bool,
     /// The downloaded file, once TDLib brings it.
     path: Option<PathBuf>,
-    /// How the picture is cut: at the note's own side, the square the
-    /// decoder scales to, on the color of the bubble it's in.
-    round: Round,
+    /// How the frames are cut: a video message's circle, or a video
+    /// sticker's own rectangle.
+    cut: Cut,
     player: Option<Run>,
     /// Pepper's player, while it's the one to try: see [`crate::pepper`].
     pepper: Option<PathBuf>,
@@ -1078,6 +1246,9 @@ pub struct Inline {
     /// The bubble's picture cells were drawn this frame; ui sets it, the
     /// app stops the player when a whole frame went by without it.
     pub seen: bool,
+    /// A video sticker [`Inline::stop_unseen`] stopped, to play again once
+    /// its bubble is drawn: see [`Inline::resume`].
+    stopped: bool,
     /// The slot's size in cells, set by the ui when it draws the
     /// placeholder cells: kitty's virtual placement is made exactly that
     /// big (`c`/`r` on the transmit), or it guesses a size from the cells
@@ -1106,14 +1277,14 @@ impl Inline {
         Some(Self {
             chat_id,
             message_id,
-            round: Round::of(
+            cut: Cut::Round(Round::of(
                 &note,
                 if msg.outgoing {
                     colors.own_bubble
                 } else {
                     colors.other_bubble
                 },
-            ),
+            )),
             note,
             tell: false,
             path: None,
@@ -1124,10 +1295,62 @@ impl Inline {
             framed: false,
             medium: false,
             seen: false,
+            stopped: false,
             placement: None,
             area: None,
             tmux,
         })
+    }
+
+    /// The video sticker of message `message_id`, `msg`, if it is one and
+    /// has a thumbnail's cells to play in. It loops while the cursor stays
+    /// on the message; Telegram has nothing to be told about it playing.
+    pub fn of_sticker(
+        chat_id: i64,
+        message_id: i64,
+        msg: &Msg,
+        tx: UnboundedSender<VideoEvent>,
+        tmux: bool,
+    ) -> Option<Self> {
+        let file_id = msg.video_sticker?;
+        let preview = msg.preview.as_ref()?;
+        let (width, height) = sticker_side(preview.width, preview.height);
+        Some(Self {
+            chat_id,
+            message_id,
+            note: Note {
+                file_id,
+                size: 0,
+                duration: 0,
+                length: width.max(height),
+            },
+            tell: false,
+            path: None,
+            cut: Cut::Sticker { width, height },
+            player: None,
+            pepper: None,
+            tx,
+            pending: false,
+            framed: false,
+            medium: false,
+            seen: false,
+            stopped: false,
+            placement: None,
+            area: None,
+            tmux,
+        })
+    }
+
+    /// A video sticker, which the cursor's coming and going starts and
+    /// stops, not Space.
+    pub fn is_sticker(&self) -> bool {
+        matches!(self.cut, Cut::Sticker { .. })
+    }
+
+    /// It plays the video message of this chat's this message, which Space
+    /// and `z` act on; never a video sticker.
+    pub fn plays_note(&self, chat_id: i64, message_id: i64) -> bool {
+        !self.is_sticker() && self.is_on(chat_id, message_id)
     }
 
     /// It's this chat's this message's player.
@@ -1153,10 +1376,32 @@ impl Inline {
             return Ok(());
         };
         let pepper = self.pepper.as_deref();
-        let run = spawn(path, 0.0, self.round, TAG_INLINE, self.tx.clone(), pepper);
+        let run = spawn(path, 0.0, self.cut, TAG_INLINE, self.tx.clone(), pepper);
         self.player = Some(run.map_err(|e| format!("{e:#}"))?);
         self.framed = false;
         Ok(())
+    }
+
+    /// Its bubble wasn't drawn for a whole frame: it stops. A video sticker
+    /// stays, showing its still, so the cursor still on it doesn't start it
+    /// over every frame; false says to drop a video message's player.
+    pub fn stop_unseen(&mut self) -> bool {
+        self.player = None;
+        self.stopped = self.is_sticker();
+        self.is_sticker()
+    }
+
+    /// Stopped while out of sight, to play again once its bubble is drawn.
+    pub fn resumes(&self) -> bool {
+        self.stopped
+    }
+
+    /// Plays a video sticker [`Inline::stop_unseen`] stopped again: its
+    /// bubble is back in sight. One that can't start keeps its still.
+    pub fn resume(&mut self) {
+        if std::mem::take(&mut self.stopped) {
+            let _ = self.start_over();
+        }
     }
 
     /// True once, when a frame of it has come and playing it is to tell
@@ -1172,6 +1417,18 @@ impl Inline {
     /// The decoder is up: the bubble can show frames instead of the still.
     pub fn started(&self) -> bool {
         self.player.is_some()
+    }
+
+    /// A video message that played to its end, or couldn't start: kept for
+    /// `z` and Space, but nothing's playing.
+    pub fn played_out(&self) -> bool {
+        !self.is_sticker() && self.path.is_some() && self.player.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn play_out_for_test(&mut self) {
+        self.path = Some(PathBuf::from("/nowhere/note.mp4"));
+        self.player = None;
     }
 
     /// The picture plays through Pepper's player, in a box over the cells
@@ -1208,11 +1465,14 @@ impl Inline {
     }
 
     /// Message `message_id` of chat `chat_id`, now `msg`, no longer has the
-    /// video message shown.
+    /// video message or video sticker shown.
     pub fn lost(&self, chat_id: i64, message_id: i64, msg: Option<&Msg>) -> bool {
         chat_id == self.chat_id
             && message_id == self.message_id
-            && msg.and_then(|m| m.video.as_ref()).map(|v| v.file_id) != Some(self.note.file_id)
+            && msg.and_then(|m| match self.cut {
+                Cut::Round(_) => m.video.as_ref().map(|v| v.file_id),
+                Cut::Sticker { .. } => m.video_sticker,
+            }) != Some(self.note.file_id)
     }
 
     /// Word from the decoder: a frame to send, or the end — it plays once,
@@ -1238,6 +1498,12 @@ impl Inline {
             News::Failed(_) if !self.framed && self.in_pepper() => {
                 self.pepper = None;
                 self.start_over()
+            }
+            // A video sticker that can't play just shows its still: the
+            // cursor staying on it isn't an error to report.
+            News::Failed(_) if self.is_sticker() => {
+                self.player = None;
+                Ok(())
             }
             News::Failed(why) => Err(why),
         }
@@ -1267,7 +1533,7 @@ impl Inline {
         self.pending = false;
         let path = kitty_path(&player.frame_file());
         let (start, escape, end) = Parser::tmux_start_escape_end(self.tmux);
-        let (s, v) = (self.round.side, self.round.side);
+        let (s, v) = self.cut.size();
         let code = format!(
             "{start}{escape}_Gq=2,i={INLINE_KITTY_ID},a=T,U=1,f=32,t=f,s={s},v={v},c={c},r={r};{path}{escape}\\{end}"
         );
@@ -1688,6 +1954,114 @@ mod tests {
     }
 
     #[test]
+    fn a_video_stickers_frame_is_read_only_as_a_local_webm() {
+        let path = Path::new("/files/stickers/file_9.webm");
+        let args = ffmpeg_still_args(path, false);
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        let before = &args[..input];
+        assert!(
+            before
+                .windows(2)
+                .any(|w| w == ["-protocol_whitelist", "file"]),
+            "{args:?}"
+        );
+        assert!(
+            before.windows(2).any(|w| w == ["-f", "matroska,webm"]),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "-re"), "a still, not a stream");
+        assert_eq!(args[input + 1], "file:/files/stickers/file_9.webm");
+        let scale = &args[args.iter().position(|a| a == "-vf").unwrap() + 1];
+        assert!(
+            scale.contains("min(iw,512)") && scale.contains("min(ih,512)"),
+            "no bigger than a sticker, whatever the file says: {scale}"
+        );
+        assert!(!before.iter().any(|a| a == "libvpx-vp9"));
+    }
+
+    #[test]
+    fn a_video_sticker_keeps_its_transparency_where_ffmpeg_can() {
+        let path = Path::new("/files/stickers/file_9.webm");
+        for args in [
+            ffmpeg_still_args(path, true),
+            ffmpeg_loop_args(path, "scale=256:256,fps=30", true),
+        ] {
+            let input = args.iter().position(|a| a == "-i").unwrap();
+            assert!(
+                args[..input]
+                    .windows(2)
+                    .any(|w| w == ["-c:v", "libvpx-vp9"]),
+                "decoded by libvpx, before the input: {args:?}"
+            );
+        }
+        let plain = ffmpeg_loop_args(path, "scale=256:256,fps=30", false);
+        assert!(!plain.iter().any(|a| a == "libvpx-vp9"), "{plain:?}");
+    }
+
+    #[test]
+    fn a_video_sticker_loops_read_only_as_a_local_webm() {
+        let path = Path::new("/files/stickers/file_9.webm");
+        let args = ffmpeg_loop_args(path, "scale=256:256,fps=30", false);
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        let before = &args[..input];
+        assert!(
+            before
+                .windows(2)
+                .any(|w| w == ["-protocol_whitelist", "file"]),
+            "{args:?}"
+        );
+        assert!(
+            before.windows(2).any(|w| w == ["-f", "matroska,webm"]),
+            "{args:?}"
+        );
+        assert!(
+            before.windows(2).any(|w| w == ["-stream_loop", "-1"]),
+            "loops until it's stopped: {args:?}"
+        );
+        assert!(before.iter().any(|a| a == "-re"), "paced: {args:?}");
+        assert!(!args.iter().any(|a| a == "-ss"), "always from the start");
+        assert_eq!(args[input + 1], "file:/files/stickers/file_9.webm");
+    }
+
+    #[test]
+    fn a_video_sticker_is_decoded_no_bigger_than_its_slot_needs() {
+        assert_eq!(sticker_side(512, 512), (256, 256));
+        assert_eq!(sticker_side(512, 256), (256, 128));
+        assert_eq!(sticker_side(100, 200), (100, 200), "small as it is");
+        assert_eq!(sticker_side(0, 0), (1, 1), "never nothing");
+        assert_eq!(sticker_side(u32::MAX, 512), (256, 1), "whatever it claims");
+    }
+
+    #[test]
+    fn a_video_sticker_plays_inline_without_telling_its_sender() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, mut msg) = crate::messages::tests::page([1]).remove(0);
+        msg.preview = Some(crate::messages::Preview {
+            file_id: 9,
+            width: 512,
+            height: 512,
+            thumbnail: None,
+            sticker: true,
+        });
+        msg.video_sticker = Some(9);
+        let inline = Inline::of_sticker(1, 1, &msg, tx, false).unwrap();
+        assert!(inline.is_sticker());
+        assert!(!inline.tell, "nothing to tell");
+        assert_eq!(inline.cut.size(), (256, 256));
+        assert!(!inline.lost(1, 1, Some(&msg)));
+
+        // The message edited into anything else loses it.
+        msg.video_sticker = None;
+        assert!(inline.lost(1, 1, Some(&msg)));
+        assert!(inline.lost(1, 1, None), "deleted");
+
+        // A message that isn't a video sticker has no inline sticker.
+        let (_, msg) = crate::messages::tests::page([1]).remove(0);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(Inline::of_sticker(1, 1, &msg, tx, false).is_none());
+    }
+
+    #[test]
     fn a_senders_file_is_read_only_as_a_local_mp4() {
         let path = Path::new("/files/video_notes/file_3.mp4");
         let args = ffmpeg_args(path, "0.000", "fps=30");
@@ -1841,7 +2215,15 @@ mod tests {
         let colors = Colors::default();
         let mut view = VideoView::of(1, 1, &msg, tx.clone(), false, Some(quits), &colors).unwrap();
         let path = Path::new("/nowhere/file_5.mp4");
-        let run = spawn(path, 0.0, view.round, TAG_VIEW, tx, view.pepper.as_deref()).unwrap();
+        let run = spawn(
+            path,
+            0.0,
+            Cut::Round(view.round),
+            TAG_VIEW,
+            tx,
+            view.pepper.as_deref(),
+        )
+        .unwrap();
         assert!(run.frames().is_none(), "Pepper's player first");
         view.player = Some(run);
         let event = rx.blocking_recv().unwrap();

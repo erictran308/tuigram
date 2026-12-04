@@ -27,7 +27,7 @@ use crate::messages::{Editing, OpenChat, Replied, SendState, Sender};
 use crate::notify::Notifications;
 use crate::picker::{ChatPicker, Choice, Purpose};
 use crate::pins::{PinMenu, PinnedMenu};
-use crate::poll::VoteMenu;
+use crate::poll::{PollStep, VoteMenu};
 use crate::reactions::{self, ReactMenu};
 use crate::search;
 use crate::secret::{self, KeyView, TimerMenu};
@@ -175,6 +175,23 @@ fn highlight(text: &str, query: &str, style: Style, colors: &Colors) -> Vec<Span
         spans.push(Span::styled(text[done..].to_string(), style));
     }
     spans
+}
+
+/// What a recording's line says. In Insert mode `V` is a letter and Esc
+/// leaves the mode, so it says to leave first.
+fn recording_hint(length: std::time::Duration, insert: bool) -> String {
+    let length = crate::messages::duration(length.as_secs() as i32);
+    if insert {
+        lang::f(
+            "● Recording {length} · `Esc` then `V` stops it",
+            &[("length", &length)],
+        )
+    } else {
+        lang::f(
+            "● Recording {length} · `V` stop · `Esc` cancel",
+            &[("length", &length)],
+        )
+    }
 }
 
 /// Key hints with the keys in backticks, like "`Enter` send · `Esc` cancel":
@@ -663,6 +680,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
                 &names,
                 composer,
                 app.focus == Focus::Input && panel_rows == 0,
+                app.recording.as_ref().map(|r| r.duration()),
                 &mut app.images,
                 popup_over_chat,
                 colors,
@@ -715,9 +733,16 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     // Told whether one is up even with animations off, so turning them on
     // in `?` doesn't fade the popup it's in again.
     let up = app.popup_open();
+    // The media grid pops up at once: fading its cells in would change
+    // kitty's placeholder colors, sending its pictures again.
+    let media_grid =
+        app.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && app.images.draws_photos();
     let fading = app.motion.popup(
         up,
-        app.settings.animations && app.photo_view.is_none() && app.video_view.is_none(),
+        app.settings.animations
+            && app.photo_view.is_none()
+            && app.video_view.is_none()
+            && !media_grid,
         now,
     );
     let under = fading.map(|_| frame.buffer_mut().clone());
@@ -2203,25 +2228,26 @@ fn draw_pinned(
 }
 
 /// The media browser: every match of a `/` search with `has:`, in one
-/// list. New pages stream in while it's open.
-fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
-    let Some(menu) = &app.media_menu else {
-        return;
-    };
+/// list. New pages stream in while it's open. A photo or video search
+/// shows a grid of the previews instead, where the terminal draws photos.
+fn draw_media(frame: &mut Frame, area: Rect, app: &mut App, colors: &Colors) {
+    let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && app.images.draws_photos();
     let names = messages::Names {
         users: &app.users,
         chats: &app.chats,
     };
+    let columns = app.media_columns;
+    let Some(menu) = &mut app.media_menu else {
+        return;
+    };
+    if grid {
+        draw_media_grid(frame, area, menu, &mut app.images, &names, columns, colors);
+        return;
+    }
     let width = 64.min(area.width);
     let rows = (menu.rows.len() as u16).clamp(1, area.height.saturating_sub(2));
     let popup = center(area, width, rows + 2);
-    let count = if menu.total >= 0 {
-        menu.total.to_string()
-    } else if menu.done {
-        menu.rows.len().to_string()
-    } else {
-        format!("{}…", menu.rows.len())
-    };
+    let count = media_count(menu);
     let title = format!(" {} ({count}) ", menu.query);
     let keys = lang::t(" `Enter` go to · `O` show file · `Esc` close ");
     let block = popup_block(title, keys, colors);
@@ -2229,14 +2255,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
     if menu.rows.is_empty() {
-        let text = if let Some(why) = &menu.error {
-            format!(" {why} ")
-        } else if menu.loading {
-            lang::t(" Searching… ").into()
-        } else {
-            lang::t(" Nothing found ").into()
-        };
-        frame.render_widget(Paragraph::new(text).fg(colors.muted), inner);
+        draw_media_empty(frame, inner, menu, colors);
         return;
     }
     let items: Vec<ListItem> = menu
@@ -2250,9 +2269,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
                 Span::from(" ")
             };
             let who = truncate(&names.author(row.sender, row.outgoing), 16);
-            let when = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(row.date), 0)
-                .single()
-                .map_or(String::new(), |t| lang::day_month(&t));
+            let when = media_date(row.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(3 + head.width());
             ListItem::new(Line::from(vec![
@@ -2268,6 +2285,156 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &App, colors: &Colors) {
         inner,
         &mut ListState::default().with_selected(Some(menu.selected)),
     );
+}
+
+/// How many matches a media browser has, for its title: TDLib's count, or
+/// what came in so far, with an ellipsis while more pages may.
+fn media_count(menu: &search::MediaMenu) -> String {
+    if menu.total >= 0 {
+        menu.total.to_string()
+    } else if menu.done {
+        menu.rows.len().to_string()
+    } else {
+        format!("{}…", menu.rows.len())
+    }
+}
+
+/// "2 Oct" for a match's date, for the media browser.
+fn media_date(date: i32) -> String {
+    chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0)
+        .single()
+        .map_or(String::new(), |t| lang::day_month(&t))
+}
+
+/// What an empty media browser says instead of its rows: why the search
+/// failed, that it's still going, or that nothing matched.
+fn draw_media_empty(frame: &mut Frame, area: Rect, menu: &search::MediaMenu, colors: &Colors) {
+    let text = if let Some(why) = &menu.error {
+        format!(" {why} ")
+    } else if menu.loading {
+        lang::t(" Searching… ").into()
+    } else {
+        lang::t(" Nothing found ").into()
+    };
+    frame.render_widget(Paragraph::new(text).fg(colors.muted), area);
+}
+
+/// Rows of a media grid cell's picture, where the window has room. A cell
+/// is a gap above its picture, then the picture.
+const MEDIA_IMAGE_ROWS: u16 = 8;
+/// Rows of cells the grid shows at most, on a window high enough.
+const MEDIA_MAX_GRID_ROWS: u16 = 4;
+
+/// A photo or video search's matches as a grid of their previews: the
+/// newest at the top left, the oldest at the bottom right of the last
+/// page. The page is the cursor's: turning it snaps to whole pages. The
+/// cursor sits on the selection color under its cell; a cell whose
+/// picture hasn't come yet, or never will, says what it holds instead,
+/// and the line under the grid names the match the cursor is on.
+fn draw_media_grid(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &mut search::MediaMenu,
+    images: &mut Images,
+    names: &messages::Names,
+    columns: usize,
+    colors: &Colors,
+) {
+    // Kitty draws a picture whole from its first cell, unclipped: in a short
+    // window it's made smaller, never cut by the grid's edge.
+    let image_rows = MEDIA_IMAGE_ROWS.min(area.height.saturating_sub(4)).max(1);
+    let slot_rows = image_rows + 1;
+    // A cell's picture is about as wide as it's tall in pixels, like the
+    // sticker panel's.
+    let font = images.font_size();
+    let (fw, fh) = (f32::from(font.width.max(1)), f32::from(font.height.max(1)));
+    let cols = ((f32::from(image_rows) * fh / fw).round() as u16).clamp(4, 12);
+    // A column either side of a picture, for the cursor's color.
+    let slot_cols = cols + 2;
+    let columns = columns
+        .clamp(search::GRID_MIN_COLUMNS, search::GRID_MAX_COLUMNS)
+        .min(usize::from(
+            (area.width.saturating_sub(2) / slot_cols).max(1),
+        ));
+    let grid_rows = ((area.height.saturating_sub(4)) / slot_rows).clamp(1, MEDIA_MAX_GRID_ROWS);
+    // The window keeps its size however many matches are in or stream in.
+    let width = (columns as u16 * slot_cols + 2).min(area.width);
+    let height = (grid_rows * slot_rows + 3).min(area.height);
+    let popup = center(area, width, height);
+
+    let page_size = columns * usize::from(grid_rows);
+    menu.grid_columns = columns;
+    menu.grid_page = page_size;
+    let (page, pages) = menu.page();
+
+    let count = media_count(menu);
+    let title = format!(" {} ({count}) · {page}/{pages} ", menu.query);
+    let keys = lang::t(" `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close ");
+    let block = popup_block(title, keys, colors);
+    let inner = block.inner(popup);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(block, popup);
+    if menu.rows.is_empty() {
+        draw_media_empty(frame, inner, menu, colors);
+        return;
+    }
+    let [grid, detail] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+
+    let first = menu.selected / page_size * page_size;
+    for (i, row) in menu.rows.iter().enumerate().skip(first).take(page_size) {
+        let (r, c) = ((i - first) / columns, (i - first) % columns);
+        let slot = Rect {
+            x: grid.x + c as u16 * slot_cols,
+            y: grid.y + r as u16 * slot_rows + 1,
+            width: slot_cols,
+            height: image_rows,
+        }
+        .intersection(grid);
+        if i == menu.selected {
+            frame
+                .buffer_mut()
+                .set_style(slot, Style::new().bg(colors.selection));
+        }
+        let picture = Rect {
+            x: slot.x + 1,
+            width: cols.min(slot.width.saturating_sub(1)),
+            ..slot
+        };
+        // Only whole: a window too narrow for its cell would cut it.
+        if let Some(preview) = &row.preview
+            && (picture.width, picture.height) == (cols, image_rows)
+        {
+            images.want(preview, cols, image_rows, row.round);
+            let at = ratatui_image::sliced::SignedPosition::from((0, 0));
+            if images.draw(frame, picture, at, |i| {
+                i.get(preview, cols, image_rows, row.round)
+            }) {
+                continue;
+            }
+        }
+        // No picture (yet, or this match has none): say what it holds.
+        let middle = Rect {
+            y: picture.y + picture.height / 2,
+            height: 1.min(picture.height),
+            ..picture
+        };
+        let text = truncate(&row.label, usize::from(picture.width));
+        frame.render_widget(Paragraph::new(text).fg(colors.muted).centered(), middle);
+    }
+
+    // The match the cursor is on, under the grid.
+    if let Some(row) = menu.current() {
+        let who = names.author(row.sender, row.outgoing);
+        let when = media_date(row.date);
+        let got = if row.downloaded { "✓ " } else { "" };
+        let line = format!(" {got}{who} · {when} · {}", row.label);
+        let room = usize::from(detail.width.saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(truncate(&line, room)).fg(colors.muted),
+            detail,
+        );
+    }
 }
 
 /// A bot's alert, answering a button: its words, wrapped, until Enter.
@@ -2392,13 +2559,19 @@ fn draw_composer(
     names: &messages::Names,
     area: Rect,
     insert: bool,
+    recording: Option<std::time::Duration>,
     images: &mut Images,
     covered: bool,
     colors: &Colors,
 ) {
     // Text starts a column in, in line with the message bubbles above.
+    // While a voice message is recording, the frame says so in red.
     let mut block = bordered(colors)
-        .border_style(border(insert, colors))
+        .border_style(if recording.is_some() {
+            Style::new().fg(colors.warning)
+        } else {
+            border(insert, colors)
+        })
         .padding(Padding::horizontal(1));
     // Where it matters most what kind of chat it is: what you write goes
     // only to the other person's device, or into Telegram's cloud.
@@ -2436,6 +2609,14 @@ fn draw_composer(
     });
     frame.render_widget(&*composer, text);
     if !composer.is_empty() {
+        return;
+    }
+    // A recording's own line instead of the placeholder, where it's seen,
+    // not only in the status bar.
+    if let Some(length) = recording {
+        let line = recording_hint(length, insert);
+        let warning = Style::new().fg(colors.warning);
+        frame.render_widget(Line::from(hint_spans(&line, warning, colors)), text);
         return;
     }
     let caption = !attachments.is_empty();
@@ -2525,6 +2706,7 @@ fn draw_previews(
             rows,
             photo,
             id: 0,
+            round: false,
         });
         x += cols + 1;
     }
@@ -2692,6 +2874,30 @@ fn draw_prompt(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             lang::t(
                 "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel ",
             ),
+        ),
+        PromptKind::Schedule => (
+            lang::t(" SCHEDULE "),
+            colors.command,
+            " ",
+            lang::t("  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Question) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  the question · `Enter` next · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Answer) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  an answer · `Enter` adds it, empty `Enter` ends them · `Esc` cancel "),
+        ),
+        PromptKind::Poll(PollStep::Flags) => (
+            lang::t(" POLL "),
+            colors.command,
+            " ",
+            lang::t("  `a` anonymous · `m` several answers · `Enter` send · `Esc` cancel "),
         ),
     };
     let hints = Line::from(hint_spans(hints, Style::new().fg(colors.muted), colors));
@@ -2920,6 +3126,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 }
                 Some(Confirmed::EndSecret { .. }) => lang::t("  `y` end it · `n` or `Esc` cancel"),
                 Some(Confirmed::UseProxy(_)) => lang::t("  `y` use it · `n` or `Esc` cancel"),
+                Some(Confirmed::Voice { .. }) => lang::t("  `y` send · `n` or `Esc` cancel"),
                 _ => lang::t("  `y` open · `n` or `Esc` cancel"),
             },
         ),
@@ -3008,10 +3215,18 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
-        _ if app.media_menu.is_some() => (
-            normal,
-            lang::t("  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close"),
-        ),
+        _ if app.media_menu.is_some() => {
+            let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
+                && app.images.draws_photos();
+            let hints = if grid {
+                lang::t(
+                    "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close",
+                )
+            } else {
+                lang::t("  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close")
+            };
+            (normal, hints)
+        }
         _ if app.button_menu.as_ref().is_some_and(|m| m.reply) => (
             normal,
             lang::t("  `h/j/k/l` choose · `Enter` send its words · `Esc` close"),
@@ -3039,19 +3254,19 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Chats if !app.chats.tabs().is_empty() => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Chats => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Topics => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `h` back · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Messages if searching => (
@@ -3087,7 +3302,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -3198,7 +3413,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         }
         None => {}
     }
-    if app.quit_deadline.is_some() {
+    if let Some(recording) = &app.recording {
+        let hint = recording_hint(recording.duration(), app.focus == Focus::Input);
+        spans.push(Span::from(format!("  {hint}")).fg(colors.warning));
+    } else if app.quit_deadline.is_some() {
         spans.push(Span::from(lang::t("  Closing… (q again to force)")).fg(colors.warning));
     } else if !app.opening.is_empty() {
         spans.push(Span::from(lang::t("  Downloading… opens when done")).fg(colors.warning));
@@ -3306,6 +3524,67 @@ mod tests {
             ratatui_image::picker::Picker::halfblocks(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[test]
+    fn a_media_grid_in_a_short_window_asks_for_pictures_that_fit_it() {
+        let mut picker = ratatui_image::picker::Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        let mut menu =
+            search::MediaMenu::new("has:photo".into(), search::parse("has:photo").unwrap());
+        menu.rows = vec![search::MediaRow {
+            id: 1,
+            label: "Photo".into(),
+            sender: Sender::User(1),
+            outgoing: false,
+            date: 0,
+            file_id: Some(5),
+            downloaded: false,
+            preview: Some(crate::messages::Preview {
+                file_id: 5,
+                width: 100,
+                height: 100,
+                thumbnail: None,
+                sticker: false,
+            }),
+            round: false,
+        }];
+        let users = std::collections::HashMap::new();
+        let chats = crate::chats::Chats::default();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        for (height, rows) in [(40, 8), (10, 6), (6, 2)] {
+            let mut images = Images::new(picker.clone(), tokio::sync::mpsc::unbounded_channel().0);
+            let mut terminal = Terminal::new(TestBackend::new(100, height)).unwrap();
+            terminal
+                .draw(|f| {
+                    let colors = Colors::default();
+                    draw_media_grid(f, f.area(), &mut menu, &mut images, &names, 4, &colors);
+                })
+                .unwrap();
+            // A border, the gap over the picture, the line under it, a border.
+            assert_eq!(
+                images
+                    .wanted_sizes()
+                    .iter()
+                    .map(|s| s.1)
+                    .collect::<Vec<_>>(),
+                [rows],
+                "{height} rows high"
+            );
+        }
+        // Too narrow for a cell: its label, not a picture cut at the side.
+        let mut images = Images::new(picker, tokio::sync::mpsc::unbounded_channel().0);
+        let mut terminal = Terminal::new(TestBackend::new(8, 40)).unwrap();
+        terminal
+            .draw(|f| {
+                let colors = Colors::default();
+                draw_media_grid(f, f.area(), &mut menu, &mut images, &names, 4, &colors);
+            })
+            .unwrap();
+        assert!(images.wanted_sizes().is_empty());
     }
 
     fn buffer_rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
@@ -3586,6 +3865,7 @@ mod tests {
                     &names,
                     area,
                     true,
+                    None,
                     &mut no_images(),
                     false,
                     &colors,
@@ -3602,6 +3882,54 @@ mod tests {
             .find(|&x| buf[(x, 1)].symbol() == "▎")
             .unwrap();
         assert_eq!(buf[(bar, 1)].fg, colors.edit);
+    }
+
+    #[test]
+    fn a_voice_message_recording_takes_the_composer_over() {
+        let colors = Colors::default();
+        let chats = crate::chats::Chats::default();
+        let users = std::collections::HashMap::new();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        let mut composer = TextArea::default();
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        let mut draw = |insert| {
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    draw_composer(
+                        f,
+                        &mut composer,
+                        false,
+                        None,
+                        &[],
+                        false,
+                        &names,
+                        area,
+                        insert,
+                        Some(std::time::Duration::from_secs(65)),
+                        &mut no_images(),
+                        false,
+                        &colors,
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (buffer_rows(&buf)[1].clone(), buf[(0, 1)].fg)
+        };
+
+        let (row, frame) = draw(false);
+        assert!(row.contains("● Recording 1:05"), "{row}");
+        assert!(row.contains("V stop"), "{row}");
+        assert!(!row.contains("Press `i`"), "no placeholder under it");
+        // The frame around it is the warning color, not the usual border.
+        assert_eq!(frame, colors.warning);
+
+        // In Insert mode `V` is a letter: Esc first.
+        let (row, _) = draw(true);
+        assert!(row.contains("Esc then V stops it"), "{row}");
     }
 
     #[test]
@@ -3634,6 +3962,7 @@ mod tests {
                     &names,
                     area,
                     true,
+                    None,
                     &mut no_images(),
                     false,
                     &colors,
@@ -3714,6 +4043,7 @@ mod tests {
                         &names,
                         area,
                         true,
+                        None,
                         &mut images,
                         false,
                         &colors,
@@ -3826,6 +4156,7 @@ mod tests {
                         &names,
                         area,
                         true,
+                        None,
                         &mut images,
                         false,
                         &colors,
@@ -4028,6 +4359,7 @@ mod tests {
             saveable: true,
             voice: None,
             video: None,
+            video_sticker: None,
             service: None,
             mention: false,
             unplayed: false,
@@ -4187,7 +4519,7 @@ mod tests {
     #[test]
     fn the_command_list_shows_every_command_and_marks_what_is_typed() {
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
         terminal
             .draw(|f| draw_commands(f, f.area(), "lo", None, &colors))
             .unwrap();

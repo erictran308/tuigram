@@ -21,7 +21,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("?", lang::key("This help, and settings")),
             (
                 ":",
-                lang::key("Type a command: info, secret, key, timer, leave, proxy or logout"),
+                lang::key(
+                    "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout",
+                ),
             ),
             (
                 "s",
@@ -83,6 +85,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
             ),
+            ("R", lang::key("Mark the whole chat as read (asks first)")),
             ("Esc", lang::key("Clear the filter")),
         ],
     ),
@@ -96,6 +99,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Open the topic's messages (Enter / h with the list on the right)"),
             ),
             ("i", lang::key("Open the topic and write")),
+            ("R", lang::key("Mark the topic as read (asks first)")),
             (
                 "Ctrl-r",
                 lang::key("Resize the topics pane: h / l, = as at first"),
@@ -169,14 +173,22 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Attach a file by its path (Tab completes it)"),
             ),
             (
+                "V",
+                lang::key("Record a voice message: V again stops it, y sends it"),
+            ),
+            (
                 "p",
                 lang::key("Paste a photo, files or text from the clipboard"),
             ),
             (
                 "/",
                 lang::key(
-                    "Search the whole chat; a has: search lists every match in a media browser",
+                    "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews",
                 ),
+            ),
+            (
+                "- / =",
+                lang::key("In the media grid: fewer / more columns of previews (3 to 5)"),
             ),
             (
                 "from: has:",
@@ -189,6 +201,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("In a search: before:2025-10-01, after:2025-09-01 (that day counts)"),
             ),
             ("n / N", lang::key("Next older / newer match")),
+            (
+                ":poll",
+                lang::key("Make a poll in this chat: question, answers, flags"),
+            ),
             ("Q", lang::key("Close the chat, leaving only the chat list")),
             (
                 "Esc",
@@ -208,6 +224,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         lang::key("Writing"),
         &[
             ("Enter", lang::key("Send, or save the edit")),
+            (
+                ":schedule",
+                lang::key("Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes"),
+            ),
             ("Alt-Enter / Ctrl-j", lang::key("New line")),
             ("Ctrl-u", lang::key("Delete back to the start of the line")),
             (

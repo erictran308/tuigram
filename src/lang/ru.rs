@@ -5,6 +5,10 @@
 pub(super) fn text(en: &str) -> Option<&'static str> {
     Some(match en {
         // app.rs
+        "Can't record: " => "Не удаётся записать: ",
+        "Send the voice message?" => "Отправить голосовое сообщение?",
+        "Voice message, {length}" => "Голосовое сообщение, {length}",
+        "send" => "отправить",
         "Found {request}: press s to open it" => "Найдено: {request}. Нажмите s, чтобы открыть",
         "Nobody called {name} wrote in the messages loaded: try from:@username" => {
             "Никто с именем {name} не писал в загруженных сообщениях: попробуйте from:@username"
@@ -68,6 +72,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "end it" => "завершить",
         "use it" => "использовать",
         "connect directly" => "подключиться напрямую",
+        "mark it read" => "отметить прочитанным",
         "Show what this chat is, and who's in it (also I)" => {
             "Показать, что это за чат и кто в нём (также I)"
         }
@@ -79,6 +84,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Log out of Telegram on this computer (asks first)" => {
             "Выйти из аккаунта Telegram на этом компьютере (с подтверждением)"
+        }
+        "Make a poll in this chat: question, answers, flags" => {
+            "Создать опрос в этом чате: вопрос, ответы, флаги"
         }
         "Connect through a proxy where Telegram is blocked, or directly" => {
             "Подключаться через прокси, где Telegram заблокирован, или напрямую"
@@ -188,8 +196,51 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its posts stop coming to you." => "Его публикации перестанут к вам приходить.",
         "Leave this group?" => "Покинуть группу?",
         "Its messages stop coming to you." => "Её сообщения перестанут к вам приходить.",
+        "Nothing unread in it" => "В нём нет непрочитанного",
+        "Open a secret chat to read it" => "Чтобы прочитать секретный чат, откройте его",
+        "Its messages aren't loaded yet" => "Его сообщения ещё не загружены",
+        "Mark all messages as read?" => "Отметить все сообщения прочитанными?",
+        "Everything in it shows as read," => "Всё в нём покажется прочитанным,",
+        "on all your devices." => "на всех ваших устройствах.",
+        "Its unread marker goes too." => "Метка «непрочитано» тоже снимется.",
+        "Mark all its topics as read?" => "Отметить все его темы прочитанными?",
+        "Every topic in it shows as read," => "Все его темы покажутся прочитанными,",
+        "Its topics are read" => "Его темы прочитаны",
+        "Still reading the topics of {forum}" => "Ещё читаются темы «{forum}»",
+        "Its topics couldn't be read" => "Его темы не удалось прочитать",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
+        }
+        "Send what's written later, at a time you set" => {
+            "Отправить написанное позже, в заданное время"
+        }
+        "Open a chat to schedule a message in it" => {
+            "Откройте чат, чтобы запланировать в нём сообщение"
+        }
+        "Scheduling sends a new message: finish the edit first" => {
+            "Планируется новое сообщение: сначала завершите правку"
+        }
+        "Scheduled messages take text only: drop the files (Esc in Normal mode) first" => {
+            "Отложенное сообщение — только текст: сначала уберите файлы (Esc в обычном режиме)"
+        }
+        "Write the message first, then :schedule when to send it" => {
+            "Сначала напишите сообщение, затем задайте время через :schedule"
+        }
+        "Open a chat to make a poll in" => "Откройте чат, чтобы создать в нём опрос",
+        "Polls can't be sent in secret chats" => "В секретных чатах нельзя отправлять опросы",
+        "Polls go to groups, channels, bots and Saved Messages" => {
+            "Опросы отправляют в группы, каналы, ботам и в Избранное"
+        }
+        "Only the channel's admins post in it" => "В канал пишут только его администраторы",
+        "Scheduled for {when}" => "Запланировано на {when}",
+        "Telegram schedules messages at most a year ahead" => {
+            "Telegram планирует сообщения не больше чем на год вперёд"
+        }
+        "Scheduled message not sent ({why}): its text is back in the composer" => {
+            "Запланированное сообщение не отправлено ({why}): его текст снова в поле ввода"
+        }
+        "Messages can't be scheduled in secret chats" => {
+            "В секретных чатах нельзя планировать сообщения"
         }
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
@@ -510,6 +561,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "closed" => "завершён",
         "quiz|This poll is closed" => "Эта викторина завершена",
         "quiz|closed" => "завершена",
+        "A poll needs a question" => "В опросе нужен вопрос",
+        "A poll takes at least {min} answers" => "В опросе должно быть минимум {min} ответа",
+        "A poll's question takes at most {max} characters" => {
+            "Вопрос опроса — не длиннее {max} символов"
+        }
+        "An answer takes at most {max} characters" => "Ответ — не длиннее {max} символов",
+        "That answer is there already" => "Такой ответ уже есть",
+        "Polls in a channel are anonymous: keep the a" => "Опросы в канале анонимные: оставьте a",
+        "Poll flags are only a (anonymous) and m (several answers)" => {
+            "Флаги опроса — только a (анонимный) и m (несколько ответов)"
+        }
         // proxy.rs
         "{kind} proxy {address}" => "прокси {kind} {address}",
         "The link has no secret" => "В ссылке нет секрета",
@@ -537,6 +599,28 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Вы пишете здесь анонимно, поэтому не можете ставить реакции"
         }
         "Join the chat to react" => "Вступите в чат, чтобы ставить реакции",
+        // schedule.rs
+        "Send times are like 18:30, 2026-12-31 09:00 or +45 minutes, not \"{input}\"" => {
+            "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
+        }
+        "That time has already passed" => "Это время уже прошло",
+        // record.rs
+        "the file can't be made" => "не удаётся создать файл",
+        "the file can't be written" => "не удаётся записать файл",
+        "there's no thread to record on" => "не удалось запустить поток для записи",
+        "the recording couldn't be made" => "не удалось сделать запись",
+        "nothing was recorded" => "ничего не записано",
+        "no microphone found" => "микрофон не найден",
+        "the microphone can't be used" => "не удаётся использовать микрофон",
+        "the microphone can't be opened" => "не удаётся открыть микрофон",
+        "the microphone stopped" => "микрофон остановился",
+        "the microphone didn't start" => "микрофон не запустился",
+        "the microphone gives {format} samples, which tuigram can't take" => {
+            "микрофон выдаёт сэмплы {format}, а tuigram такие не принимает"
+        }
+        "tuigram can't record on this system yet" => {
+            "tuigram пока не умеет записывать звук в этой системе"
+        }
         // search.rs
         "Only one {key} at a time" => "{key} можно указать только один раз",
         "Dates are like 2025-10-01, not \"{value}\"" => {
@@ -697,8 +781,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Везде",
         "This help, and settings" => "Эта справка и настройки",
-        "Type a command: info, secret, key, timer, leave, proxy or logout" => {
-            "Команда: info, secret, key, timer, leave, proxy или logout"
+        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
+            "Команда: info, poll, secret, key, timer, schedule, leave, proxy или logout"
+        }
+        "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
+            "Отправить написанное позже: ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут"
         }
         "Find a chat or person: a name, @username or t.me link" => {
             "Найти чат или человека: имя, @username или ссылка t.me"
@@ -736,6 +823,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Mute or unmute the chat" => "Выключить / включить уведомления чата",
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
+        "Mark the whole chat as read (asks first)" => {
+            "Отметить весь чат прочитанным (сначала спросит)"
+        }
         "Clear the filter" => "Сбросить фильтр",
         "Forum topics" => "Темы форума",
         "First / last topic" => "Первая / последняя тема",
@@ -743,6 +833,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открыть сообщения темы (Enter / h, если список справа)"
         }
         "Open the topic and write" => "Открыть тему и писать",
+        "Mark the topic as read (asks first)" => "Отметить тему прочитанной (сначала спросит)",
         "Resize the topics pane: h / l, = as at first" => "Ширина панели тем: h / l, = как было",
         "Back to the chat list (l with the list on the right)" => {
             "Назад к списку чатов (l, если список справа)"
@@ -790,11 +881,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Write a message" => "Написать сообщение",
         "Attach a file by its path (Tab completes it)" => "Прикрепить файл по пути (Tab дополняет)",
+        "Record a voice message: V again stops it, y sends it" => {
+            "Записать голосовое сообщение: повторное V останавливает, y отправляет"
+        }
         "Paste a photo, files or text from the clipboard" => {
             "Вставить фото, файлы или текст из буфера"
         }
-        "Search the whole chat; a has: search lists every match in a media browser" => {
-            "Поиск по всему чату; с has: — все совпадения списком медиа"
+        "Search the whole chat; a has: search lists every match in a media browser, photos, videos and video notes as a grid of previews" => {
+            "Поиск по всему чату; с has: — все совпадения в медиабраузере, фото, видео и видеосообщения сеткой превью"
+        }
+        "In the media grid: fewer / more columns of previews (3 to 5)" => {
+            "В сетке медиа: меньше / больше колонок превью (3–5)"
         }
         "In a search: from:@alice, from:me, from:this or from:a name; has:photo (video, media, file, link, voice, note, gif, audio)" => {
             "В поиске: from:@alice, from:me, from:this или from:имя; has:photo (video, media, file, link, voice, note, gif, audio)"
@@ -1148,6 +1245,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Enter` go to · `O` show file · `Esc` close " => {
             " `Enter` перейти · `O` показать файл · `Esc` закрыть "
         }
+        " `Enter` go to · `O` show file · `-`/`=` columns · `Esc` close " => {
+            " `Enter` перейти · `O` показать файл · `-`/`=` колонки · `Esc` закрыть "
+        }
         " Searching… " => " Ищу… ",
         " Nothing found " => " Ничего не найдено ",
         " Open " => " Открыть ",
@@ -1184,8 +1284,22 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` дополнить · `Enter` прикрепить · `Esc` отмена "
         }
         " PROXY " => " ПРОКСИ ",
+        " SCHEDULE " => " ОТЛОЖЕННОЕ ",
+        "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
+            "  ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут · `Enter` запланировать · `Esc` отмена "
+        }
         "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel " => {
             "  ссылка socks5://, http:// или t.me/proxy · `Enter` использовать, пусто — без прокси · `Esc` отмена "
+        }
+        " POLL " => " ОПРОС ",
+        "  the question · `Enter` next · `Esc` cancel " => {
+            "  вопрос · `Enter` дальше · `Esc` отмена "
+        }
+        "  an answer · `Enter` adds it, empty `Enter` ends them · `Esc` cancel " => {
+            "  ответ · `Enter` добавить, пустой `Enter` закончить · `Esc` отмена "
+        }
+        "  `a` anonymous · `m` several answers · `Enter` send · `Esc` cancel " => {
+            "  `a` анонимный · `m` несколько ответов · `Enter` отправить · `Esc` отмена "
         }
         " Commands · Tab completes " => " Команды · Tab дополняет ",
         " Matches · type more, then Tab " => " Совпадения · допишите и Tab ",
@@ -1215,6 +1329,13 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `y` start it · `n` or `Esc` cancel" => "  `y` начать · `n` или `Esc` отмена",
         "  `y` end it · `n` or `Esc` cancel" => "  `y` завершить · `n` или `Esc` отмена",
         "  `y` use it · `n` or `Esc` cancel" => "  `y` использовать · `n` или `Esc` отмена",
+        "  `y` send · `n` or `Esc` cancel" => "  `y` отправить · `n` или `Esc` отмена",
+        "● Recording {length} · `Esc` then `V` stops it" => {
+            "● Запись {length} · `Esc`, затем `V` — стоп"
+        }
+        "● Recording {length} · `V` stop · `Esc` cancel" => {
+            "● Запись {length} · `V` стоп · `Esc` отмена"
+        }
         "  `y` open · `n` or `Esc` cancel" => "  `y` открыть · `n` или `Esc` отмена",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` листать · `Tab` настройки · `Esc` закрыть"
@@ -1267,6 +1388,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `O` показать файл · `Esc` закрыть"
         }
+        "  `h/l` cell · `j/k` row · `Ctrl-d/u` page · `-`/`=` columns · `Enter` go to it · `O` show the file · `Esc` close" => {
+            "  `h/l` ячейка · `j/k` ряд · `Ctrl-d/u` страница · `-`/`=` колонки · `Enter` перейти · `O` показать файл · `Esc` закрыть"
+        }
         "  `h/j/k/l` choose · `Enter` send its words · `Esc` close" => {
             "  `h/j/k/l` выбор · `Enter` отправить её текст · `Esc` закрыть"
         }
@@ -1282,14 +1406,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` open · `Esc` clear search · `/` search again · `i` write · `q` quit" => {
             "  `j/k` перемещение · `Enter` открыть · `Esc` сбросить поиск · `/` искать снова · `i` написать · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `h` back · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `s` найти любого · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `R` прочитать · `s` найти любого · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  `n/N` older/newer match · `Esc` end search · `/` search again · `j/k` newer/older · `Enter` open/play media · `r` reply · `i` write · `h` back" => {
             "  `n/N` старее/новее · `Esc` конец поиска · `/` искать снова · `j/k` новее/старее · `Enter` открыть/играть · `r` ответить · `i` написать · `h` назад"
@@ -1306,8 +1430,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
