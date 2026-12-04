@@ -901,6 +901,10 @@ pub struct App {
     /// A forum read topic by topic after `R` in the chat list, until TDLib
     /// has answered every page and every topic it had to ask about.
     read_forum: Option<ForumRead>,
+    /// A chat `R` read from under the chat list cursor, and the row it was
+    /// on: once the read lands, the cursor stays on the row as the chat
+    /// drops to its place, until it's moved.
+    read_row: Option<(i64, usize)>,
     /// The message being written. Cleared when switching chats.
     pub composer: TextArea<'static>,
     pub images: Images,
@@ -1116,6 +1120,7 @@ impl App {
             open: None,
             forum: None,
             read_forum: None,
+            read_row: None,
             composer: new_composer(),
             images,
             player,
@@ -1273,13 +1278,7 @@ impl App {
             {
                 self.toast = None;
             }
-            self.chats.refresh();
-            if self
-                .selected
-                .is_none_or(|id| !self.chats.ids().contains(&id))
-            {
-                self.selected = self.chats.ids().first().copied();
-            }
+            self.refresh_chats();
             self.cover_unseen();
             // Sixel and iTerm2 pictures stay on screen until every cell of
             // them is drawn over, which tmux may skip for blank ones: the
@@ -7552,9 +7551,13 @@ impl App {
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
                         Confirmed::Leave(chat_id) => self.tg.leave_chat(chat_id),
                         Confirmed::ReadChat { chat_id, topic } => {
+                            self.note_read_row(chat_id);
                             self.mark_chat_read(chat_id, topic)
                         }
-                        Confirmed::ReadForum { chat_id } => self.read_forum(chat_id),
+                        Confirmed::ReadForum { chat_id } => {
+                            self.note_read_row(chat_id);
+                            self.read_forum(chat_id)
+                        }
                         Confirmed::Logout => self.log_out(),
                         Confirmed::StartSecret { user_id, with } => {
                             let request = format!("{} {with}", lang::t("a secret chat with"));
@@ -8254,6 +8257,46 @@ impl App {
         }
         if bottom + LOAD_AHEAD >= len {
             self.load_newer_messages();
+        }
+    }
+
+    /// Re-sorts the chat list after updates, keeping the cursor on a chat
+    /// that's in it. A chat read with `R` drops below the unread ones once
+    /// the read lands, and the cursor stays on its row rather than going
+    /// with it, so `R` can go down the list one chat after another.
+    fn refresh_chats(&mut self) {
+        self.chats.refresh();
+        if let Some((chat_id, row)) = self.read_row {
+            if self.selected != Some(chat_id) {
+                self.read_row = None;
+            } else if self
+                .chats
+                .get(chat_id)
+                .is_some_and(|c| c.unread == 0 && !c.marked_unread)
+            {
+                self.read_row = None;
+                let ids = self.chats.ids();
+                self.selected = ids.get(row).or(ids.last()).copied();
+            }
+        }
+        if self
+            .selected
+            .is_none_or(|id| !self.chats.ids().contains(&id))
+        {
+            self.selected = self.chats.ids().first().copied();
+        }
+    }
+
+    /// Remembers the row of a chat about to be read from under the chat
+    /// list cursor, for [`App::refresh_chats`].
+    fn note_read_row(&mut self, chat_id: i64) {
+        if self.focus == Focus::Chats && self.selected == Some(chat_id) {
+            self.read_row = self
+                .chats
+                .ids()
+                .iter()
+                .position(|&id| id == chat_id)
+                .map(|row| (chat_id, row));
         }
     }
 
@@ -11807,6 +11850,64 @@ mod tests {
         assert!(app.confirm.is_none(), "read");
         // The open chat's view follows it: its timers went on time.
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
+    }
+
+    #[test]
+    fn a_chat_read_with_r_leaves_the_cursor_on_its_row() {
+        let mut app = test_app("mark-read-row");
+        let none = KeyModifiers::NONE;
+        let (read, next) = (7134, 7135);
+        for id in [read, next] {
+            let chat = app.chats.add_local(id, "Catch up", None);
+            chat.unread = 2;
+            chat.last_message = 42;
+        }
+        app.focus = Focus::Chats;
+        app.selected = Some(read);
+        app.refresh_chats();
+        let row = app.chats.ids().iter().position(|&id| id == read).unwrap();
+
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        // TDLib's answer: nothing unread is left, so it drops below the
+        // unread chats it was among.
+        app.chats.set_unread(read, 0);
+        app.refresh_chats();
+        assert_ne!(app.chats.ids()[row], read, "the read chat left its row");
+        assert_eq!(
+            app.selected,
+            Some(app.chats.ids()[row]),
+            "the cursor stayed on the row instead of following it"
+        );
+    }
+
+    #[test]
+    fn a_cursor_moved_before_the_read_lands_stays_where_it_was_moved() {
+        let mut app = test_app("mark-read-moved");
+        let none = KeyModifiers::NONE;
+        let (read, next) = (7136, 7137);
+        for id in [read, next] {
+            let chat = app.chats.add_local(id, "Catch up", None);
+            chat.unread = 2;
+            chat.last_message = 42;
+        }
+        app.focus = Focus::Chats;
+        app.selected = Some(read);
+        app.refresh_chats();
+
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        // Two rows down, past the chat that slides up into the read one's.
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Char('j'), none);
+        let picked = app.selected;
+        assert!(picked.is_some_and(|id| id != read && id != next));
+
+        app.chats.set_unread(read, 0);
+        app.refresh_chats();
+        assert_eq!(app.selected, picked, "the read landing doesn't move it");
     }
 
     #[test]
