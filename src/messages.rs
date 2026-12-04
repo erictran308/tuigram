@@ -80,6 +80,24 @@ pub struct Preview {
     pub sticker: bool,
 }
 
+/// There's an ffmpeg to take a video sticker's frame with. A message
+/// converted before the startup probe answers shows the emoji instead.
+fn ffmpeg_takes_frames() -> bool {
+    crate::video::ffmpeg_if_known().is_some()
+}
+
+/// A video sticker whose own file is fetched without anyone asking, for
+/// its still or to play: Telegram takes them up to 256 KB. One whose size
+/// TDLib doesn't know isn't.
+fn small_webm(sticker: &types::Sticker) -> bool {
+    let size = sticker.sticker.size.max(sticker.sticker.expected_size);
+    matches!(sticker.format, StickerFormat::Webm) && (1..=MAX_VIDEO_STICKER).contains(&size)
+}
+
+/// The biggest video sticker fetched: Telegram's own is 256 KB, and
+/// one sent outside a set may not be held to it.
+const MAX_VIDEO_STICKER: i64 = 1 << 20;
+
 impl Preview {
     fn from_photo(photo: &types::Photo) -> Option<Self> {
         Self::sized(photo, PHOTO_MIN_SIDE)
@@ -118,23 +136,15 @@ impl Preview {
 
     /// Static stickers are WebP images themselves. Animated ones (TGS, WebM)
     /// show their still thumbnail; a video sticker without a decodable one
-    /// shows a frame ffmpeg takes from the video ([`crate::images`]).
-    fn from_sticker(sticker: &types::Sticker) -> Option<Self> {
-        let file_id = match sticker.format {
-            StickerFormat::Webp => sticker.sticker.id,
-            StickerFormat::Tgs => {
-                sticker
-                    .thumbnail
-                    .as_ref()
-                    .filter(|t| decodable(&t.format))?
-                    .file
-                    .id
-            }
-            StickerFormat::Webm => sticker
-                .thumbnail
-                .as_ref()
-                .filter(|t| decodable(&t.format))
-                .map_or(sticker.sticker.id, |t| t.file.id),
+    /// shows a frame ffmpeg takes from the video ([`crate::images`]), where
+    /// `frames` says there's an ffmpeg to: else its emoji.
+    fn from_sticker(sticker: &types::Sticker, frames: impl FnOnce() -> bool) -> Option<Self> {
+        let thumbnail = sticker.thumbnail.as_ref().filter(|t| decodable(&t.format));
+        let file_id = match (&sticker.format, thumbnail) {
+            (StickerFormat::Webp, _) => sticker.sticker.id,
+            (_, Some(thumbnail)) => thumbnail.file.id,
+            (StickerFormat::Webm, None) if small_webm(sticker) && frames() => sticker.sticker.id,
+            _ => return None,
         };
         Some(Self {
             file_id,
@@ -147,12 +157,17 @@ impl Preview {
 
     /// A sticker small, as the sticker panel shows it: its thumbnail, a
     /// fraction of the download, else the sticker itself if it's a still
-    /// image or a video a frame can be taken of.
+    /// image or a video ffmpeg can take a frame of.
     pub fn sticker_thumbnail(sticker: &types::Sticker) -> Option<Self> {
+        Self::small_sticker(sticker, ffmpeg_takes_frames)
+    }
+
+    fn small_sticker(sticker: &types::Sticker, frames: impl FnOnce() -> bool) -> Option<Self> {
         let thumbnail = sticker.thumbnail.as_ref().filter(|t| decodable(&t.format));
         let file_id = match (thumbnail, &sticker.format) {
             (Some(thumbnail), _) => thumbnail.file.id,
-            (None, StickerFormat::Webp | StickerFormat::Webm) => sticker.sticker.id,
+            (None, StickerFormat::Webp) => sticker.sticker.id,
+            (None, StickerFormat::Webm) if small_webm(sticker) && frames() => sticker.sticker.id,
             (None, _) => return None,
         };
         Some(Self {
@@ -163,7 +178,6 @@ impl Preview {
             sticker: true,
         })
     }
-
     /// A video's still thumbnail, if it's in a format we can decode
     /// (some are tiny MPEG-4 clips).
     fn from_video(video: &types::Video) -> Option<Self> {
@@ -1018,13 +1032,12 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
             body.poll = Some(poll);
         }
         C::MessageSticker(m) => {
-            body.preview = Preview::from_sticker(&m.sticker);
+            body.preview = Preview::from_sticker(&m.sticker, ffmpeg_takes_frames);
             if body.preview.is_some() {
                 body.text = String::new();
             }
             // A video sticker's own file plays while the cursor is on it.
-            body.video_sticker =
-                matches!(m.sticker.format, StickerFormat::Webm).then_some(m.sticker.sticker.id);
+            body.video_sticker = small_webm(&m.sticker).then_some(m.sticker.sticker.id);
             body.file = file(
                 m.sticker.sticker.id,
                 lang::t("Sticker").into(),
@@ -1354,6 +1367,10 @@ pub struct OpenChat {
     /// The last frame's layout of the history: where each message's lines
     /// are, for the wheel to scroll by ([`OpenChat::scroll_lines`]).
     pub layout: Option<LineLayout>,
+    /// The bubble taller than the pane the wheel left the view part way down,
+    /// with the cursor on it: the frame keeps the view there, where a key's
+    /// move onto it shows it from its top. Cleared once the cursor moves.
+    pub wheeled: Option<i64>,
     /// The `getChatHistory` request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
@@ -1425,6 +1442,7 @@ impl OpenChat {
             messages: BTreeMap::new(),
             selected: None,
             scroll: None,
+            wheeled: None,
             layout: None,
             loading: None,
             all_loaded: false,
@@ -2108,6 +2126,7 @@ impl OpenChat {
         let index = current.saturating_add_signed(delta).min(last);
         // Landing on the newest message switches back to following.
         self.selected = (index != last || !self.at_newest).then(|| ids[index]);
+        self.wheeled = None;
         Some(index)
     }
 
@@ -2115,16 +2134,19 @@ impl OpenChat {
     /// older), the cursor moving only as much as it has to to stay on
     /// screen, as `move_cursor` keeps it in view for the keys. Back at the
     /// bottom with the newest loaded, the view follows new messages again.
-    /// Returns the position from the oldest message of the one at the top
-    /// of the view, so more history loads ahead of it.
-    pub fn scroll_lines(&mut self, delta: isize) -> Option<usize> {
+    /// Where it can't scroll further that way, or the whole history fits,
+    /// the cursor moves a message instead.
+    /// Returns the positions from the oldest message of the ones at the
+    /// top and at the bottom of the view, so more history loads ahead of
+    /// either.
+    pub fn scroll_lines(&mut self, delta: isize) -> Option<(usize, usize)> {
         let layout = self.layout.as_ref().filter(|l| l.height > 0)?;
         let (spans, height) = (&layout.spans, layout.height);
         let total = spans.last().map(|(_, _, end)| *end)?;
         let max_top = total.saturating_sub(height);
         // The top the last frame showed: the anchor it wrote. Without it,
         // or with its message gone, the view is at the bottom.
-        let top = self
+        let before = self
             .scroll
             .and_then(|anchor| {
                 spans
@@ -2134,7 +2156,7 @@ impl OpenChat {
             })
             .unwrap_or(max_top)
             .min(max_top);
-        let top = top.saturating_add_signed(delta).min(max_top);
+        let top = before.saturating_add_signed(delta).min(max_top);
         // The anchor keeps the view there while older messages load above.
         let anchor_at = spans.iter().rposition(|(_, start, _)| *start <= top)?;
         let (anchor_id, anchor_start, _) = spans[anchor_at];
@@ -2142,24 +2164,30 @@ impl OpenChat {
             msg_id: anchor_id,
             offset: top - anchor_start,
         });
-        if top == max_top && self.at_newest {
+        let bottom_at = spans
+            .iter()
+            .rposition(|(_, start, _)| *start < top + height)
+            .unwrap_or(anchor_at);
+        if top == before {
+            // No further to scroll that way (or it all fits): the cursor
+            // goes a message that way, as `j` and `k` move it.
+            self.move_cursor(delta.signum());
+        } else if top == max_top && self.at_newest {
             // Landing at the bottom follows new messages again, as landing
             // on the newest message does.
             self.selected = None;
+            self.wheeled = None;
         } else {
-            // Fully on screen, or part way down a bubble taller than the
-            // pane: the cursor stays. Else it goes to the nearest whole
-            // message in the direction scrolled, or to the one the window
-            // is inside of.
+            // The cursor stays while whole on screen or inside a bubble taller
+            // than the pane, else goes to the nearest whole one scrolled toward.
             let whole =
                 |(_, start, end): &(i64, usize, usize)| *start >= top && *end <= top + height;
             let through = |(_, start, end): &(i64, usize, usize)| {
                 end - start > height && *start < top && top + height <= *end
             };
-            let keeps = self
-                .selected
-                .and_then(|id| spans.iter().find(|(m, _, _)| *m == id))
-                .is_some_and(|span| whole(span) || through(span));
+            let span = (self.selected).and_then(|id| spans.iter().find(|(m, _, _)| *m == id));
+            let keeps = span.is_some_and(|span| whole(span) || through(span));
+            self.wheeled = span.filter(|span| through(span)).map(|(id, _, _)| *id);
             if !keeps {
                 let mut whole = spans.iter().filter(|s| whole(s));
                 self.selected = if delta > 0 {
@@ -2169,10 +2197,8 @@ impl OpenChat {
                 }
                 .map(|(id, _, _)| *id)
                 .or_else(|| {
-                    // Nothing is whole on screen: the window is inside one
-                    // message taller than the pane, or straddling two. Take
-                    // the one the scroll moves into: at the bottom edge
-                    // scrolling down, at the top scrolling up.
+                    // Nothing whole on screen: take the message at the edge
+                    // the scroll moves toward.
                     let edge = if delta > 0 { top + height - 1 } else { top };
                     spans
                         .iter()
@@ -2181,7 +2207,7 @@ impl OpenChat {
                 });
             }
         }
-        Some(anchor_at)
+        Some((anchor_at, bottom_at))
     }
 }
 
@@ -2691,6 +2717,7 @@ pub(crate) mod tests {
                 }),
                 sticker: types::File {
                     id: 8,
+                    size: 100 << 10,
                     ..Default::default()
                 },
             },
@@ -2713,11 +2740,16 @@ pub(crate) mod tests {
         assert_eq!(unknown.text, "[Sticker 😀]");
 
         // A video sticker without a decodable thumbnail shows a frame of
-        // the video itself (ffmpeg takes it where the images are drawn).
-        let video = body(&sticker(StickerFormat::Webm, Some(ThumbnailFormat::Mpeg4)));
-        let preview = video.preview.expect("a frame stands in");
+        // the video itself, where ffmpeg can take it; else its emoji.
+        let MessageContent::MessageSticker(video) =
+            sticker(StickerFormat::Webm, Some(ThumbnailFormat::Mpeg4))
+        else {
+            unreachable!();
+        };
+        let preview = Preview::from_sticker(&video.sticker, || true).expect("a frame");
         assert_eq!(preview.file_id, 8, "the sticker's video file");
         assert!(preview.sticker);
+        assert!(Preview::from_sticker(&video.sticker, || false).is_none());
     }
 
     #[test]
@@ -2729,12 +2761,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_video_sticker_too_big_for_one_is_neither_played_nor_fetched_for_a_still() {
+        let webm = |size| {
+            let MessageContent::MessageSticker(mut m) = sticker(StickerFormat::Webm, None) else {
+                unreachable!();
+            };
+            m.sticker.sticker.size = size;
+            m
+        };
+        let fits = webm(1 << 20);
+        assert_eq!(
+            body(&MessageContent::MessageSticker(fits.clone())).video_sticker,
+            Some(8)
+        );
+        assert!(Preview::from_sticker(&fits.sticker, || true).is_some());
+        assert!(Preview::small_sticker(&fits.sticker, || true).is_some());
+
+        let unknown = webm(0);
+        assert_eq!(
+            body(&MessageContent::MessageSticker(unknown)).video_sticker,
+            None,
+            "a size it doesn't say is no size within the cap"
+        );
+
+        let big = webm((1 << 20) + 1);
+        assert_eq!(
+            body(&MessageContent::MessageSticker(big.clone())).video_sticker,
+            None
+        );
+        assert!(Preview::from_sticker(&big.sticker, || true).is_none());
+        assert!(Preview::small_sticker(&big.sticker, || true).is_none());
+    }
+
+    #[test]
     fn the_sticker_panel_shows_a_thumbnail_or_the_still_sticker_itself() {
         let shown = |format, thumbnail| {
             let MessageContent::MessageSticker(m) = sticker(format, thumbnail) else {
                 unreachable!();
             };
-            Preview::sticker_thumbnail(&m.sticker).map(|p| p.file_id)
+            Preview::small_sticker(&m.sticker, || false).map(|p| p.file_id)
         };
         let webp = Some(ThumbnailFormat::Webp);
         assert_eq!(
@@ -2744,6 +2809,12 @@ pub(crate) mod tests {
         );
         assert_eq!(shown(StickerFormat::Webp, None), Some(8));
         assert_eq!(shown(StickerFormat::Tgs, Some(ThumbnailFormat::Tgs)), None);
+        let MessageContent::MessageSticker(video) = sticker(StickerFormat::Webm, None) else {
+            unreachable!();
+        };
+        let frame = |ffmpeg: bool| Preview::small_sticker(&video.sticker, || ffmpeg);
+        assert_eq!(frame(true).map(|p| p.file_id), Some(8), "a frame of it");
+        assert!(frame(false).is_none(), "nothing to take a frame with");
     }
 
     #[test]
@@ -3738,7 +3809,7 @@ pub(crate) mod tests {
         // Following at the bottom: a turn up leaves following, and the
         // cursor goes to the newest message still whole on screen.
         assert!(open.selected.is_none());
-        assert_eq!(open.scroll_lines(-3), Some(15));
+        assert_eq!(open.scroll_lines(-3), Some((15, 18)));
         // 47 = 50 (the bottom) - 3: two lines into message 15 (45..48).
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((15, 2)));
         // The window holds 47..57: messages 16, 17 and 18 whole; scrolling
@@ -3746,15 +3817,15 @@ pub(crate) mod tests {
         assert_eq!(open.selected, Some(18));
 
         // Another turn: the cursor moves up only as much as it has to.
-        assert_eq!(open.scroll_lines(-3), Some(14));
+        assert_eq!(open.scroll_lines(-3), Some((14, 17)));
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((14, 2)));
         assert_eq!(open.selected, Some(17));
 
         // Back down: the cursor stays while it's whole on screen, and at
         // the bottom the view follows new messages again.
-        assert_eq!(open.scroll_lines(3), Some(15));
+        assert_eq!(open.scroll_lines(3), Some((15, 18)));
         assert_eq!(open.selected, Some(17));
-        assert_eq!(open.scroll_lines(3), Some(16));
+        assert_eq!(open.scroll_lines(3), Some((16, 19)));
         assert_eq!(open.selected, None, "follows new messages again");
     }
 
@@ -3764,10 +3835,10 @@ pub(crate) mod tests {
         open.add_page(Page::Latest, page(0..20));
         layout(&mut open, 3, 10);
         // Up to the oldest message, then no further.
-        while open.scroll_lines(-3) != Some(0) {}
-        assert_eq!(open.scroll_lines(-3), Some(0));
+        while open.scroll_lines(-3).map(|(top, _)| top) != Some(0) {}
+        assert_eq!(open.scroll_lines(-3), Some((0, 3)));
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
-        assert_eq!(open.scroll_lines(-3), Some(0), "clamped at the top");
+        assert_eq!(open.scroll_lines(-3), Some((0, 3)), "clamped at the top");
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
 
         // Back at the bottom it follows again, and goes no further.
@@ -3785,6 +3856,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn where_the_view_cant_scroll_the_wheel_moves_the_cursor_a_message() {
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(0..5));
+        // All five fit.
+        layout(&mut open, 3, 20);
+        open.selected = Some(2);
+        open.scroll_lines(-3);
+        assert_eq!(open.selected, Some(1), "up, not to the newest");
+        open.scroll_lines(-3);
+        open.scroll_lines(-3);
+        assert_eq!(open.selected, Some(0), "no further than the oldest");
+        for _ in 0..3 {
+            open.scroll_lines(3);
+        }
+        assert_eq!(open.selected, Some(3));
+        open.scroll_lines(3);
+        assert_eq!(open.selected, None, "on the newest, following");
+
+        // At the top of a longer history, the same.
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(0..20));
+        layout(&mut open, 3, 10);
+        while open.scroll_lines(-3).map(|(top, _)| top) != Some(0) {}
+        let cursor = open.selected.unwrap();
+        open.scroll_lines(-3);
+        assert_eq!(open.selected, Some(cursor - 1));
+    }
+
+    #[test]
     fn the_wheel_scrolls_part_way_through_a_message_taller_than_the_pane() {
         let mut open = OpenChat::new(1);
         open.add_page(Page::Latest, page(0..2));
@@ -3795,19 +3895,19 @@ pub(crate) mod tests {
         });
         // The bottom, 23, is part way down the tall message: a turn up
         // scrolls out of following, into it.
-        assert_eq!(open.scroll_lines(-3), Some(0));
+        assert_eq!(open.scroll_lines(-3), Some((0, 0)));
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 20)));
         assert_eq!(open.selected, Some(0));
         // Up through it to its top.
-        assert_eq!(open.scroll_lines(-20), Some(0));
+        assert_eq!(open.scroll_lines(-20), Some((0, 0)));
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 0)));
         assert_eq!(open.selected, Some(0), "nothing older to move to");
         // Back down through it…
-        assert_eq!(open.scroll_lines(20), Some(0));
+        assert_eq!(open.scroll_lines(20), Some((0, 0)));
         assert_eq!(open.scroll.map(|a| (a.msg_id, a.offset)), Some((0, 20)));
         assert_eq!(open.selected, Some(0), "still inside it");
         // …to following at the bottom.
-        assert_eq!(open.scroll_lines(3), Some(0));
+        assert_eq!(open.scroll_lines(3), Some((0, 1)));
         assert_eq!(open.selected, None, "follows new messages again");
     }
 }

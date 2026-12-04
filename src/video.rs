@@ -393,7 +393,9 @@ fn sticker_side(width: u32, height: u32) -> (u32, u32) {
     if side <= MAX {
         return (w, h);
     }
-    ((w * MAX / side).max(1), (h * MAX / side).max(1))
+    // In u64: a sticker can claim any size.
+    let scaled = |n: u32| (u64::from(n) * u64::from(MAX) / u64::from(side)).max(1) as u32;
+    (scaled(w), scaled(h))
 }
 
 /// ffmpeg's arguments to decode `path` from `start` seconds through
@@ -432,9 +434,9 @@ fn ffmpeg_args(path: &Path, start: &str, filter: &str) -> Vec<String> {
 /// `filter`: a video sticker loops until the cursor leaves it, and `-re`
 /// paces the frames. As strict as [`ffmpeg_args`]: the file is a sender's,
 /// read only as the WebM a video sticker is, from the file alone.
-fn ffmpeg_loop_args(path: &Path, filter: &str) -> Vec<String> {
+fn ffmpeg_loop_args(path: &Path, filter: &str, libvpx: bool) -> Vec<String> {
     let input = format!("file:{}", path.to_string_lossy());
-    [
+    let mut args: Vec<String> = [
         "-v",
         "error",
         "-nostdin",
@@ -445,27 +447,33 @@ fn ffmpeg_loop_args(path: &Path, filter: &str) -> Vec<String> {
         "matroska,webm",
         "-stream_loop",
         "-1",
-        "-i",
-        &input,
-        "-an",
-        "-vf",
-        filter,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "pipe:1",
     ]
     .map(String::from)
-    .to_vec()
+    .to_vec();
+    args.extend(sticker_decoder(libvpx));
+    args.extend(
+        [
+            "-i", &input, "-an", "-vf", filter, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+        ]
+        .map(String::from),
+    );
+    args
 }
 
+/// The biggest side a video sticker's still is taken at: stickers are
+/// 512px, and a sender's file may say it's any size.
+const STILL_SIDE: u32 = 512;
+
 /// ffmpeg's arguments to take the first frame of the WebM at `path` as a
-/// PNG on stdout. As strict as [`ffmpeg_args`]: the file is a sender's,
-/// read only as the WebM a video sticker is, from the file alone.
-pub fn ffmpeg_still_args(path: &Path) -> Vec<String> {
+/// PNG on stdout, no bigger than [`STILL_SIDE`]. As strict as
+/// [`ffmpeg_args`]: the file is a sender's, read only as the WebM a video
+/// sticker is, from the file alone.
+pub fn ffmpeg_still_args(path: &Path, libvpx: bool) -> Vec<String> {
     let input = format!("file:{}", path.to_string_lossy());
-    [
+    let scale = format!(
+        "scale=w='min(iw,{STILL_SIDE})':h='min(ih,{STILL_SIDE})':force_original_aspect_ratio=decrease"
+    );
+    let mut args: Vec<String> = [
         "-v",
         "error",
         "-nostdin",
@@ -473,19 +481,70 @@ pub fn ffmpeg_still_args(path: &Path) -> Vec<String> {
         "file",
         "-f",
         "matroska,webm",
-        "-i",
-        &input,
-        "-an",
-        "-frames:v",
-        "1",
-        "-f",
-        "image2pipe",
-        "-c:v",
-        "png",
-        "pipe:1",
     ]
     .map(String::from)
-    .to_vec()
+    .to_vec();
+    args.extend(sticker_decoder(libvpx));
+    args.extend(
+        [
+            "-i",
+            &input,
+            "-an",
+            "-vf",
+            &scale,
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+/// The decoder for a video sticker: ffmpeg's own VP9 decoder drops its
+/// transparency, which libvpx's keeps, where ffmpeg has it.
+fn sticker_decoder(libvpx: bool) -> impl Iterator<Item = String> {
+    libvpx
+        .then_some(["-c:v", "libvpx-vp9"].map(String::from))
+        .into_iter()
+        .flatten()
+}
+
+/// What the ffmpeg on `PATH` can do, asked once; `None` without one.
+pub struct Ffmpeg {
+    /// It decodes VP9 with libvpx, keeping a sticker's transparency.
+    pub libvpx: bool,
+}
+
+static FFMPEG: std::sync::OnceLock<Option<Ffmpeg>> = std::sync::OnceLock::new();
+
+/// The ffmpeg on `PATH`, if there's one. Asked once, the first time:
+/// [`crate::app::App::run`] asks on a thread of its own as it starts. Waits
+/// for that answer, so the UI thread takes [`ffmpeg_if_known`] instead.
+pub fn ffmpeg() -> Option<&'static Ffmpeg> {
+    FFMPEG
+        .get_or_init(|| {
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-decoders"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            out.status.success().then(|| Ffmpeg {
+                libvpx: String::from_utf8_lossy(&out.stdout).contains(" libvpx-vp9 "),
+            })
+        })
+        .as_ref()
+}
+
+/// [`ffmpeg`] without waiting for its answer, for the UI thread: `None`
+/// until it has come.
+pub fn ffmpeg_if_known() -> Option<&'static Ffmpeg> {
+    FFMPEG.get().and_then(Option::as_ref)
 }
 
 /// mpv's options for a sender's file, in mpv or pepper-play: read only as
@@ -735,7 +794,6 @@ fn spawn_frames(
     tag: u8,
     tx: UnboundedSender<VideoEvent>,
 ) -> Result<Player> {
-    let dir = crate::config::new_private_dir(&frames_parent(), "tuigram-video")?;
     // Always the same size: the frame's size never changes, so the reader
     // can count bytes.
     let start = format!("{start:.3}");
@@ -744,11 +802,15 @@ fn spawn_frames(
             let filter = format!("fps={FPS},{}", round_graph(round));
             ffmpeg_args(path, &start, &filter)
         }
+        // Until ffmpeg has said whether it keeps transparency, the sticker
+        // keeps its still.
         Cut::Sticker { width, height } => {
+            let ffmpeg = ffmpeg_if_known().context("ffmpeg hasn't answered yet")?;
             let filter = format!("scale={width}:{height},fps={FPS}");
-            ffmpeg_loop_args(path, &filter)
+            ffmpeg_loop_args(path, &filter, ffmpeg.libvpx)
         }
     };
+    let dir = crate::config::new_private_dir(&frames_parent(), "tuigram-video")?;
     let ffmpeg = Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::null())
@@ -1184,6 +1246,9 @@ pub struct Inline {
     /// The bubble's picture cells were drawn this frame; ui sets it, the
     /// app stops the player when a whole frame went by without it.
     pub seen: bool,
+    /// A video sticker [`Inline::stop_unseen`] stopped, to play again once
+    /// its bubble is drawn: see [`Inline::resume`].
+    stopped: bool,
     /// The slot's size in cells, set by the ui when it draws the
     /// placeholder cells: kitty's virtual placement is made exactly that
     /// big (`c`/`r` on the transmit), or it guesses a size from the cells
@@ -1230,6 +1295,7 @@ impl Inline {
             framed: false,
             medium: false,
             seen: false,
+            stopped: false,
             placement: None,
             area: None,
             tmux,
@@ -1268,6 +1334,7 @@ impl Inline {
             framed: false,
             medium: false,
             seen: false,
+            stopped: false,
             placement: None,
             area: None,
             tmux,
@@ -1278,6 +1345,12 @@ impl Inline {
     /// stops, not Space.
     pub fn is_sticker(&self) -> bool {
         matches!(self.cut, Cut::Sticker { .. })
+    }
+
+    /// It plays the video message of this chat's this message, which Space
+    /// and `z` act on; never a video sticker.
+    pub fn plays_note(&self, chat_id: i64, message_id: i64) -> bool {
+        !self.is_sticker() && self.is_on(chat_id, message_id)
     }
 
     /// It's this chat's this message's player.
@@ -1309,6 +1382,28 @@ impl Inline {
         Ok(())
     }
 
+    /// Its bubble wasn't drawn for a whole frame: it stops. A video sticker
+    /// stays, showing its still, so the cursor still on it doesn't start it
+    /// over every frame; false says to drop a video message's player.
+    pub fn stop_unseen(&mut self) -> bool {
+        self.player = None;
+        self.stopped = self.is_sticker();
+        self.is_sticker()
+    }
+
+    /// Stopped while out of sight, to play again once its bubble is drawn.
+    pub fn resumes(&self) -> bool {
+        self.stopped
+    }
+
+    /// Plays a video sticker [`Inline::stop_unseen`] stopped again: its
+    /// bubble is back in sight. One that can't start keeps its still.
+    pub fn resume(&mut self) {
+        if std::mem::take(&mut self.stopped) {
+            let _ = self.start_over();
+        }
+    }
+
     /// True once, when a frame of it has come and playing it is to tell
     /// its sender: the app tells them then, as Telegram's apps do.
     pub fn tell_now(&mut self) -> bool {
@@ -1322,6 +1417,18 @@ impl Inline {
     /// The decoder is up: the bubble can show frames instead of the still.
     pub fn started(&self) -> bool {
         self.player.is_some()
+    }
+
+    /// A video message that played to its end, or couldn't start: kept for
+    /// `z` and Space, but nothing's playing.
+    pub fn played_out(&self) -> bool {
+        !self.is_sticker() && self.path.is_some() && self.player.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn play_out_for_test(&mut self) {
+        self.path = Some(PathBuf::from("/nowhere/note.mp4"));
+        self.player = None;
     }
 
     /// The picture plays through Pepper's player, in a box over the cells
@@ -1849,7 +1956,7 @@ mod tests {
     #[test]
     fn a_video_stickers_frame_is_read_only_as_a_local_webm() {
         let path = Path::new("/files/stickers/file_9.webm");
-        let args = ffmpeg_still_args(path);
+        let args = ffmpeg_still_args(path, false);
         let input = args.iter().position(|a| a == "-i").unwrap();
         let before = &args[..input];
         assert!(
@@ -1864,12 +1971,37 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a == "-re"), "a still, not a stream");
         assert_eq!(args[input + 1], "file:/files/stickers/file_9.webm");
+        let scale = &args[args.iter().position(|a| a == "-vf").unwrap() + 1];
+        assert!(
+            scale.contains("min(iw,512)") && scale.contains("min(ih,512)"),
+            "no bigger than a sticker, whatever the file says: {scale}"
+        );
+        assert!(!before.iter().any(|a| a == "libvpx-vp9"));
+    }
+
+    #[test]
+    fn a_video_sticker_keeps_its_transparency_where_ffmpeg_can() {
+        let path = Path::new("/files/stickers/file_9.webm");
+        for args in [
+            ffmpeg_still_args(path, true),
+            ffmpeg_loop_args(path, "scale=256:256,fps=30", true),
+        ] {
+            let input = args.iter().position(|a| a == "-i").unwrap();
+            assert!(
+                args[..input]
+                    .windows(2)
+                    .any(|w| w == ["-c:v", "libvpx-vp9"]),
+                "decoded by libvpx, before the input: {args:?}"
+            );
+        }
+        let plain = ffmpeg_loop_args(path, "scale=256:256,fps=30", false);
+        assert!(!plain.iter().any(|a| a == "libvpx-vp9"), "{plain:?}");
     }
 
     #[test]
     fn a_video_sticker_loops_read_only_as_a_local_webm() {
         let path = Path::new("/files/stickers/file_9.webm");
-        let args = ffmpeg_loop_args(path, "scale=256:256,fps=30");
+        let args = ffmpeg_loop_args(path, "scale=256:256,fps=30", false);
         let input = args.iter().position(|a| a == "-i").unwrap();
         let before = &args[..input];
         assert!(
@@ -1897,6 +2029,7 @@ mod tests {
         assert_eq!(sticker_side(512, 256), (256, 128));
         assert_eq!(sticker_side(100, 200), (100, 200), "small as it is");
         assert_eq!(sticker_side(0, 0), (1, 1), "never nothing");
+        assert_eq!(sticker_side(u32::MAX, 512), (256, 1), "whatever it claims");
     }
 
     #[test]

@@ -51,8 +51,9 @@ pub(super) fn draw(
         .as_ref()
         .is_some_and(|p| p.file_id == view.photo.file_id);
     // Failed: the photo can't be shown. Broken: nor can the bubble's copy.
-    let failed = images.is_broken(&view.photo);
-    let broken = failed && view.stand_in.as_ref().is_none_or(|s| images.is_broken(s));
+    let failed = images.unavailable(&view.photo, cols, rows, false);
+    let broken =
+        failed && (view.stand_in.as_ref()).is_none_or(|s| images.unavailable(s, cols, rows, false));
 
     // "Photo", or the name of an image sent as a file.
     let label = super::truncate(&view.file.label, usize::from(inner.width / 2));

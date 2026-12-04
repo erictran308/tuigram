@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Local, NaiveDate};
 use tdlib_rs::enums::SearchMessagesFilter;
 
 use crate::lang;
@@ -156,10 +156,8 @@ fn day_start(value: &str) -> Result<i32, String> {
         )
     };
     let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| wrong())?;
-    let start = Local
-        .from_local_datetime(&day.and_hms_opt(0, 0, 0).ok_or_else(wrong)?)
-        .earliest()
-        .ok_or_else(wrong)?;
+    let midnight = day.and_hms_opt(0, 0, 0).ok_or_else(wrong)?;
+    let start = crate::schedule::moment(&Local, midnight).ok_or_else(wrong)?;
     i32::try_from(start.timestamp()).map_err(|_| wrong())
 }
 

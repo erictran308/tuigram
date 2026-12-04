@@ -197,6 +197,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Leave this group?" => "Покинуть группу?",
         "Its messages stop coming to you." => "Её сообщения перестанут к вам приходить.",
         "Nothing unread in it" => "В нём нет непрочитанного",
+        "Open a secret chat to read it" => "Чтобы прочитать секретный чат, откройте его",
         "Its messages aren't loaded yet" => "Его сообщения ещё не загружены",
         "Mark all messages as read?" => "Отметить все сообщения прочитанными?",
         "Everything in it shows as read," => "Всё в нём покажется прочитанным,",
@@ -205,6 +206,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Mark all its topics as read?" => "Отметить все его темы прочитанными?",
         "Every topic in it shows as read," => "Все его темы покажутся прочитанными,",
         "Its topics are read" => "Его темы прочитаны",
+        "Still reading the topics of {forum}" => "Ещё читаются темы «{forum}»",
         "Its topics couldn't be read" => "Его темы не удалось прочитать",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
@@ -226,6 +228,20 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Open a chat to make a poll in" => "Откройте чат, чтобы создать в нём опрос",
         "Polls can't be sent in secret chats" => "В секретных чатах нельзя отправлять опросы",
+        "Polls go to groups, channels, bots and Saved Messages" => {
+            "Опросы отправляют в группы, каналы, ботам и в Избранное"
+        }
+        "Only the channel's admins post in it" => "В канал пишут только его администраторы",
+        "Scheduled for {when}" => "Запланировано на {when}",
+        "Telegram schedules messages at most a year ahead" => {
+            "Telegram планирует сообщения не больше чем на год вперёд"
+        }
+        "Scheduled message not sent ({why}): its text is back in the composer" => {
+            "Запланированное сообщение не отправлено ({why}): его текст снова в поле ввода"
+        }
+        "Messages can't be scheduled in secret chats" => {
+            "В секретных чатах нельзя планировать сообщения"
+        }
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
         "Open a secret chat first (:secret starts one)" => {
@@ -547,6 +563,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "quiz|closed" => "завершена",
         "A poll needs a question" => "В опросе нужен вопрос",
         "A poll takes at least {min} answers" => "В опросе должно быть минимум {min} ответа",
+        "A poll's question takes at most {max} characters" => {
+            "Вопрос опроса — не длиннее {max} символов"
+        }
+        "An answer takes at most {max} characters" => "Ответ — не длиннее {max} символов",
+        "That answer is there already" => "Такой ответ уже есть",
+        "Polls in a channel are anonymous: keep the a" => "Опросы в канале анонимные: оставьте a",
         "Poll flags are only a (anonymous) and m (several answers)" => {
             "Флаги опроса — только a (анонимный) и m (несколько ответов)"
         }
@@ -1308,6 +1330,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `y` end it · `n` or `Esc` cancel" => "  `y` завершить · `n` или `Esc` отмена",
         "  `y` use it · `n` or `Esc` cancel" => "  `y` использовать · `n` или `Esc` отмена",
         "  `y` send · `n` or `Esc` cancel" => "  `y` отправить · `n` или `Esc` отмена",
+        "● Recording {length} · `Esc` then `V` stops it" => {
+            "● Запись {length} · `Esc`, затем `V` — стоп"
+        }
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Запись {length} · `V` стоп · `Esc` отмена"
         }
@@ -1381,14 +1406,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` open · `Esc` clear search · `/` search again · `i` write · `q` quit" => {
             "  `j/k` перемещение · `Enter` открыть · `Esc` сбросить поиск · `/` искать снова · `i` написать · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `h` back · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `s` найти любого · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `R` прочитать · `s` найти любого · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  `n/N` older/newer match · `Esc` end search · `/` search again · `j/k` newer/older · `Enter` open/play media · `r` reply · `i` write · `h` back" => {
             "  `n/N` старее/новее · `Esc` конец поиска · `/` искать снова · `j/k` новее/старее · `Enter` открыть/играть · `r` ответить · `i` написать · `h` назад"
@@ -1405,8 +1430,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -12,8 +12,9 @@ use futures::StreamExt;
 use ratatui::style::Style;
 use ratatui_textarea::{DataCursor, TextArea};
 use tdlib_rs::enums::{
-    AuthenticationCodeType, AuthorizationState, ChatMemberStatus, ConnectionState, MessageSender,
-    MessageTopic, NotificationType, OptionValue, ProxyType, Update, UserType,
+    AuthenticationCodeType, AuthorizationState, ChatMemberStatus, ConnectionState, MessageContent,
+    MessageReplyTo, MessageSender, MessageTopic, NotificationType, OptionValue, ProxyType, Update,
+    UserType,
 };
 use tdlib_rs::types::{ForumTopic, ForumTopics, Message, Proxy, UpdateNotificationGroup};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -90,6 +91,9 @@ const IDLE_AFTER: Duration = Duration::from_secs(60);
 /// nobody is at it, or the connection behind it can be gone without the
 /// terminal saying so.
 const AWAY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// tmux is asked which client shows the pane once resizing has stopped for
+/// this long: dragging an edge sends dozens of resizes.
+const TMUX_SETTLE: Duration = Duration::from_millis(300);
 /// While typing, the chat is told again this often: others' apps stop
 /// showing it after 5.5 s without a repeat.
 const TYPING_EVERY: Duration = Duration::from_secs(5);
@@ -293,14 +297,6 @@ impl Recording {
     }
 }
 
-/// A recorded voice message's temporary file being uploaded; deleted once
-/// the upload ends.
-struct VoiceUpload {
-    temp: PathBuf,
-    /// TDLib said the upload is on: only an end after a beginning counts.
-    began: bool,
-}
-
 /// What `y` does in a [`Confirm`].
 pub enum Confirmed {
     OpenFile(String),
@@ -333,8 +329,8 @@ pub enum Confirmed {
     },
     /// Read every topic of this forum. The chat list knows one topic's
     /// newest message only, so `ReadChat` can't read a forum whole: its
-    /// topics are read one by one, from the cache when the forum is the
-    /// open chat, else page by page as TDLib sends them.
+    /// topics are read one by one, page by page as TDLib sends them, even
+    /// with the forum open, whose pane may not have them all.
     ReadForum {
         chat_id: i64,
     },
@@ -400,6 +396,16 @@ const SAFE_TO_OPEN: &[&str] = &[
 /// would keep it.
 fn opens_once(msg: &crate::messages::Msg) -> bool {
     msg.destruct.is_some_and(|d| d.on_open)
+}
+
+/// Your place in a channel lets you post in it: its owner, or an admin
+/// given the right to.
+fn posts_in_channel(status: &ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Creator(_) => true,
+        ChatMemberStatus::Administrator(admin) => admin.rights.can_post_messages,
+        _ => false,
+    }
 }
 
 /// The file Enter may open from `msg`. Media seen only while open (a voice
@@ -844,11 +850,39 @@ pub enum Focus {
 /// A forum read topic by topic after `R` in the chat list: the page of
 /// topics still owed and the offset it was asked at, plus the topics whose
 /// newest message the page didn't say — `GetForumTopics` leaves it null,
-/// and only `getForumTopic` loads it. The read ends when both run dry.
+/// and only `getForumTopic` loads it. Those are asked for a few at a time
+/// ([`FORUM_READ_ASKS`]). The read ends when all of them run dry.
 pub struct ForumRead {
     pub chat_id: i64,
     page: Option<(u32, topics::Offset)>,
+    /// Topics asked for, whose answers are owed.
     topics: HashSet<(i64, i32)>,
+    /// Topics still to ask for.
+    waiting: VecDeque<i32>,
+}
+
+/// The most topics a forum read asks TDLib about at once: a forum can
+/// have thousands, each a request to Telegram.
+const FORUM_READ_ASKS: usize = 8;
+
+/// What a forum read does with a topic, from what its page says.
+#[derive(Debug, PartialEq)]
+enum TopicRead {
+    /// Unread, and its newest message is named: read up to it.
+    Now(i64),
+    /// Read up to its newest message already.
+    Done,
+    /// The page can't tell: no newest message, or the unread count of a
+    /// forum never opened, which comes as zero. `getForumTopic` does say.
+    Ask,
+}
+
+fn topic_read(unread: i32, newest: Option<i64>, read_up_to: i64) -> TopicRead {
+    match newest {
+        Some(newest) if unread > 0 => TopicRead::Now(newest),
+        Some(newest) if read_up_to >= newest => TopicRead::Done,
+        _ => TopicRead::Ask,
+    }
 }
 
 pub struct App {
@@ -875,9 +909,6 @@ pub struct App {
     /// A voice message being recorded for the chat it was started in;
     /// `V` starts and stops it.
     pub recording: Option<Recording>,
-    /// Temporary files of recorded voice messages being uploaded, by TDLib
-    /// file id; deleted once the upload ends.
-    voice_uploads: HashMap<i32, VoiceUpload>,
     /// Files being downloaded to open in their default app when done.
     pub opening: HashSet<i32>,
     /// Files being downloaded to show in the file manager when done.
@@ -1021,6 +1052,11 @@ pub struct App {
     notify_with: Notifications,
     /// Inside tmux, which passes codes on only when they're wrapped.
     in_tmux: bool,
+    /// Inside tmux with kitty's protocol, the clients showing the session
+    /// (`tmux::clients`): images go again once one comes that wasn't there.
+    tmux_clients: Option<BTreeSet<String>>,
+    /// When to ask tmux for those clients again, after a resize.
+    tmux_check_at: Option<Instant>,
     /// Counts notifications sent, to tell them apart.
     notifications_sent: u64,
     /// Messages from before this (unix time) aren't announced: they came in
@@ -1084,7 +1120,6 @@ impl App {
             images,
             player,
             recording: None,
-            voice_uploads: HashMap::new(),
             opening: HashSet::new(),
             revealing: HashSet::new(),
             clipboard,
@@ -1156,6 +1191,8 @@ impl App {
             notifier: Notifier::default(),
             notify_with,
             in_tmux: std::env::var_os("TMUX").is_some(),
+            tmux_clients: None,
+            tmux_check_at: None,
             notifications_sent: 0,
             notify_since: i32::MAX,
             unread_chats: 0,
@@ -1171,7 +1208,7 @@ impl App {
         app.use_saved_theme();
         app.use_saved_sound();
         // Recordings of a tuigram that was killed before sending them.
-        crate::record::clean_stale(&std::env::temp_dir(), SystemTime::now());
+        crate::record::clean_stale(&app.outbox(), SystemTime::now());
         app
     }
 
@@ -1223,6 +1260,11 @@ impl App {
         // What broke the terminal, if it went away: the app then closes as
         // `q` closes it, without drawing, and returns this.
         let mut failed: Option<anyhow::Error> = None;
+        if self.in_tmux && self.images.kitty() {
+            self.tmux_clients = tmux::clients();
+        }
+        // Asked off this thread, before a video sticker asks for it.
+        std::thread::spawn(|| crate::video::ffmpeg().is_some());
         while !self.exit {
             if self
                 .toast
@@ -1286,6 +1328,12 @@ impl App {
             {
                 self.tg.find_members(open.chat_id, query);
             }
+            if self.tmux_check_at.is_some_and(|at| at <= Instant::now()) {
+                self.tmux_check_at = None;
+                if self.tmux_client_came() && self.images.terminal_changed() {
+                    self.cells_resized = true;
+                }
+            }
             // Before the frame, which may send images in their place, and
             // like it, not once writing to the terminal failed.
             if failed.is_none() {
@@ -1335,9 +1383,10 @@ impl App {
                     .map_or((false, false), |i| (i.seen, i.started()));
                 if seen {
                     if let Some(inline) = self.inline_video.as_mut() {
+                        inline.resume();
                         inline.send_frame(terminal);
                     }
-                } else if started {
+                } else if started && !self.inline_video.as_mut().is_some_and(Inline::stop_unseen) {
                     self.inline_video = None;
                 }
             }
@@ -1391,6 +1440,7 @@ impl App {
                 self.notifier.next_at(),
                 self.picker.as_ref().and_then(ChatPicker::search_at),
                 self.completion.as_ref().and_then(Completion::search_at),
+                self.tmux_check_at,
             ]
             .into_iter()
             .flatten()
@@ -1447,6 +1497,20 @@ impl App {
         }
     }
 
+    /// A resize inside tmux may be another client coming to the session,
+    /// another terminal, which lacks the images kitty's placeholders name.
+    fn tmux_client_came(&mut self) -> bool {
+        if !self.in_tmux || !self.images.kitty() {
+            return false;
+        }
+        let Some(now) = tmux::clients() else {
+            return false;
+        };
+        let came = tmux::newcomer(self.tmux_clients.as_ref(), &now);
+        self.tmux_clients = Some(now);
+        came
+    }
+
     fn on_terminal_event(&mut self, event: Event) {
         if matches!(
             event,
@@ -1459,16 +1523,20 @@ impl App {
         // in pixels without changing its rows and columns. The terminal
         // then says it was resized, or at least, once it's clicked on,
         // that it has focus.
-        if matches!(event, Event::Resize(..) | Event::FocusGained) {
-            if self.images.measured(images::measure_cells()) {
-                self.cells_resized = true;
-            } else if matches!(event, Event::Resize(..)) && self.images.retransmit() {
-                // A resize that left the cells as they were: another
-                // terminal took the pane (a tmux client attached), and it
-                // lacks the images its placeholders name. They are sent to
-                // it again, and the screen is drawn afresh so kitty picks
-                // them up.
-                self.cells_resized = true;
+        if matches!(event, Event::Resize(..) | Event::FocusGained)
+            && self.images.measured(images::measure_cells())
+        {
+            self.cells_resized = true;
+        }
+        // A client coming resizes the pane or focuses its window; losing focus,
+        // it may be hidden: who still shows it is noted before anything's sent.
+        if self.in_tmux && self.images.kitty() {
+            match event {
+                Event::Resize(..) | Event::FocusGained => {
+                    self.tmux_check_at = Some(Instant::now() + TMUX_SETTLE);
+                }
+                Event::FocusLost => self.tmux_check_at = Some(Instant::now()),
+                _ => {}
             }
         }
         match event {
@@ -1587,14 +1655,12 @@ impl App {
                 request,
                 page,
             } => {
-                // A forum read from the chat list takes its own pages: the
-                // topics pane may not be open at all, and what arrives is
-                // read rather than shown.
-                if self
-                    .read_forum
-                    .as_ref()
-                    .is_some_and(|r| r.chat_id == chat_id)
-                {
+                // A forum read from the chat list takes the pages it asked
+                // for: what arrives is read rather than shown.
+                let read_asked = self.read_forum.as_ref().is_some_and(|r| {
+                    r.chat_id == chat_id && r.page.is_some_and(|(asked, _)| asked == request)
+                });
+                if read_asked {
                     self.read_forum_page(chat_id, request, page.as_ref());
                 } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
                     forum.add_page(request, page.as_ref());
@@ -1611,13 +1677,20 @@ impl App {
             } => {
                 // A topic a forum read asked for itself, because its page
                 // didn't name the newest message: read up to it now.
-                if self
+                let read_asked = self
                     .read_forum
                     .as_ref()
-                    .is_some_and(|r| r.topics.contains(&(chat_id, topic_id)))
-                {
+                    .is_some_and(|r| r.topics.contains(&(chat_id, topic_id)));
+                if read_asked {
                     self.read_forum_topic(chat_id, topic_id, topic.as_deref());
-                } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
+                }
+                // The pane takes it too if it shows or asked about it; others are
+                // left for its pages, which end at one that adds nothing new.
+                if let Some(forum) = self
+                    .forum
+                    .as_mut()
+                    .filter(|f| f.chat_id == chat_id && (!read_asked || f.wants(topic_id)))
+                {
                     match topic {
                         Some(topic) => forum.upsert(&topic),
                         None => forum.not_found(topic_id),
@@ -1761,37 +1834,40 @@ impl App {
                     && inline.waits_for(file_id)
                 {
                     match &path {
-                        Some(_) if !present && !inline.is_sticker() => {
-                            self.status =
-                                Some(lang::t("Video message downloaded: Space plays it").into());
+                        // A sticker starts again once someone's there and the
+                        // cursor's still on it.
+                        Some(_) if !present => {
+                            if !inline.is_sticker() {
+                                self.status = Some(
+                                    lang::t("Video message downloaded: Space plays it").into(),
+                                );
+                            }
                             self.inline_video = None;
                         }
+                        // A video sticker that can't play keeps its still, and
+                        // stays, so the cursor still on it doesn't fetch it again.
                         Some(path) => {
-                            let sticker = inline.is_sticker();
-                            if let Err(why) = inline.downloaded(PathBuf::from(path)) {
-                                if !sticker {
-                                    self.status = Some(format!(
-                                        "{}{why}",
-                                        lang::t("Can't play this video message: ")
-                                    ));
-                                }
+                            if let Err(why) = inline.downloaded(PathBuf::from(path))
+                                && !inline.is_sticker()
+                            {
+                                self.status = Some(format!(
+                                    "{}{why}",
+                                    lang::t("Can't play this video message: ")
+                                ));
                                 self.inline_video = None;
                             }
                         }
                         None => {
                             if !inline.is_sticker() {
                                 self.status = Some(lang::t("Download failed").into());
+                                self.inline_video = None;
                             }
-                            self.inline_video = None;
                         }
                     }
                 }
                 self.images.on_downloaded(file_id, path);
             }
-            TgEvent::VoiceUpload { file_id, temp } => {
-                self.voice_uploads
-                    .insert(file_id, VoiceUpload { temp, began: false });
-            }
+
             TgEvent::Members {
                 chat_id,
                 query,
@@ -2232,8 +2308,12 @@ impl App {
                     .set_username(Peer::Supergroup(group.id), group.usernames.as_ref());
                 let member = !matches!(group.status, ChatMemberStatus::Left);
                 self.chats.set_member(group.id, member);
+                let read_only = group.is_channel && !posts_in_channel(&group.status);
+                self.chats.set_read_only(group.id, read_only);
                 self.chats.set_forum(group.id, group.is_forum);
             }
+            // A scheduled message arrives again, as a new one, once it's sent.
+            Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
             Update::NewMessage(u) => {
                 // In a forum, its topic moves up, and the message shows
                 // only in it.
@@ -2290,6 +2370,14 @@ impl App {
                 }
             }
             Update::MessageSendSucceeded(u) => {
+                // A recorded voice message's file goes once Telegram has it;
+                // one whose send failed stays for Enter until `record::clean_stale`.
+                if let MessageContent::MessageVoiceNote(v) = &u.message.content {
+                    let path = Path::new(&v.voice_note.voice.local.path);
+                    if crate::record::is_recording(path, &self.outbox()) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
                 if let Some(open) = self
                     .open
                     .as_mut()
@@ -2304,6 +2392,10 @@ impl App {
                     lang::t("Message not sent: "),
                     u.error.message
                 ));
+                // A scheduled message is in no history to send again from.
+                if u.message.scheduling_state.is_some() {
+                    self.give_back_scheduled(&u.message, &u.error.message);
+                }
                 if let Some(open) = self
                     .open
                     .as_mut()
@@ -2315,19 +2407,6 @@ impl App {
             Update::File(u) => {
                 if let Some(open) = self.open.as_mut() {
                     open.set_upload(&u.file);
-                }
-                // A recorded voice message's temporary file goes once its
-                // upload ends (an end never begun means nothing).
-                let ended = self.voice_uploads.get_mut(&u.file.id).and_then(|upload| {
-                    if u.file.remote.is_uploading_active {
-                        upload.began = true;
-                    }
-                    (upload.began && !u.file.remote.is_uploading_active)
-                        .then_some(upload.temp.clone())
-                });
-                if let Some(temp) = ended {
-                    self.voice_uploads.remove(&u.file.id);
-                    let _ = std::fs::remove_file(temp);
                 }
             }
             Update::MessageContent(u) => {
@@ -2945,6 +3024,7 @@ impl App {
         match (self.focus, key.code) {
             // While recording, Esc cancels it rather than leave the pane.
             (_, KeyCode::Esc) if self.recording.is_some() => self.cancel_recording(),
+            (_, KeyCode::Char('V')) if self.recording.is_some() => self.stop_recording(),
             // Before `r`, which replies.
             // In a forum's topics, the topics pane; else the chat list.
             (Focus::Topics, KeyCode::Char('r')) if ctrl && self.forum.is_some() => {
@@ -3597,7 +3677,7 @@ impl App {
             return;
         }
         let (chat_id, topic) = (open.chat_id, open.topic);
-        match Recorder::start() {
+        match Recorder::start(&self.outbox()) {
             Ok(recorder) => {
                 self.recording = Some(Recording {
                     recorder,
@@ -3625,16 +3705,27 @@ impl App {
             }
         };
         let length = crate::messages::duration(take.duration);
-        let confirm = Confirm::new(
+        let chat_id = recording.chat_id;
+        let mut confirm = Confirm::new(
             lang::t("Send the voice message?"),
-            vec![lang::f("Voice message, {length}", &[("length", &length)])],
+            vec![
+                self.chats.title(chat_id).unwrap_or_default().to_string(),
+                lang::f("Voice message, {length}", &[("length", &length)]),
+            ],
             Confirmed::Voice {
-                chat_id: recording.chat_id,
+                chat_id,
                 topic: recording.topic,
                 take,
             },
         );
+        confirm.badge = self.chats.badge(chat_id);
         self.confirm = Some(confirm);
+    }
+
+    /// Where files made to be sent wait: pasted images and recorded voice
+    /// messages, in the data folder, readable only by you.
+    fn outbox(&self) -> PathBuf {
+        self.settings_path.with_file_name("outbox")
     }
 
     /// Esc while recording: dropped unheard, its file deleted.
@@ -3642,9 +3733,14 @@ impl App {
         self.recording = None;
     }
 
-    /// Sends the recording to the chat it was made in; its temporary file
-    /// is deleted once the upload ends (`App::on_update`, `Update::File`).
+    /// Sends the recording to the chat it was made in; its file is deleted
+    /// once Telegram has it (`App::on_update`, `Update::MessageSendSucceeded`).
+    /// Nothing is sent in a secret chat that ended meanwhile.
     fn send_voice(&mut self, chat_id: i64, topic: Option<i32>, take: Take) {
+        if let Some(why) = self.cant_send(chat_id) {
+            self.status = Some(why);
+            return;
+        }
         let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
         self.tg.send_voice(chat_id, topic, temp, duration, waveform);
         if self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
@@ -3719,13 +3815,63 @@ impl App {
             open.as_files = false;
         }
         self.composer = new_composer();
-        // The message arriving ends the typing status for everyone.
-        self.typing = None;
         if self.settings.normal_after_send {
             self.focus = Focus::Messages;
         }
-        // Jump to the bottom to watch it arrive.
-        self.jump_to_newest();
+        if let Some(at) = schedule_at {
+            // Nothing arrives now to end the typing status, or to watch, or
+            // to show it went.
+            self.set_typing(false);
+            let when = schedule::describe(at, &chrono::Local::now());
+            self.status = Some(lang::f("Scheduled for {when}", &[("when", &when)]));
+        } else {
+            // The message arriving ends the typing status for everyone.
+            self.typing = None;
+            // Jump to the bottom to watch it arrive.
+            self.jump_to_newest();
+        }
+    }
+
+    /// A scheduled message Telegram refused: its text goes back in the
+    /// composer, to schedule again, if that's empty and its chat or topic
+    /// is open; else only the status bar says it wasn't sent.
+    fn give_back_scheduled(&mut self, message: &Message, why: &str) {
+        let MessageContent::MessageText(text) = &message.content else {
+            return;
+        };
+        let topic = (self.forum.as_ref())
+            .filter(|f| f.chat_id == message.chat_id)
+            .map(|f| f.topic_of(message));
+        let here = self.open.as_ref().is_some_and(|o| {
+            o.chat_id == message.chat_id
+                && o.editing.is_none()
+                && (o.topic.is_none() || o.topic == topic)
+        });
+        if !here || !self.composer.is_empty() {
+            return;
+        }
+        let Some(written) = crate::tg::to_markdown(&text.text) else {
+            return;
+        };
+        self.composer.insert_str(written.markdown);
+        // Its reply too: at once if loaded, else fetched as a draft's is.
+        if let Some(MessageReplyTo::Message(r)) = &message.reply_to
+            && r.chat_id == message.chat_id
+            && let Some(open) = self.open.as_mut()
+            && open.reply.is_none()
+        {
+            match open.messages.get(&r.message_id) {
+                Some(msg) => open.reply = Some(Replied::new(r.message_id, msg)),
+                None => {
+                    open.draft_reply = Some(r.message_id);
+                    self.tg.draft_reply(open.chat_id, open.topic, r.message_id);
+                }
+            }
+        }
+        self.status = Some(lang::f(
+            "Scheduled message not sent ({why}): its text is back in the composer",
+            &[("why", &why)],
+        ));
     }
 
     /// `:schedule`: asks when to send what the composer holds, which
@@ -3757,6 +3903,10 @@ impl App {
         }
         if let Some(why) = self.cant_send(open.chat_id) {
             self.status = Some(why);
+            return;
+        }
+        if self.chats.is_secret(open.chat_id) {
+            self.status = Some(lang::t("Messages can't be scheduled in secret chats").into());
             return;
         }
         self.open_prompt(PromptKind::Schedule);
@@ -4244,15 +4394,8 @@ impl App {
         }
         self.notifications_sent += 1;
         let id = self.notifications_sent;
-        // The desktop is told instead of the terminal when notifications
-        // are set to go there, or when no one can see the terminal's:
-        // inside tmux whose session has no client attached, escape codes
-        // would reach no window.
-        if self.notify_with == Notifications::Dbus
-            || (self.notify_with != Notifications::Off
-                && self.in_tmux
-                && !tmux::any_client_attached())
-        {
+        let (with, in_tmux, over_ssh) = (self.notify_with, self.in_tmux, self.over_ssh);
+        if notify::goes_to_desktop(with, in_tmux, over_ssh, tmux::any_client_attached) {
             notify::desktop(&alert);
             return;
         }
@@ -4350,11 +4493,16 @@ impl App {
                 let Some(chat_id) = self.selected else {
                     return;
                 };
-                // The list only knows a forum's newest message, one
-                // topic's: reading the chat itself would leave the rest of
-                // its topics unread, so they are read all together.
+                // Reading the chat would leave every topic but the newest's
+                // unread, so its topics are read together.
                 if self.chats.is_forum(chat_id) {
                     self.ask_to_read_forum(chat_id);
+                    return;
+                }
+                // Read from here, a secret chat's messages would start their
+                // self-destruct timers unseen.
+                if self.chats.is_secret(chat_id) {
+                    self.status = Some(lang::t("Open a secret chat to read it").into());
                     return;
                 }
                 let Some(chat) = self.chats.get(chat_id) else {
@@ -4369,9 +4517,8 @@ impl App {
             return;
         }
         if unread > 0 && self.read_newest(chat_id, topic) == 0 {
-            // viewMessages needs a message id: without the newest, reading
-            // would mark nothing. TDLib sends the id with the chat or
-            // topic, so this is one it never showed a message of.
+            // viewMessages reads up to an id, which TDLib gives with the chat
+            // or topic: without one, nothing would be read.
             self.status = Some(lang::t("Its messages aren't loaded yet").into());
             return;
         }
@@ -4397,6 +4544,16 @@ impl App {
     /// known here, so the ask names none: it says what reading does and
     /// reads them all once agreed ([`App::read_forum`]).
     fn ask_to_read_forum(&mut self, chat_id: i64) {
+        // A second read would drop the first's answers, leaving it partly
+        // read; every read ends, answered or not.
+        if let Some(read) = &self.read_forum {
+            let forum = self.chats.title(read.chat_id).unwrap_or_default();
+            self.status = Some(lang::f(
+                "Still reading the topics of {forum}",
+                &[("forum", &forum)],
+            ));
+            return;
+        }
         let Some(chat) = self.chats.get(chat_id) else {
             return;
         };
@@ -4430,6 +4587,7 @@ impl App {
             chat_id,
             page: Some((request, from)),
             topics: HashSet::new(),
+            waiting: VecDeque::new(),
         });
         self.tg.forum_topics(chat_id, request, from);
     }
@@ -4446,14 +4604,14 @@ impl App {
         if read.chat_id != chat_id || read.page.map(|(asked, _)| asked) != Some(request) {
             return;
         }
-        // Where this page was asked from, kept for the next page's offset:
-        // TDLib naming the same place again means paging that goes in
-        // circles, which would ask forever.
+        // Kept for the next page's offset: TDLib naming the same place
+        // again would page in circles.
         let from = read.page.map(|(_, from)| from).unwrap_or_default();
         read.page = None;
         let Some(page) = page else {
+            // Not read whole, it isn't said to be, nor the chat marked read.
+            self.read_forum = None;
             self.status = Some(lang::t("Its topics couldn't be read").into());
-            self.finish_forum_read();
             return;
         };
         let next = topics::Offset {
@@ -4463,20 +4621,15 @@ impl App {
         };
         let more = !page.topics.is_empty() && next != topics::Offset::default() && next != from;
         let mut read_now = Vec::new();
-        let mut alone = Vec::new();
         for topic in &page.topics {
             let id = topic.info.forum_topic_id;
-            match &topic.last_message {
-                // The page told everything: the topic is unread and its
-                // newest message is named. Read it.
-                Some(last) if topic.unread_count > 0 => read_now.push((id, last.id)),
-                // Anything the page can't tell — no newest message, or the
-                // unread count of a forum it never opened, which comes as
-                // zero — is asked for the topic itself, which does say.
-                _ => alone.push(id),
+            let newest = topic.last_message.as_ref().map(|m| m.id);
+            match topic_read(topic.unread_count, newest, topic.last_read_inbox_message_id) {
+                TopicRead::Now(newest) => read_now.push((id, newest)),
+                TopicRead::Done => {}
+                TopicRead::Ask => read.waiting.push_back(id),
             }
         }
-        read.topics.extend(alone.iter().map(|id| (chat_id, *id)));
         if more {
             let request = self.topics_asked.wrapping_add(1);
             self.topics_asked = request;
@@ -4484,15 +4637,27 @@ impl App {
         }
         let page_ask = read.page;
         for (id, newest) in read_now {
-            self.tg.view_messages(chat_id, Some(id), vec![newest]);
-        }
-        for id in alone {
-            self.tg.forum_topic(chat_id, id);
+            self.read_up_to(chat_id, Some(id), newest);
         }
         if let Some((request, from)) = page_ask {
             self.tg.forum_topics(chat_id, request, from);
         }
+        self.ask_read_topics();
         self.finish_forum_read();
+    }
+
+    /// Asks for the topics a forum read waits on, up to
+    /// [`FORUM_READ_ASKS`] at a time.
+    fn ask_read_topics(&mut self) {
+        let Some(read) = self.read_forum.as_mut() else {
+            return;
+        };
+        while read.topics.len() < FORUM_READ_ASKS
+            && let Some(id) = read.waiting.pop_front()
+        {
+            read.topics.insert((read.chat_id, id));
+            self.tg.forum_topic(read.chat_id, id);
+        }
     }
 
     /// A topic asked for by [`App::read_forum_page`], now saying what its
@@ -4507,9 +4672,9 @@ impl App {
             .filter(|t| t.unread_count > 0)
             .and_then(|t| t.last_message.as_ref())
         {
-            self.tg
-                .view_messages(chat_id, Some(topic_id), vec![last.id]);
+            self.read_up_to(chat_id, Some(topic_id), last.id);
         }
+        self.ask_read_topics();
         self.finish_forum_read();
     }
 
@@ -4520,18 +4685,15 @@ impl App {
         if !self
             .read_forum
             .as_ref()
-            .is_some_and(|r| r.page.is_none() && r.topics.is_empty())
+            .is_some_and(|r| r.page.is_none() && r.topics.is_empty() && r.waiting.is_empty())
         {
             return;
         }
         let Some(read) = self.read_forum.take() else {
             return;
         };
-        // The list row shows the chat's own unread count, and TDLib sends a
-        // new one only when the chat itself is viewed: reading its topics
-        // one by one leaves every topic empty and the row still marked. So
-        // the chat is read too, up to its newest message, which takes the
-        // marker set by hand with it.
+        // TDLib recounts the row only when the chat itself is viewed, so it's
+        // read too, which also clears a mark set by hand.
         self.mark_chat_read(read.chat_id, None);
         self.status = Some(lang::t("Its topics are read").into());
     }
@@ -4559,18 +4721,25 @@ impl App {
     fn mark_chat_read(&mut self, chat_id: i64, topic: Option<i32>) {
         let newest = self.read_newest(chat_id, topic);
         if newest != 0 {
-            self.tg.view_messages(chat_id, topic, vec![newest]);
-            if let Some(open) = self
-                .open
-                .as_mut()
-                .filter(|o| o.chat_id == chat_id && o.topic == topic)
-            {
-                open.seen = open.seen.max(newest);
-                open.start_timers(false, newest, SystemTime::now());
-            }
+            self.read_up_to(chat_id, topic, newest);
         }
         if topic.is_none() && self.chats.get(chat_id).is_some_and(|c| c.marked_unread) {
-            self.tg.mark_unread(chat_id, false);
+            self.unmark_unread(chat_id);
+        }
+    }
+
+    /// `R`'s read receipt, sent only once its `Confirm` was agreed to, and
+    /// never for a secret chat (see [`App::ask_to_read_chat`]): views
+    /// `newest`, which reads everything up to it.
+    fn read_up_to(&mut self, chat_id: i64, topic: Option<i32>, newest: i64) {
+        self.tg.view_messages(chat_id, topic, vec![newest]);
+        if let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|o| o.chat_id == chat_id && o.topic == topic)
+        {
+            open.seen = open.seen.max(newest);
+            open.start_timers(false, newest, SystemTime::now());
         }
     }
 
@@ -4741,10 +4910,13 @@ impl App {
         self.selected = None;
         self.open = None;
         self.forum = None;
+        // A read agreed to by the old account mustn't go on in the next.
+        self.read_forum = None;
         self.focus = Focus::Chats;
         self.composer = new_composer();
         self.images.forget_files();
         self.player.stop();
+        self.recording = None;
         self.inline_video = None;
         self.opening.clear();
         self.revealing.clear();
@@ -5197,6 +5369,9 @@ impl App {
         self.player.stop();
         // So does a video message playing in its bubble.
         self.inline_video = None;
+        // A recording is for these messages: talking on in another chat,
+        // its `y` would send it where it wasn't meant to go.
+        self.recording = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -6945,14 +7120,9 @@ impl App {
         self.video_view = Some(view);
     }
 
-    /// Space on a video message: it plays where its thumbnail is, or pauses
-    /// if it's the one playing. The size comes from the settings: the
-    /// bubble's, twice that, or the whole window, as Enter does. One
-    /// without a thumbnail's cells to play in opens on the whole window
-    /// too.
     /// A video sticker plays on loop while the cursor is on its message,
     /// as in Telegram's apps; the cursor moving on stops it. A video
-    /// message playing inline (Space) is never touched.
+    /// message Space started is never touched until it has played out.
     fn update_sticker_focus(&mut self) {
         let under_cursor = self.open.as_ref().and_then(|open| {
             let id = open.cursor_id()?;
@@ -6960,10 +7130,12 @@ impl App {
             msg.video_sticker.map(|_| (open.chat_id, id))
         });
         if let Some(inline) = &self.inline_video {
-            if !inline.is_sticker() {
-                return;
-            }
-            if under_cursor == Some((inline.chat_id, inline.message_id)) {
+            let keep = if inline.is_sticker() {
+                self.present() && under_cursor == Some((inline.chat_id, inline.message_id))
+            } else {
+                !inline.played_out() || under_cursor.is_none()
+            };
+            if keep {
                 return;
             }
             self.inline_video = None;
@@ -6992,10 +7164,16 @@ impl App {
         ) else {
             return;
         };
-        self.tg.download(inline.note.file_id);
+        // A sticker that can't play just shows its still, never an error.
+        self.tg.download_quiet(inline.note.file_id);
         self.inline_video = Some(inline);
     }
 
+    /// Space on a video message: it plays where its thumbnail is, or pauses
+    /// if it's the one playing. The size comes from the settings: the
+    /// bubble's, twice that, or the whole window, as Enter does. One
+    /// without a thumbnail's cells to play in opens on the whole window
+    /// too.
     fn toggle_inline_video(&mut self) {
         let Some(open) = self.open.as_mut() else {
             return;
@@ -7007,7 +7185,7 @@ impl App {
         if self
             .inline_video
             .as_mut()
-            .is_some_and(|i| i.is_on(chat_id, message_id))
+            .is_some_and(|i| i.plays_note(chat_id, message_id))
         {
             if let Some(inline) = self.inline_video.as_mut() {
                 inline.toggle();
@@ -7085,7 +7263,7 @@ impl App {
         if let Some(inline) = self
             .inline_video
             .as_mut()
-            .filter(|i| i.is_on(chat_id, message_id))
+            .filter(|i| i.plays_note(chat_id, message_id))
         {
             inline.toggle_zoom();
             return;
@@ -7103,7 +7281,7 @@ impl App {
         if let Some(inline) = self
             .inline_video
             .as_mut()
-            .filter(|i| i.is_on(chat_id, message_id) && !i.medium())
+            .filter(|i| i.plays_note(chat_id, message_id) && !i.medium())
         {
             inline.toggle_zoom();
         }
@@ -8067,14 +8245,14 @@ impl App {
         };
         // Moved by hand: no page loading later takes the cursor away.
         open.unread_after = None;
-        let Some(index) = open.scroll_lines(lines) else {
+        let Some((top, bottom)) = open.scroll_lines(lines) else {
             return;
         };
         let len = open.messages.len();
-        if index < LOAD_AHEAD {
+        if top < LOAD_AHEAD {
             self.load_older_messages();
         }
-        if index + LOAD_AHEAD >= len {
+        if bottom + LOAD_AHEAD >= len {
             self.load_newer_messages();
         }
     }
@@ -8216,6 +8394,16 @@ impl App {
             self.status = Some(lang::t("Polls can't be sent in secret chats").into());
             return;
         }
+        // Telegram's rules, asked before the whole poll is typed.
+        if (self.chats.person(open.chat_id)).is_some_and(|id| !self.chats.is_bot(id)) {
+            self.status =
+                Some(lang::t("Polls go to groups, channels, bots and Saved Messages").into());
+            return;
+        }
+        if self.chats.read_only(open.chat_id) {
+            self.status = Some(lang::t("Only the channel's admins post in it").into());
+            return;
+        }
         self.open_poll_prompt(PollStep::Question, PollDraft::default());
     }
 
@@ -8236,10 +8424,13 @@ impl App {
     /// why, with what's typed still there to fix.
     fn on_poll_step(&mut self, step: PollStep, mut prompt: Prompt, query: &str) {
         let mut draft = prompt.poll.take().unwrap_or_default();
+        let channel = (self.open.as_ref())
+            .and_then(|open| self.chats.get(open.chat_id))
+            .is_some_and(|chat| chat.is_channel);
         let next = match step {
             PollStep::Question => draft.set_question(query),
             PollStep::Answer => draft.add_answer(query),
-            PollStep::Flags => match PollFlags::parse(query) {
+            PollStep::Flags => match PollFlags::parse(query, channel) {
                 Ok(flags) => {
                     if let Some(open) = &self.open {
                         self.tg.send_poll(
@@ -8251,6 +8442,8 @@ impl App {
                             flags.several,
                         );
                     }
+                    // As for a message: down to watch it arrive.
+                    self.jump_to_newest();
                     return;
                 }
                 Err(why) => Err(why),
@@ -9180,7 +9373,6 @@ mod tests {
             .map(|(from, _, _)| *from)
             .unwrap();
         let cell = (app.mouse.chats.x, row);
-        drop(ids);
         app.on_mouse(mouse_at(MouseEventKind::ScrollDown, cell));
         assert_eq!(app.selected, Some(next));
     }
@@ -9515,6 +9707,284 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir)
+    }
+
+    #[test]
+    fn the_wheel_down_to_the_last_loaded_message_asks_for_newer_ones() {
+        let mut app = test_app("wheel-newer");
+        let open = app.open.as_mut().unwrap();
+        let mut stretch = OpenChat::new(open.chat_id);
+        stretch.add_page(Page::Around(20), crate::messages::tests::page(1..=40));
+        stretch.at_newest = false;
+        // A line each, 30 in sight: the top is far from the end.
+        let spans = (1..=40)
+            .map(|id| (id, id as usize - 1, id as usize))
+            .collect();
+        stretch.layout = Some(crate::messages::LineLayout { spans, height: 30 });
+        stretch.scroll = Some(crate::messages::ScrollAnchor {
+            msg_id: 1,
+            offset: 0,
+        });
+        stretch.loading = None;
+        *open = stretch;
+        app.wheel_messages(20);
+        assert!(
+            matches!(app.open.as_ref().unwrap().loading, Some(Page::Newer(_))),
+            "the bottom of the view is at the last message loaded"
+        );
+    }
+
+    #[test]
+    fn a_recording_is_dropped_on_leaving_its_chat_or_the_account() {
+        let mut app = test_app("record-leave");
+        let (here, other) = two_chats(&app);
+        let recording = |chat_id| {
+            Some(Recording {
+                recorder: Recorder::idle(),
+                chat_id,
+                topic: None,
+            })
+        };
+        app.recording = recording(here);
+        app.open_chat(other);
+        assert!(
+            app.recording.is_none(),
+            "its y would send it to the chat left"
+        );
+        app.recording = recording(other);
+        app.forget_session();
+        assert!(app.recording.is_none(), "nor to another account");
+    }
+
+    #[test]
+    fn v_stops_a_recording_from_whichever_pane_has_the_keys() {
+        let mut app = test_app("record-stop-anywhere");
+        let (here, _) = two_chats(&app);
+        for focus in [Focus::Chats, Focus::Messages] {
+            app.recording = Some(Recording {
+                recorder: Recorder::idle(),
+                chat_id: here,
+                topic: None,
+            });
+            app.focus = focus;
+            press(&mut app, KeyCode::Char('V'), KeyModifiers::NONE);
+            assert!(app.recording.is_none(), "{focus:?}: the status bar says V");
+        }
+    }
+
+    #[test]
+    fn a_recorded_voice_message_goes_once_sent_and_stays_to_send_again() {
+        use tdlib_rs::types;
+        let mut app = test_app("record-upload");
+        let outbox = app.outbox();
+        std::fs::create_dir_all(&outbox).unwrap();
+        let path = outbox.join("tuigram-voice-1-2.ogg");
+        let elsewhere = outbox.with_file_name("tuigram-voice-1-3.ogg");
+        for file in [&path, &elsewhere] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        // Telegram may still refuse it: Enter on "not sent" needs the file.
+        let file = uploaded_file(&path);
+        app.on_update(Update::File(types::UpdateFile { file }));
+        assert!(path.exists(), "uploaded, not yet sent");
+        app.on_update(voice_sent(&elsewhere));
+        assert!(elsewhere.exists(), "not a recording in the outbox");
+        app.on_update(voice_sent(&path));
+        assert!(!path.exists(), "sent");
+        std::fs::remove_file(&elsewhere).unwrap();
+    }
+
+    /// The file at `path`, uploaded.
+    fn uploaded_file(path: &Path) -> tdlib_rs::types::File {
+        use tdlib_rs::types;
+        types::File {
+            id: 5,
+            local: types::LocalFile {
+                path: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            remote: types::RemoteFile {
+                is_uploading_completed: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Telegram taking a voice message of the file at `path`.
+    fn voice_sent(path: &Path) -> Update {
+        use tdlib_rs::{enums, types};
+        let mut message = tdlib_text(1, 9, "");
+        message.content = enums::MessageContent::MessageVoiceNote(types::MessageVoiceNote {
+            voice_note: types::VoiceNote {
+                voice: uploaded_file(path),
+                ..Default::default()
+            },
+            caption: types::FormattedText::default(),
+            is_listened: false,
+        });
+        Update::MessageSendSucceeded(types::UpdateMessageSendSucceeded {
+            message,
+            old_message_id: 8,
+        })
+    }
+
+    /// A text message from Chardy, user 2, as TDLib sends it.
+    fn tdlib_text(chat_id: i64, id: i64, text: &str) -> tdlib_rs::types::Message {
+        use tdlib_rs::{enums, types};
+        types::Message {
+            id,
+            sender_id: enums::MessageSender::User(types::MessageSenderUser { user_id: 2 }),
+            chat_id,
+            sending_state: None,
+            scheduling_state: None,
+            is_outgoing: false,
+            is_pinned: false,
+            is_from_offline: false,
+            can_be_saved: true,
+            has_timestamped_media: false,
+            is_channel_post: false,
+            is_paid_star_suggested_post: false,
+            is_paid_ton_suggested_post: false,
+            contains_unread_mention: false,
+            date: 1_800_000_000,
+            edit_date: 0,
+            forward_info: None,
+            import_info: None,
+            interaction_info: None,
+            unread_reactions: Vec::new(),
+            fact_check: None,
+            suggested_post_info: None,
+            reply_to: None,
+            topic_id: None,
+            self_destruct_type: None,
+            self_destruct_in: 0.0,
+            auto_delete_in: 0.0,
+            via_bot_user_id: 0,
+            sender_business_bot_user_id: 0,
+            sender_boost_count: 0,
+            paid_message_star_count: 0,
+            author_signature: String::new(),
+            media_album_id: 0,
+            effect_id: 0,
+            restriction_info: None,
+            summary_language_code: String::new(),
+            content: enums::MessageContent::MessageText(types::MessageText {
+                text: types::FormattedText {
+                    text: text.into(),
+                    ..Default::default()
+                },
+                link_preview: None,
+                link_preview_options: None,
+            }),
+            reply_markup: None,
+        }
+    }
+
+    #[test]
+    fn a_scheduled_message_joins_the_history_only_once_its_sent() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("scheduled-new");
+        let open = app.open.as_ref().unwrap();
+        let (chat_id, newest) = (open.chat_id, open.newest_id().unwrap());
+        let arrive = |app: &mut App, message: &types::Message| {
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: message.clone(),
+            }));
+            app.open
+                .as_ref()
+                .unwrap()
+                .messages
+                .contains_key(&message.id)
+        };
+        let mut later = tdlib_text(chat_id, newest + 1, "later");
+        later.is_outgoing = true;
+        later.scheduling_state = Some(enums::MessageSchedulingState::SendAtDate(
+            types::MessageSchedulingStateSendAtDate {
+                send_date: 1_900_000_000,
+                repeat_period: 0,
+            },
+        ));
+        assert!(!arrive(&mut app, &later), "waits to be sent");
+        later.id = newest + 2;
+        later.scheduling_state = None;
+        assert!(arrive(&mut app, &later), "sent");
+    }
+
+    #[test]
+    fn a_scheduled_message_telegram_refuses_gives_its_text_back_to_an_empty_composer() {
+        use tdlib_rs::{enums, types};
+        crate::tg::quiet();
+        let mut app = test_app("schedule-refused");
+        let answered = plain_message(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let refused = |text: &str| {
+            let mut message = tdlib_text(chat_id, 77, text);
+            message.is_outgoing = true;
+            message.reply_to = Some(enums::MessageReplyTo::Message(
+                types::MessageReplyToMessage {
+                    chat_id,
+                    message_id: answered,
+                    quote: None,
+                    checklist_task_id: 0,
+                    origin: None,
+                    origin_send_date: 0,
+                    content: None,
+                },
+            ));
+            message.scheduling_state = Some(enums::MessageSchedulingState::SendAtDate(
+                types::MessageSchedulingStateSendAtDate {
+                    send_date: 1_900_000_000,
+                    repeat_period: 0,
+                },
+            ));
+            Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message,
+                old_message_id: 76,
+                error: types::Error {
+                    code: 400,
+                    message: "SCHEDULE_TOO_MUCH".into(),
+                },
+            })
+        };
+        // It's in no history to send again from.
+        app.on_update(refused("see you at 9"));
+        assert_eq!(app.composer.lines(), ["see you at 9"]);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            open.reply.as_ref().map(|r| r.id),
+            Some(answered),
+            "still a reply"
+        );
+        let status = app.status.as_deref().unwrap_or_default();
+        assert!(
+            status.contains("SCHEDULE_TOO_MUCH") && status.contains("composer"),
+            "{status}"
+        );
+
+        // What's written since stays as it is.
+        app.composer = new_composer();
+        app.composer.insert_str("something else");
+        app.on_update(refused("see you at 9"));
+        assert_eq!(app.composer.lines(), ["something else"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_is_deleted_once_sent_though_its_folder_is_a_link() {
+        let mut app = test_app("record-upload-link");
+        let outbox = app.outbox();
+        let real = outbox.with_file_name("real-outbox");
+        std::fs::create_dir_all(&real).unwrap();
+        let _ = std::fs::remove_file(&outbox);
+        std::os::unix::fs::symlink(&real, &outbox).unwrap();
+        // TDLib names a file by its real path.
+        let path = std::fs::canonicalize(&real)
+            .unwrap()
+            .join("tuigram-voice-1-2.ogg");
+        std::fs::write(&path, b"x").unwrap();
+        app.on_update(voice_sent(&path));
+        assert!(!path.exists());
     }
 
     /// The chat open in the demo, and another plain chat.
@@ -11361,9 +11831,8 @@ mod tests {
             Some("Its messages aren't loaded yet")
         );
 
-        // A forum's read inbox is per topic, so reading it whole means
-        // reading its topics: it asks first, like a chat, then waits for
-        // TDLib to name them.
+        // A forum is read topic by topic: it asks first, like a chat, then
+        // waits for TDLib to name them.
         let forum_id = app
             .chats
             .ids()
@@ -11388,6 +11857,21 @@ mod tests {
             Some((forum_id, true)),
             "its topics are asked for"
         );
+
+        // A second read would drop the first's answers, leaving it partly
+        // read: one at a time.
+        let second = 7133;
+        app.chats.add_local(second, "Other forum", None).peer = Some(Peer::Supergroup(33));
+        app.chats.set_forum(33, true);
+        app.selected = Some(second);
+        press(&mut app, KeyCode::Char('R'), none);
+        assert!(app.confirm.is_none());
+        let status = app.status.as_deref().unwrap_or_default();
+        assert!(
+            status.starts_with("Still reading the topics of "),
+            "{status}"
+        );
+        assert_eq!(app.read_forum.as_ref().map(|r| r.chat_id), Some(forum_id));
     }
 
     /// `GetForumTopics` says "last message in the topic; may be null if
@@ -11412,9 +11896,8 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), none);
         let asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
 
-        // A forum never opened comes back with neither the newest message
-        // nor the unread count — zero everywhere, which says nothing, not
-        // "nothing unread". None of the three may be skipped.
+        // A forum never opened has no newest message and zero counts, which
+        // say nothing: none of the three may be skipped.
         let topics = vec![
             topic(11, "First", 3, 2),
             topic(12, "Second", 2, 1),
@@ -11454,6 +11937,166 @@ mod tests {
         });
         assert!(app.read_forum.is_none(), "nothing owed");
         assert_eq!(app.status.as_deref(), Some("Its topics are read"));
+    }
+
+    #[test]
+    fn a_forum_read_leaves_the_open_topics_pane_its_own_answers() {
+        let mut app = test_app("mark-read-pane");
+        let none = KeyModifiers::NONE;
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.enter_forum(forum_id);
+        let pane_asked = app.topics_asked;
+        app.focus = Focus::Chats;
+        app.selected = Some(forum_id);
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        let read_asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
+
+        // The pane's page comes during the read: the pane shows it.
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: pane_asked,
+            page: Some(topics_page(vec![topic(21, "Shown", 2, 0)], 1)),
+        });
+        let name = |app: &App, id| app.forum.as_ref().unwrap().get(id).map(|t| t.name.clone());
+        assert_eq!(name(&app, 21).as_deref(), Some("Shown"), "the pane's page");
+        assert!(
+            app.read_forum.as_ref().unwrap().page.is_some(),
+            "the read's waits"
+        );
+
+        // The read's own page, and its answers: the pane takes the one
+        // about a topic it shows, not one its own pages haven't brought.
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: read_asked,
+            page: Some(topics_page(
+                vec![topic(21, "Shown", 2, 0), topic(22, "Unseen", 1, 0)],
+                2,
+            )),
+        });
+        for (id, title) in [(21, "Renamed"), (22, "Unseen")] {
+            app.on_tg(TgEvent::Topic {
+                chat_id: forum_id,
+                topic_id: id,
+                topic: Some(Box::new(topic(id, title, 1, 0))),
+            });
+        }
+        assert_eq!(name(&app, 21).as_deref(), Some("Renamed"));
+        assert_eq!(name(&app, 22), None, "left for the pane's pages");
+        assert!(app.read_forum.is_none(), "the read is over");
+    }
+
+    #[test]
+    fn a_forum_read_asks_about_a_few_topics_at_a_time() {
+        let mut app = test_app("mark-read-many");
+        let none = KeyModifiers::NONE;
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.selected = Some(forum_id);
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        let asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
+
+        let many: Vec<_> = (0..20).map(|id| topic(id, "Blank", 2, 0)).collect();
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: asked,
+            page: Some(topics_page(many, 20)),
+        });
+        let owed = |app: &App| {
+            let read = app.read_forum.as_ref().unwrap();
+            (read.topics.len(), read.waiting.len())
+        };
+        assert_eq!(owed(&app), (FORUM_READ_ASKS, 20 - FORUM_READ_ASKS));
+        let first = app
+            .read_forum
+            .as_ref()
+            .unwrap()
+            .topics
+            .iter()
+            .next()
+            .unwrap()
+            .1;
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: first,
+            topic: None,
+        });
+        assert_eq!(
+            owed(&app),
+            (FORUM_READ_ASKS, 20 - FORUM_READ_ASKS - 1),
+            "an answer lets the next one be asked"
+        );
+    }
+
+    #[test]
+    fn a_forum_read_whose_topics_dont_come_says_so_and_reads_no_more() {
+        let mut app = test_app("mark-read-failed");
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.selected = Some(forum_id);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let asked = app.read_forum.as_ref().unwrap().page.unwrap().0;
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: asked,
+            page: None,
+        });
+        assert!(app.read_forum.is_none());
+        assert_eq!(app.status.as_deref(), Some("Its topics couldn't be read"));
+    }
+
+    #[test]
+    fn a_forum_read_ends_with_the_account_that_agreed_to_it() {
+        let mut app = test_app("mark-read-logout");
+        let none = KeyModifiers::NONE;
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.selected = Some(forum_id);
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        assert!(app.read_forum.is_some());
+        app.forget_session();
+        assert!(app.read_forum.is_none());
+    }
+
+    #[test]
+    fn a_forum_read_asks_only_about_topics_its_page_cant_tell() {
+        assert_eq!(topic_read(3, Some(40), 30), TopicRead::Now(40));
+        assert_eq!(topic_read(0, Some(40), 40), TopicRead::Done);
+        assert_eq!(
+            topic_read(0, Some(40), 0),
+            TopicRead::Ask,
+            "a forum never opened says zero unread"
+        );
+        assert_eq!(topic_read(2, None, 0), TopicRead::Ask, "no newest named");
     }
 
     /// A topic as `GetForumTopics` sends it: unread, but without its last
@@ -11525,6 +12168,12 @@ mod tests {
         press(&mut app, KeyCode::Char('n'), none);
         assert!(app.confirm.is_none());
         assert!(app.chats.get(chat_id).unwrap().marked_unread, "kept");
+
+        // Agreed to: its ● goes at once, not when Telegram says so.
+        press(&mut app, KeyCode::Char('R'), none);
+        app.confirm.as_mut().unwrap().shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(&mut app, KeyCode::Char('y'), none);
+        assert!(!app.chats.get(chat_id).unwrap().marked_unread);
     }
 
     #[test]
@@ -11785,14 +12434,20 @@ mod tests {
         assert!(at(&app, PollStep::Flags));
 
         // Fixed, the flags as prefilled send it: anonymous, one answer.
+        app.open.as_mut().unwrap().selected = Some(1);
         press(&mut app, KeyCode::Backspace, none);
         press(&mut app, KeyCode::Enter, none);
         assert!(app.prompt.is_none(), "sent: the wizard is done");
         assert!(app.status.is_none());
+        assert_eq!(
+            app.open.as_ref().unwrap().selected,
+            None,
+            "down to watch it arrive"
+        );
     }
 
     #[test]
-    fn poll_needs_a_chat_that_isnt_secret() {
+    fn poll_needs_a_chat_that_takes_polls() {
         let mut app = test_app("poll-secret");
         app.open = None;
         command(&mut app, "poll");
@@ -11806,6 +12461,87 @@ mod tests {
             Some("Polls can't be sent in secret chats")
         );
         assert!(app.prompt.is_none());
+
+        // Telegram takes polls in a chat with one person only from a bot.
+        open_chardy(&mut app, None);
+        command(&mut app, "poll");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Polls go to groups, channels, bots and Saved Messages")
+        );
+        assert!(app.prompt.is_none());
+        app.chats.set_bot(2, true);
+        command(&mut app, "poll");
+        assert!(app.prompt.is_some(), "a bot takes one");
+
+        // A channel you only read.
+        app.prompt = None;
+        let channel = app.chats.add_local(-10044, "News", None);
+        channel.is_channel = true;
+        channel.peer = Some(Peer::Supergroup(44));
+        app.chats.set_read_only(44, true);
+        app.open = Some(OpenChat::new(-10044));
+        command(&mut app, "poll");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Only the channel's admins post in it")
+        );
+        assert!(app.prompt.is_none());
+        app.chats.set_read_only(44, false);
+        command(&mut app, "poll");
+        assert!(app.prompt.is_some(), "an admin's");
+    }
+
+    #[test]
+    fn a_channel_is_posted_in_by_its_owner_and_admins_who_may() {
+        use tdlib_rs::types::{ChatMemberStatusCreator, ChatMemberStatusMember};
+        let owner = ChatMemberStatus::Creator(ChatMemberStatusCreator {
+            custom_title: String::new(),
+            is_anonymous: false,
+            is_member: true,
+        });
+        assert!(posts_in_channel(&owner));
+        let reader = ChatMemberStatus::Member(ChatMemberStatusMember {
+            member_until_date: 0,
+        });
+        assert!(!posts_in_channel(&reader));
+        assert!(!posts_in_channel(&ChatMemberStatus::Left));
+    }
+
+    #[test]
+    fn a_scheduled_message_leaves_the_view_where_it_was() {
+        crate::tg::quiet();
+        let mut app = test_app("schedule-stay");
+        let id = plain_message(&mut app);
+        app.open.as_mut().unwrap().selected = Some(id);
+        app.composer.insert_str("later");
+        app.send(Some(i32::MAX));
+        assert!(app.composer.is_empty(), "sent, to go out later");
+        assert_eq!(
+            app.open.as_ref().unwrap().selected,
+            Some(id),
+            "nothing arrives to watch"
+        );
+        // Nothing on screen shows it, so the status bar says when.
+        let status = app.status.as_deref().unwrap_or_default();
+        assert!(
+            status.starts_with("Scheduled for ") && status.contains("2038"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn schedule_needs_a_chat_that_isnt_secret() {
+        let mut app = test_app("schedule-secret");
+        open_chardy(&mut app, Some(crate::secret::SecretState::Ready));
+        app.composer.insert_str("later");
+        command(&mut app, "schedule");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messages can't be scheduled in secret chats")
+        );
+        assert!(app.prompt.is_none());
+        assert_eq!(app.composer.lines(), ["later"], "kept");
     }
 
     /// Adds a chat with Chardy, user 2: a plain one with id 500, or with
@@ -11829,6 +12565,27 @@ mod tests {
         app.focus = Focus::Chats;
         app.selected = Some(chat_id);
         chat_id
+    }
+
+    #[test]
+    fn r_wont_read_a_secret_chat_from_the_list() {
+        let mut app = test_app("mark-read-secret");
+        let chat_id = 600;
+        let chat = app.chats.add_local(chat_id, "Chardy", None);
+        (chat.unread, chat.last_message, chat.secret_id) = (10, 42, Some(9));
+        let secret = Secret {
+            user_id: 2,
+            state: crate::secret::SecretState::Ready,
+            outbound: true,
+            key_hash: Vec::new(),
+        };
+        app.chats.set_secret(9, secret);
+        app.chats.refresh();
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "its timers would start unseen");
+        assert_eq!(app.status.as_deref(), Some("Open a secret chat to read it"));
     }
 
     /// [`chat_with_chardy`], open: `:key` and `:timer` are about the open
@@ -12046,6 +12803,50 @@ mod tests {
     }
 
     #[test]
+    fn space_and_z_leave_a_video_sticker_to_the_cursor() {
+        let mut app = test_app("sticker-keys");
+        app.focus = Focus::Messages;
+        let (chat_id, id) = video_sticker_message(&mut app);
+        app.update_sticker_focus();
+        let sticker = app.inline_video.as_ref().unwrap();
+        assert!(sticker.is_on(chat_id, id) && !sticker.plays_note(chat_id, id));
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(!app.inline_video.as_ref().unwrap().medium(), "not zoomed");
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.inline_video.as_ref().unwrap().is_sticker(), "still it");
+    }
+
+    #[test]
+    fn a_video_message_played_out_gives_way_to_a_sticker_under_the_cursor() {
+        let mut app = test_app("sticker-after-note");
+        app.focus = Focus::Messages;
+        let (chat_id, id) = video_message(&mut app);
+        let note = |app: &App| {
+            let msg = &app.open.as_ref().unwrap().messages[&id];
+            let tx = app.video_tx.clone();
+            Inline::of(chat_id, id + 100, msg, tx, false, None, &app.colors).unwrap()
+        };
+        let (downloading, mut played) = (note(&app), note(&app));
+        video_sticker_message(&mut app);
+
+        // Space was pressed on it: its download is under way.
+        app.inline_video = Some(downloading);
+        app.update_sticker_focus();
+        assert!(
+            !app.inline_video.as_ref().unwrap().is_sticker(),
+            "untouched"
+        );
+
+        played.play_out_for_test();
+        app.inline_video = Some(played);
+        app.update_sticker_focus();
+        assert!(
+            app.inline_video.as_ref().unwrap().is_sticker(),
+            "the cursor's sticker plays"
+        );
+    }
+
+    #[test]
     fn a_video_sticker_plays_while_the_cursor_is_on_it() {
         let mut app = test_app("sticker-focus");
         app.focus = Focus::Messages;
@@ -12068,6 +12869,100 @@ mod tests {
             .video_sticker = None;
         app.update_sticker_focus();
         assert!(app.inline_video.is_none(), "left behind");
+    }
+
+    #[test]
+    fn tmux_is_asked_for_its_client_once_a_burst_of_resizes_settles() {
+        let mut app = test_app("tmux-settle");
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        app.images = Images::new(picker, unbounded_channel().0);
+        app.in_tmux = false;
+        app.on_terminal_event(Event::Resize(100, 40));
+        assert!(app.tmux_check_at.is_none(), "not in tmux");
+
+        app.in_tmux = true;
+        app.on_terminal_event(Event::Resize(100, 40));
+        let first = app.tmux_check_at.unwrap();
+        assert!(first > Instant::now(), "not on the resize itself");
+        std::thread::sleep(Duration::from_millis(2));
+        app.on_terminal_event(Event::Resize(101, 40));
+        assert!(app.tmux_check_at.unwrap() > first, "put off by the next");
+
+        // A terminal of the pane's size attaching resizes nothing, but its
+        // window says it has focus.
+        app.tmux_check_at = None;
+        app.on_terminal_event(Event::FocusGained);
+        assert!(app.tmux_check_at.is_some(), "asked on focus too");
+
+        // Its window maybe hidden: who still shows it is noted at once, as
+        // what's sent meanwhile reaches only them.
+        app.on_terminal_event(Event::FocusLost);
+        assert!(app.tmux_check_at.is_some_and(|at| at <= Instant::now()));
+    }
+
+    #[test]
+    fn a_video_sticker_out_of_sight_for_a_while_plays_again_once_back() {
+        let mut app = test_app("sticker-back");
+        app.focus = Focus::Messages;
+        video_sticker_message(&mut app);
+        app.update_sticker_focus();
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            !app.inline_video.as_ref().unwrap().seen,
+            "still downloading: nothing to play yet"
+        );
+
+        // Its bubble went a frame unseen, under the photo viewer, say.
+        assert!(app.inline_video.as_mut().unwrap().stop_unseen(), "kept");
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let inline = app.inline_video.as_mut().unwrap();
+        assert!(inline.seen, "its still is in sight again");
+        inline.resume();
+        assert!(!inline.resumes(), "started over, once");
+    }
+
+    #[test]
+    fn a_video_sticker_plays_only_while_someone_is_there() {
+        let mut app = test_app("sticker-away");
+        app.focus = Focus::Messages;
+        video_sticker_message(&mut app);
+        app.update_sticker_focus();
+        // Its download ends after the window lost focus: it isn't started.
+        app.terminal_focused = false;
+        app.on_tg(TgEvent::Downloaded {
+            file_id: 50,
+            path: Some("/nowhere/sticker.webm".into()),
+        });
+        assert!(app.inline_video.is_none(), "nobody to play to");
+
+        // Back, with the cursor still on it, it's made again.
+        app.terminal_focused = true;
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_some(), "the cursor's still on it");
+
+        // One on its way or playing when the window loses focus stops too.
+        app.terminal_focused = false;
+        app.update_sticker_focus();
+        assert!(app.inline_video.is_none(), "nobody to play to any more");
+    }
+
+    #[test]
+    fn a_video_sticker_that_cant_be_had_isnt_asked_for_again() {
+        let mut app = test_app("sticker-failed");
+        app.focus = Focus::Messages;
+        video_sticker_message(&mut app);
+        app.update_sticker_focus();
+        app.on_tg(TgEvent::Downloaded {
+            file_id: 50,
+            path: None,
+        });
+        let inline = app.inline_video.as_ref();
+        assert!(
+            inline.is_some_and(|i| i.is_sticker() && !i.started()),
+            "kept, showing its still, so it isn't made and downloaded again"
+        );
     }
 
     #[test]

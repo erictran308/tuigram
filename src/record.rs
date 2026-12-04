@@ -1,14 +1,16 @@
 //! Voice messages recorded in tuigram: what the microphone hears becomes
 //! Opus in an Ogg file, which Telegram takes as a voice note. Recording
-//! runs on a thread of its own, into a temporary file that is deleted once
-//! the message it was sent as is uploaded, or at once if it never is.
+//! runs on a thread of its own, into a file only you can read in the
+//! outbox, deleted once Telegram has the message it was sent as, or at once
+//! if it's dropped unsent. One Telegram refused stays for Enter to send
+//! again, until [`clean_stale`] finds it an hour old at a later start.
 
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
@@ -50,6 +52,9 @@ pub struct Recorder {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
+    /// The microphone is open: until then nothing's recorded, and opening
+    /// it can take seconds that `V` and Esc don't wait for.
+    opened: AtomicBool,
     /// Samples written to the file so far, for the length on screen.
     captured: AtomicU64,
     /// Why the thread ended early, if it did: a device gone, say.
@@ -69,7 +74,7 @@ pub struct Take {
 
 impl Take {
     /// The file, to keep: the [`Take`] then leaves it alone. The caller
-    /// deletes it once the message it was sent as is uploaded.
+    /// deletes it once Telegram has the message it was sent as.
     pub fn into_path(mut self) -> PathBuf {
         std::mem::take(&mut self.path)
     }
@@ -88,20 +93,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Recorder {
-    /// Starts recording to a temporary file. Fails, without recording, if
-    /// there's no microphone to use.
-    pub fn start() -> Result<Recorder> {
-        let path = temp_path();
-        let file = File::create(&path).context(lang::t("the file can't be made"))?;
+    /// Starts recording to a new file in `outbox`. Fails, without
+    /// recording, if there's no microphone to use.
+    pub fn start(outbox: &Path) -> Result<Recorder> {
+        let path = new_path(outbox);
+        crate::clipboard::private_folder(outbox).context(lang::t("the file can't be made"))?;
+        let file = crate::clipboard::new_file(&path).context(lang::t("the file can't be made"))?;
         let shared = Arc::new(Shared::default());
         let (ours, theirs) = (Arc::clone(&shared), Arc::clone(&shared));
         let temp = path.clone();
         let spawned = std::thread::Builder::new()
             .name("record".into())
             .spawn(move || {
-                let result = record(&ours, file, temp);
+                let result = record(&ours, file, temp.clone());
                 if let Err(e) = &result {
                     *lock(&theirs.failed) = Some(format!("{e:#}"));
+                    // Left to end on its own, nobody else deletes it.
+                    let _ = std::fs::remove_file(&temp);
                 }
                 result
             });
@@ -115,6 +123,16 @@ impl Recorder {
                 let _ = std::fs::remove_file(&path);
                 Err(e)
             }
+        }
+    }
+
+    /// A recorder that records nothing, for tests of what holds one.
+    #[cfg(test)]
+    pub fn idle() -> Recorder {
+        Recorder {
+            shared: Arc::default(),
+            thread: Some(std::thread::spawn(|| bail!("nothing was recorded"))),
+            path: PathBuf::new(),
         }
     }
 
@@ -132,6 +150,10 @@ impl Recorder {
     /// hear counts as nothing, and the file is deleted.
     pub fn stop(mut self) -> Result<Take> {
         self.shared.stop.store(true, Relaxed);
+        // Dropping it leaves the thread to end on its own.
+        if !self.shared.opened.load(Relaxed) {
+            bail!(lang::t("nothing was recorded"));
+        }
         let thread = self.thread.take().expect("a recorder stops once");
         let result = thread
             .join()
@@ -149,7 +171,11 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
-        if let Some(thread) = self.thread.take() {
+        // A thread still opening the microphone isn't waited for: its take,
+        // or its error, deletes the file when it ends.
+        if let Some(thread) = self.thread.take()
+            && self.shared.opened.load(Relaxed)
+        {
             let _ = thread.join();
         }
         if !self.path.as_os_str().is_empty() {
@@ -161,6 +187,12 @@ impl Drop for Recorder {
 /// Records until `shared` says stop, writing `file`, and sums the take up.
 fn record(shared: &Shared, file: File, path: PathBuf) -> Result<Take> {
     let mut source = source::open()?;
+    shared.opened.store(true, Relaxed);
+    // Stopped while it opened, which can't be cut short: closed at once, unread.
+    if shared.stop.load(Relaxed) {
+        drop(source);
+        bail!(lang::t("nothing was recorded"));
+    }
     let mut encoder = ::opus::Encoder::new(RATE, ::opus::Channels::Mono, ::opus::Application::Voip)
         .context(lang::t("the microphone can't be used"))?;
     let _ = encoder.set_bitrate(::opus::Bitrate::Bits(BITRATE));
@@ -175,7 +207,10 @@ fn record(shared: &Shared, file: File, path: PathBuf) -> Result<Take> {
     // The last packet waits, so the page that closes the stream can say so.
     let mut pending: Option<(Vec<u8>, u64)> = None;
     while !shared.stop.load(Relaxed) {
-        source.read(&mut pcm)?;
+        let mut patience = Patience::new(samples > 0, &shared.stop);
+        if !source.read(&mut pcm, &mut patience)? {
+            break;
+        }
         for &s in &pcm {
             peak = peak.max(s.unsigned_abs());
             window += 1;
@@ -189,11 +224,11 @@ fn record(shared: &Shared, file: File, path: PathBuf) -> Result<Take> {
         samples += pcm.len() as u64;
         shared.captured.store(samples, Relaxed);
         if let Some((last, end)) = pending.replace((packet, samples)) {
-            ogg.packet(&last, granule(end, preskip), false)?;
+            ogg.packet(&last, end, false)?;
         }
     }
     if let Some((last, end)) = pending.take() {
-        ogg.packet(&last, granule(end, preskip), true)?;
+        ogg.packet(&last, end, true)?;
     }
     let seconds = (samples - preskip.min(samples)) / u64::from(RATE);
     Ok(Take {
@@ -201,12 +236,6 @@ fn record(shared: &Shared, file: File, path: PathBuf) -> Result<Take> {
         duration: i32::try_from(seconds).unwrap_or(i32::MAX),
         waveform: waveform(&peaks),
     })
-}
-
-/// A page's granule position: samples up to the page's last packet,
-/// without the encoder's warm-up (RFC 7845).
-fn granule(samples: u64, preskip: u64) -> u64 {
-    samples.saturating_sub(preskip)
 }
 
 /// The peaks as Telegram's waveform field: 100 levels of 5 bits, packed
@@ -244,31 +273,67 @@ fn pack(levels: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Where a recording goes: the system's temporary directory.
-fn temp_path() -> PathBuf {
+/// The start of a recording's file name; the rest is the process and the
+/// time, then `.ogg`.
+const PREFIX: &str = "tuigram-voice-";
+
+/// Where a new recording goes: a name of its own in `outbox`.
+fn new_path(outbox: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("tuigram-voice-{}-{nanos}.ogg", std::process::id()))
+    outbox.join(format!("{PREFIX}{}-{nanos}.ogg", std::process::id()))
 }
 
-/// Deletes recordings a killed tuigram left in `dir`: sent ones go once
-/// their upload ends, and a `Take` dropped unsent deletes its own, so
-/// only a crash leaves any. Fresh ones are kept: they may be a live
-/// tuigram's, still recording.
-pub fn clean_stale(dir: &Path, now: SystemTime) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// `path` is a recording tuigram made in `outbox`: named as it names
+/// them, since the data folder can be set from a `.env` file, and so might
+/// not be tuigram's own.
+pub fn is_recording(path: &Path, outbox: &Path) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.strip_prefix(PREFIX)
+                .and_then(|n| n.strip_suffix(".ogg"))
+                .and_then(|n| n.split_once('-'))
+                .is_some_and(|(pid, nanos)| {
+                    [pid, nanos]
+                        .iter()
+                        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                })
+        });
+    // TDLib names a file by its real path, which the data folder's may not be.
+    named
+        && path.parent().is_some_and(|dir| {
+            dir == outbox
+                || matches!(
+                    (std::fs::canonicalize(dir), std::fs::canonicalize(outbox)),
+                    (Ok(dir), Ok(outbox)) if dir == outbox
+                )
+        })
+}
+
+/// Deletes recordings a killed tuigram left in `outbox`: sent ones go once
+/// Telegram has the message (`updateMessageSendSucceeded`), and a `Take`
+/// dropped unsent deletes its own, so only a crash or a send that failed
+/// leaves any. Fresh ones are kept:
+/// they may be a live tuigram's, still recording or sending, or a failed
+/// one's that Enter would send again; past [`KEEP`], that has no file.
+pub fn clean_stale(outbox: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(outbox) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("tuigram-voice-") {
+        if !is_recording(&entry.path(), outbox) {
             continue;
         }
+        // The entry itself, not what a link points to.
         let stale = entry
             .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > KEEP));
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > KEEP));
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -317,8 +382,9 @@ impl Ogg {
         Ok(())
     }
 
-    /// A sound packet on a page of its own; `granule` is samples up to it,
-    /// and `last` closes the stream.
+    /// A sound packet on a page of its own; `granule` is samples decoded up
+    /// to it, the encoder's warm-up included (RFC 7845), and `last` closes
+    /// the stream.
     fn packet(&mut self, packet: &[u8], granule: u64, last: bool) -> Result<()> {
         self.page(u8::from(last) << 2, granule, &[packet])
     }
@@ -391,10 +457,61 @@ fn crc(bytes: &[u8]) -> u32 {
     sum
 }
 
+/// How long a read waits for the microphone: a device can take seconds to
+/// start (a Bluetooth headset changing profiles), but one that has given
+/// sound and then gives none for [`STALLED`] is gone.
+const STARTING: Duration = Duration::from_secs(15);
+const STALLED: Duration = Duration::from_secs(3);
+
+/// A read waiting for the device, which the recording's stop ends at once:
+/// `V` and Esc wait for the thread.
+struct Patience<'a> {
+    since: Instant,
+    wait: Duration,
+    stop: &'a AtomicBool,
+}
+
+impl<'a> Patience<'a> {
+    fn new(heard_before: bool, stop: &'a AtomicBool) -> Self {
+        Self {
+            since: Instant::now(),
+            wait: if heard_before { STALLED } else { STARTING },
+            stop,
+        }
+    }
+
+    /// The device gave something.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
+    fn heard(&mut self) {
+        self.since = Instant::now();
+    }
+
+    /// The device has nothing yet: true to read again in a moment, false
+    /// once the recording stopped, Err once it gave nothing for too long.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
+    fn wait(&self) -> Result<bool> {
+        if self.stop.load(Relaxed) {
+            return Ok(false);
+        }
+        if self.since.elapsed() > self.wait {
+            bail!(lang::t("the microphone stopped"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(true)
+    }
+}
+
 /// Where the samples come from.
 trait Source {
-    /// Blocks until `buf` is full. Err: the device failed or went away.
-    fn read(&mut self, buf: &mut [i16]) -> Result<()>;
+    /// Fills `buf`: true once it's full, false if the recording stopped
+    /// first. Err: the device failed or went away.
+    fn read(&mut self, buf: &mut [i16], patience: &mut Patience) -> Result<bool>;
 }
 
 #[cfg(target_os = "linux")]
@@ -405,7 +522,7 @@ mod source {
 
     use anyhow::{Result, bail};
 
-    use super::{RATE, Source};
+    use super::{Patience, RATE, Source};
     use crate::lang;
 
     /// ALSA's `snd_pcm_t`, only ever behind a pointer.
@@ -413,6 +530,9 @@ mod source {
 
     /// Capture, where playback (sound.rs) is 0.
     const CAPTURE: c_int = 1;
+    /// Reads return at once with nothing heard, rather than wait: a device
+    /// that stops delivering would hold the thread `V` and Esc wait for.
+    const NONBLOCK: c_int = 1;
     #[cfg(target_endian = "little")]
     const S16: c_int = 2;
     #[cfg(target_endian = "big")]
@@ -469,9 +589,8 @@ mod source {
     }
 
     fn load() -> Option<Alsa> {
-        // SAFETY: the names are NUL-terminated and each symbol is given its
-        // C signature. The library is never closed, so the functions stay
-        // loaded.
+        // SAFETY: the names are NUL-terminated, each symbol has its C
+        // signature, and the library is never closed.
         unsafe {
             let lib = libc::dlopen(
                 c"libasound.so.2".as_ptr(),
@@ -509,9 +628,16 @@ mod source {
 
     pub fn open() -> Result<Box<dyn Source>> {
         let alsa = alsa()?;
+        // ALSA's PulseAudio and JACK plugins print over the screen, opening
+        // the device and setting it up alike.
+        let pcm = crate::sound::quietly(|| open_with(alsa))?;
+        Ok(Box::new(Mic { alsa, pcm }))
+    }
+
+    fn open_with(alsa: &Alsa) -> Result<*mut Pcm> {
         let mut pcm = null_mut();
         // SAFETY: `pcm` is written by ALSA; "default" is NUL-terminated.
-        let e = unsafe { (alsa.open)(&mut pcm, c"default".as_ptr(), CAPTURE, 0) };
+        let e = unsafe { (alsa.open)(&mut pcm, c"default".as_ptr(), CAPTURE, NONBLOCK) };
         if e < 0 {
             bail!(
                 "{}: {}",
@@ -531,7 +657,7 @@ mod source {
                 message(alsa, e)
             );
         }
-        Ok(Box::new(Mic { alsa, pcm }))
+        Ok(pcm)
     }
 
     fn message(alsa: &Alsa, e: c_int) -> String {
@@ -547,7 +673,7 @@ mod source {
     }
 
     impl Source for Mic {
-        fn read(&mut self, buf: &mut [i16]) -> Result<()> {
+        fn read(&mut self, buf: &mut [i16], patience: &mut Patience) -> Result<bool> {
             let mut filled = 0;
             while filled < buf.len() {
                 // SAFETY: `pcm` is open and `buf`'s tail is written: one
@@ -559,9 +685,14 @@ mod source {
                         (buf.len() - filled) as c_ulong,
                     )
                 };
+                if n == 0 || n == -c_long::from(libc::EAGAIN) {
+                    if !patience.wait()? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 if n < 0 {
-                    // Most often an overrun: what's heard in the meantime
-                    // is lost, and reading goes on.
+                    // Mostly an overrun: what was heard meanwhile is lost.
                     // SAFETY: `pcm` is open.
                     let e = unsafe { (self.alsa.recover)(self.pcm, n as c_int, 1) };
                     if e < 0 {
@@ -573,14 +704,10 @@ mod source {
                     }
                     continue;
                 }
-                if n == 0 {
-                    // Not expected of a blocking read, but no busy loop.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
-                }
                 filled += n as usize;
+                patience.heard();
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -596,17 +723,13 @@ mod source {
 mod source {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, anyhow, bail};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+    use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
-    use super::{RATE, Resampler, Source};
+    use super::{Patience, RATE, Resampler, Source};
     use crate::lang;
-
-    /// How long a read waits for the device before giving up on it.
-    const STALLED: Duration = Duration::from_secs(3);
 
     /// What the device hears, shared with its callback: mono samples at
     /// its own rate, and why it failed if it did.
@@ -620,8 +743,6 @@ mod source {
         /// Captures while it's kept.
         _stream: cpal::Stream,
         heard: Arc<Mutex<Heard>>,
-        /// The device's rate, resampled from.
-        rate: u32,
         resampler: Resampler,
         scratch: Vec<i16>,
     }
@@ -656,23 +777,25 @@ mod source {
         Ok(Box::new(Mic {
             _stream: stream,
             heard,
-            rate: config.sample_rate,
             resampler: Resampler::new(config.sample_rate, RATE),
             scratch: Vec::new(),
         }))
     }
 
-    fn stream<T: SizedSample + FromSample<f32>>(
+    fn stream<T: SizedSample>(
         device: &cpal::Device,
         config: &StreamConfig,
         heard: &Arc<Mutex<Heard>>,
-    ) -> Result<cpal::Stream> {
+    ) -> Result<cpal::Stream>
+    where
+        f32: FromSample<T>,
+    {
         let channels = usize::from(config.channels).max(1);
         let fill = Arc::clone(heard);
         let failed = Arc::clone(heard);
         device
             .build_input_stream(
-                config,
+                *config,
                 move |data: &[T], _: &cpal::InputCallbackInfo| {
                     let mut heard = lock(&fill);
                     for frame in data.chunks(channels) {
@@ -689,9 +812,8 @@ mod source {
     }
 
     impl Source for Mic {
-        fn read(&mut self, buf: &mut [i16]) -> Result<()> {
+        fn read(&mut self, buf: &mut [i16], patience: &mut Patience) -> Result<bool> {
             let mut filled = 0;
-            let began = Instant::now();
             while filled < buf.len() {
                 {
                     let mut heard = lock(&self.heard);
@@ -709,14 +831,14 @@ mod source {
                 buf[filled..filled + take].copy_from_slice(&self.scratch[..take]);
                 self.scratch.drain(..take);
                 filled += take;
-                if filled < buf.len() {
-                    if began.elapsed() > STALLED {
-                        bail!(lang::t("the microphone stopped"));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
+                if take > 0 {
+                    patience.heard();
+                }
+                if filled < buf.len() && !patience.wait()? {
+                    return Ok(false);
                 }
             }
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -780,6 +902,25 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_and_v_never_wait_for_a_microphone_still_opening() {
+        // An audio server that doesn't answer keeps the device opening.
+        let opening = || Recorder {
+            shared: Arc::default(),
+            thread: Some(std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                bail!("opened too late")
+            })),
+            path: PathBuf::new(),
+        };
+        let at = std::time::Instant::now();
+        drop(opening());
+        assert!(at.elapsed() < Duration::from_secs(1), "Esc waited");
+        let at = std::time::Instant::now();
+        assert!(opening().stop().is_err(), "nothing was recorded");
+        assert!(at.elapsed() < Duration::from_secs(1), "V waited");
+    }
 
     #[test]
     fn ogg_crc_matches_the_known_value() {
@@ -851,9 +992,8 @@ mod tests {
 
     #[test]
     fn a_recording_written_is_one_voice_rs_reads() {
-        // A recording of a sine, made without a microphone: the Ogg writer
-        // and the Opus encoding as record() does them, read back by the
-        // player.
+        // A sine through record()'s Ogg writer and Opus encoding, read back
+        // by the player.
         let mut encoder =
             ::opus::Encoder::new(RATE, ::opus::Channels::Mono, ::opus::Application::Voip).unwrap();
         let preskip = encoder.get_lookahead().unwrap_or(0).max(0) as u64;
@@ -874,11 +1014,11 @@ mod tests {
             let packet = encoder.encode_vec(&pcm, 4000).unwrap();
             samples += FRAME as u64;
             if let Some((last, end)) = pending.replace((packet, samples)) {
-                ogg.packet(&last, granule(end, preskip), false).unwrap();
+                ogg.packet(&last, end, false).unwrap();
             }
         }
         let (last, end) = pending.take().unwrap();
-        ogg.packet(&last, granule(end, preskip), true).unwrap();
+        ogg.packet(&last, end, true).unwrap();
         drop(ogg);
 
         let file = File::open(&path).unwrap();
@@ -889,13 +1029,10 @@ mod tests {
             heard.extend_from_slice(&out);
         }
         std::fs::remove_file(&path).unwrap();
-        // The second of sound, give or take the warm-up.
+        // The second of sound, less the warm-up a player skips: a page's
+        // granule counts it in (RFC 7845), or the end is cut short too.
         let expect = 50 * FRAME - preskip as usize;
-        assert!(
-            heard.len().abs_diff(expect) <= FRAME,
-            "{} vs {expect}",
-            heard.len()
-        );
+        assert_eq!(heard.len(), expect);
         // And it is the sine, not silence.
         assert!(heard.iter().any(|&s| s.unsigned_abs() > 4000));
     }
@@ -918,25 +1055,51 @@ mod tests {
     }
 
     #[test]
+    fn a_device_has_longer_to_start_than_to_go_quiet_and_a_stop_ends_the_wait() {
+        let stop = AtomicBool::new(false);
+        let quiet_for = STALLED + Duration::from_secs(1);
+        let mut starting = Patience::new(false, &stop);
+        starting.since -= quiet_for;
+        assert!(starting.wait().unwrap(), "still starting: read again");
+        let mut going = Patience::new(true, &stop);
+        going.since -= quiet_for;
+        assert!(going.wait().is_err(), "it gave sound, then none");
+        going.heard();
+        assert!(going.wait().unwrap(), "it gave some again");
+
+        stop.store(true, Relaxed);
+        starting.since -= STARTING;
+        assert!(!starting.wait().unwrap(), "stopped: no error, no waiting");
+    }
+
+    #[test]
     fn stale_recordings_are_removed_but_fresh_ones_kept() {
         let dir =
             std::env::temp_dir().join(format!("tuigram-record-test-{}-stale", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let old = dir.join("tuigram-voice-1-2.ogg");
         let other = dir.join("other.ogg");
-        std::fs::write(&old, b"x").unwrap();
-        std::fs::write(&other, b"x").unwrap();
+        let lookalike = dir.join("tuigram-voice-notes.ogg");
+        for file in [&old, &other, &lookalike] {
+            std::fs::write(file, b"x").unwrap();
+        }
         let now = SystemTime::now();
         // An hour ago is stale.
-        File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(now - KEEP - Duration::from_secs(60))
-            .unwrap();
+        for file in [&old, &lookalike] {
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(now - KEEP - Duration::from_secs(60))
+                .unwrap();
+        }
         clean_stale(&dir, now);
         assert!(!old.exists(), "an hour-old recording is removed");
         assert!(other.exists(), "other files are left alone");
+        assert!(
+            lookalike.exists(),
+            "named otherwise than tuigram names them"
+        );
         let fresh = dir.join("tuigram-voice-3-4.ogg");
         std::fs::write(&fresh, b"x").unwrap();
         clean_stale(&dir, now);
@@ -945,8 +1108,35 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_is_a_file_only_you_can_read_in_the_outbox() {
+        let outbox =
+            std::env::temp_dir().join(format!("tuigram-record-test-{}-outbox", std::process::id()));
+        let path = new_path(&outbox);
+        assert!(is_recording(&path, &outbox), "{path:?}");
+        assert!(
+            !is_recording(&path, &std::env::temp_dir()),
+            "only in the outbox"
+        );
+        assert!(!is_recording(&outbox.join("pasted-1.png"), &outbox));
+        crate::clipboard::private_folder(&outbox).unwrap();
+        drop(crate::clipboard::new_file(&path).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&outbox), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
+        assert!(
+            crate::clipboard::new_file(&path).is_err(),
+            "never one that's there already"
+        );
+        std::fs::remove_dir_all(&outbox).unwrap();
+    }
+
+    #[test]
     fn a_take_deletes_its_file_unless_taken() {
-        let path = temp_path();
+        let path = new_path(&std::env::temp_dir());
         std::fs::write(&path, b"x").unwrap();
         {
             let take = Take {

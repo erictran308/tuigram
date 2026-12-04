@@ -141,12 +141,6 @@ pub enum TgEvent {
         file_id: i32,
         path: Option<String>,
     },
-    /// A voice message recorded here is on its way: `file_id` uploads the
-    /// temporary file `temp`, to be deleted once the upload ends.
-    VoiceUpload {
-        file_id: i32,
-        temp: PathBuf,
-    },
     /// Whom Telegram found for a search in the `s` picker: contacts by
     /// user id, and public chats. Failures find nothing.
     ChatsFound {
@@ -1421,10 +1415,10 @@ impl Tg {
     }
 
     /// Sends a recorded voice message: Opus in an Ogg file at `temp`, with
-    /// its length and the waveform the bubble will draw. The temporary
-    /// file is deleted once its upload ends ([`TgEvent::VoiceUpload`] and
-    /// the app's updateFile handling see to it), or at once if the message
-    /// is refused.
+    /// its length and the waveform the bubble will draw. The file is
+    /// deleted once Telegram has the message (the app's
+    /// `updateMessageSendSucceeded` handling sees to it), or at once if the
+    /// message is refused.
     pub fn send_voice(
         &self,
         chat_id: i64,
@@ -1456,19 +1450,9 @@ impl Tg {
                 client_id,
             )
             .await;
-            match result {
-                Ok(enums::Message::Message(m)) => {
-                    if let enums::MessageContent::MessageVoiceNote(voice) = m.content {
-                        let _ = tx.send(TgEvent::VoiceUpload {
-                            file_id: voice.voice_note.voice.id,
-                            temp,
-                        });
-                    }
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&temp);
-                    let _ = tx.send(TgEvent::Error(e.message));
-                }
+            if let Err(e) = result {
+                let _ = std::fs::remove_file(&temp);
+                let _ = tx.send(TgEvent::Error(e.message));
             }
         });
     }

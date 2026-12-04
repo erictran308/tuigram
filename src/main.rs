@@ -120,9 +120,9 @@ async fn main() -> Result<()> {
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     // The protocol found, for the tmux client-attached hook that re-runs
     // tuigram when it started detached and no terminal answered the query.
-    let _ = std::fs::write(
-        data_dir.join("terminal-protocol"),
-        format!("{:?}", picker.protocol_type()),
+    let _ = config::write_whole(
+        &data_dir.join("terminal-protocol"),
+        format!("{:?}", picker.protocol_type()).as_bytes(),
     );
     // Pasted text arrives as one event instead of keystrokes, so a pasted line
     // break can't send a half-written message.

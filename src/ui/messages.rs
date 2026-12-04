@@ -147,9 +147,11 @@ pub(super) struct PhotoSlot {
     pub cols: u16,
     pub rows: u16,
     pub photo: Preview,
-    /// The message it's in; a video message's plays here. 0 on a link
-    /// preview's picture, which no player draws over.
+    /// The message it's in, whose video message or video sticker plays
+    /// here; 0 on a link preview's picture, which no player draws over.
     pub id: i64,
+    /// Cut to a circle: a video message's still.
+    pub round: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,6 +337,10 @@ pub fn draw(
     let photos = std::mem::take(&mut laid.photos);
     let visible = laid.lines(first, rows, block_gaps, colors);
     open.scroll = anchor;
+    // Whatever moved the cursor off it, the wheel's view is left behind.
+    if open.wheeled != open.selected {
+        open.wheeled = None;
+    }
     // The wheel scrolls by this layout ([`OpenChat::scroll_lines`]).
     open.layout = Some(LineLayout {
         spans: placed.iter().map(|p| (p.id, p.start, p.end)).collect(),
@@ -536,12 +542,8 @@ pub(super) fn draw_photos(
             .filter(|i| i.message_id == slot.id && i.started())
             .filter(|_| skip == 0)
         {
-            // The picture is drawn whole from its first placeholder cell, and
-            // the terminal doesn't clip it to the pane: sized to the slot, it
-            // reaches past the pane's bottom whenever the bubble puts the
-            // photo below the pane's first row — over the border and the
-            // status line. So it takes the rows the pane really shows, both
-            // ways, which keeps a note round.
+            // Kitty draws the picture whole from its first cell, unclipped:
+            // only the rows the pane shows keep it off the border below.
             let (cols, rows) = picture_cells(slot.cols, slot.rows, shown);
             player.placement = Some((cols, rows));
             let rect = Rect {
@@ -562,7 +564,22 @@ pub(super) fn draw_photos(
             }
             continue;
         }
-        images.want(&slot.photo, slot.cols, slot.rows, slot.id != 0);
+        // A video sticker stopped while out of sight plays once it's back.
+        if let Some(sticker) = inline
+            .as_mut()
+            .filter(|i| i.message_id == slot.id && i.resumes() && skip == 0)
+        {
+            sticker.seen = true;
+        }
+        // A video message cut at the top shows its still but plays on, heard.
+        if let Some(player) = inline
+            .as_mut()
+            .filter(|i| i.message_id == slot.id && i.started() && !i.is_sticker())
+        {
+            player.seen = true;
+            player.area = None;
+        }
+        images.want(&slot.photo, slot.cols, slot.rows, slot.round);
         // Sixel and iTerm2 images are painted from one cell outside the
         // popup, and a later repaint would cover the popup's text, which
         // isn't sent again. So under a popup they wait until it closes.
@@ -571,11 +588,11 @@ pub(super) fn draw_photos(
         }
         let position = SignedPosition::from((slot.x as i16, y as i16));
         if images.draw(frame, area, position, |i| {
-            i.get(&slot.photo, slot.cols, slot.rows, slot.id != 0)
+            i.get(&slot.photo, slot.cols, slot.rows, slot.round)
         }) {
             continue;
         }
-        let label = if images.is_broken(&slot.photo) {
+        let label = if images.unavailable(&slot.photo, slot.cols, slot.rows, slot.round) {
             lang::t("Preview unavailable")
         } else {
             lang::t("Loading…")
@@ -686,6 +703,7 @@ fn scroll_top(
         // Part way down a bubble taller than the pane under the cursor:
         // only a wheel turn leaves the view there ([`OpenChat::scroll_lines`]).
         let through = open.selected == Some(sel.id)
+            && open.wheeled == Some(sel.id)
             && sel.end - sel.start > height
             && open
                 .scroll
@@ -962,7 +980,8 @@ fn measure<'a>(
                 cols,
                 rows,
                 photo: photo.clone(),
-                id: if msg.video.is_some() { m.id } else { 0 },
+                id: m.id,
+                round: msg.video.is_some(),
             });
         }
         // A link preview's picture sits after its bar, under the text.
@@ -979,6 +998,7 @@ fn measure<'a>(
                 rows,
                 photo: photo.clone(),
                 id: 0,
+                round: false,
             });
         }
         let end = bubble_start + m.service.as_ref().map_or(m.bubble.height(), Vec::len);
@@ -2126,6 +2146,66 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui_image::picker::Picker;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_video_message_scrolled_partly_off_the_top_plays_on_behind_its_still() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, mut msg) = crate::messages::tests::page([1]).remove(0);
+        let photo = Preview {
+            file_id: 51,
+            width: 240,
+            height: 240,
+            thumbnail: None,
+            sticker: false,
+        };
+        msg.preview = Some(photo.clone());
+        msg.video = Some(crate::video::Note {
+            file_id: 50,
+            size: 1000,
+            duration: 5,
+            length: 240,
+        });
+        let colors = Colors::default();
+        // A pepper-play that quits at once still makes a player that started.
+        let play = Some(std::path::PathBuf::from("/bin/sh"));
+        let mut inline = crate::video::Inline::of(1, 1, &msg, tx, false, play, &colors);
+        let player = inline.as_mut().unwrap();
+        player.downloaded("/nowhere/note.mp4".into()).unwrap();
+        assert!(player.started());
+        player.area = Some(Rect::new(1, 0, 10, 5));
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        let mut images = Images::new(picker, tokio::sync::mpsc::unbounded_channel().0);
+        let slot = PhotoSlot {
+            line: 0,
+            x: 1,
+            cols: 10,
+            rows: 5,
+            photo,
+            id: 1,
+            round: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|f| {
+                let slots = [slot];
+                draw_photos(
+                    f,
+                    f.area(),
+                    &slots,
+                    2,
+                    &mut images,
+                    &mut inline,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let player = inline.as_ref().unwrap();
+        assert!(player.seen, "its top two rows are gone, not all of it");
+        assert!(player.area.is_none(), "nothing for Pepper's box to cover");
+    }
 
     use super::*;
     use crate::images::Key;
@@ -3965,6 +4045,31 @@ mod tests {
         let rows = render(&mut open, true);
         assert_eq!(top_of(&open), 0);
         assert!(rows.iter().any(|r| r.contains("line 0")));
+    }
+
+    #[test]
+    fn k_onto_a_tall_message_shows_it_from_its_top_wherever_the_view_was() {
+        let mut open = OpenChat::new(42);
+        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        open.messages.insert(0, msg(false, 1_790_000_000, &text));
+        open.messages.insert(1, msg(false, 1_790_000_001, "after"));
+        // The cursor under it, the view at the bottom: its top is part way
+        // down the tall one, which the anchor the frame writes says.
+        open.selected = Some(1);
+        render(&mut open, true);
+        let anchor = open.scroll.unwrap();
+        assert!(anchor.msg_id == 0 && anchor.offset > 0);
+        open.move_cursor(-1);
+        let rows = render(&mut open, true);
+        assert_eq!(top_of(&open), 0, "from its top: {rows:#?}");
+
+        // Left there by the wheel, a key's move shows its top too.
+        open.scroll_lines(3);
+        render(&mut open, true);
+        assert_eq!(top_of(&open), 3);
+        open.move_cursor(-1);
+        render(&mut open, true);
+        assert_eq!(top_of(&open), 0, "k on the oldest");
     }
     fn voice_message(outgoing: bool, caption: &str) -> Msg {
         Msg {

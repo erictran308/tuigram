@@ -7,7 +7,7 @@
 //! came with the message (or chat) stands in.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -72,34 +72,111 @@ fn sized(side: u32) -> image::Limits {
     limits
 }
 
+/// How a message photo's file is asked for.
+#[derive(Debug, PartialEq)]
+enum Ask {
+    /// The first time: a failure is said in the status bar.
+    Reported,
+    /// Again, after a failure that was said already.
+    Quiet,
+}
+
+/// Whether to ask TDLib for a photo's file now, in `state`: not while it
+/// downloads or is broken. One that failed is asked again once its cooldown
+/// passed, as TDLib reports it no more otherwise.
+fn download_to_ask(state: Option<&FileState>) -> Option<Ask> {
+    match state {
+        None => Some(Ask::Reported),
+        Some(FileState::Failed(at)) if at.elapsed() >= RETRY_AFTER => Some(Ask::Quiet),
+        _ => None,
+    }
+}
+
 /// Stickers are 512px a side; this leaves room to spare.
 const STICKER_SIDE: u32 = 1024;
 
 /// A sticker's image: the WebP itself, or a video sticker's (WebM) first
 /// frame, taken by ffmpeg — the image library doesn't read video.
 fn open_sticker(path: &str) -> image::ImageResult<image::DynamicImage> {
-    match open_within(path, sized(STICKER_SIDE)) {
-        Ok(image) => Ok(image),
-        Err(error) => match webm_still(path) {
-            Ok(image) => Ok(image),
-            Err(_) => Err(error),
-        },
+    or_still(open_within(path, sized(STICKER_SIDE)), || webm_still(path))
+}
+
+/// What the image library `opened`, or for a kind it doesn't read (a WebM)
+/// the `still` ffmpeg takes, whose word then says why not. Anything else
+/// keeps its own error: ffmpeg could only fail on it too.
+fn or_still(
+    opened: image::ImageResult<image::DynamicImage>,
+    still: impl FnOnce() -> image::ImageResult<image::DynamicImage>,
+) -> image::ImageResult<image::DynamicImage> {
+    match opened {
+        Err(image::ImageError::Unsupported(_)) => still(),
+        opened => opened,
     }
 }
 
 /// The first frame of the WebM at `path`: ffmpeg writes it as a PNG on its
-/// stdout, read as strictly as a video message's (crate::video).
+/// stdout, read as strictly as a video message's (crate::video), and
+/// decoded within a sticker's caps.
 fn webm_still(path: &str) -> image::ImageResult<image::DynamicImage> {
-    let output = std::process::Command::new("ffmpeg")
-        .args(crate::video::ffmpeg_still_args(std::path::Path::new(path)))
-        .output()
-        .map_err(image::ImageError::IoError)?;
-    if !output.status.success() {
-        return Err(image::ImageError::IoError(std::io::Error::other(
-            "ffmpeg couldn't take a frame",
-        )));
+    let no_frame = |kind| {
+        image::ImageError::IoError(std::io::Error::new(kind, "ffmpeg couldn't take a frame"))
+    };
+    // Looked for once: without it now, there's none this run.
+    let ffmpeg = crate::video::ffmpeg().ok_or_else(|| no_frame(std::io::ErrorKind::Unsupported))?;
+    let mut command = std::process::Command::new("ffmpeg");
+    command
+        .args(crate::video::ffmpeg_still_args(
+            std::path::Path::new(path),
+            ffmpeg.libvpx,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (status, stdout) =
+        run_within(command, STILL_TIMEOUT).map_err(image::ImageError::IoError)?;
+    // Failing, crashing, or killed (out of memory, or time): a file that
+    // did it once would do it again.
+    if !status.is_some_and(|status| status.success()) {
+        return Err(no_frame(std::io::ErrorKind::InvalidData));
     }
-    decode_bytes(&output.stdout)
+    decode_bytes_within(&stdout, sized(STICKER_SIDE))
+}
+
+/// How long ffmpeg gets to take a sticker's still, a fraction of a second's
+/// work: a file that keeps it busy longer isn't let to hold a process.
+const STILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `command` with its stdout read, and kills it if it's still going
+/// after `limit`: its status then is `None`.
+fn run_within(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<(Option<std::process::ExitStatus>, Vec<u8>)> {
+    use std::io::Read;
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    // Read meanwhile, or a full pipe would stop it.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("reading it panicked")))?;
+    Ok((status, out))
 }
 
 /// Like `image::open`, within [`limits`]. The format comes from the file's
@@ -209,14 +286,11 @@ type Dropped = Arc<Mutex<Vec<u32>>>;
 
 /// An image sent with kitty's protocol: the number the terminal knows it by
 /// and the bytes it takes there. Dropping it, wherever that happens, adds
-/// its number to those the terminal is told to delete. `code` is the code
-/// that sends it, kept so a terminal that took the pane over can be sent it
-/// again: ratatui-image makes the code only on an image's first drawing.
+/// its number to those the terminal is told to delete.
 struct KittyImage {
     id: u32,
     bytes: usize,
     dropped: Dropped,
-    code: Option<String>,
 }
 
 impl Drop for KittyImage {
@@ -237,11 +311,6 @@ struct Encoded {
 impl Encoded {
     fn kitty_bytes(&self) -> usize {
         self.kitty.as_ref().map_or(0, |k| k.bytes)
-    }
-
-    /// The code sending the image, kept since it was first made.
-    fn kitty_code(&self) -> Option<&str> {
-        self.kitty.as_ref().and_then(|k| k.code.as_deref())
     }
 }
 
@@ -270,12 +339,7 @@ fn encode(
     let image = Kitty::new(image, size, id, picker.tmux_detected(), compress)?;
     Ok(Encoded {
         image: SlicedProtocol::Kitty(image),
-        kitty: Some(KittyImage {
-            id,
-            bytes,
-            dropped,
-            code: None,
-        }),
+        kitty: Some(KittyImage { id, bytes, dropped }),
     })
 }
 
@@ -338,16 +402,24 @@ pub fn contained<T>(decode: impl FnOnce() -> Result<T>) -> Result<T> {
 /// An image still building after this long counts as failed.
 const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A failed download or decode is tried again after this long, while the
-/// image is still on screen: downloads fail transiently (the network, a proxy
+/// A failed download is tried again after this long, while the image is
+/// still on screen: downloads fail transiently (the network, a proxy
 /// change), and TDLib won't be asked again on its own, so without a retry a
-/// chat photo that failed once stayed a colored square forever.
+/// chat photo that failed once stayed a colored square forever. A file
+/// that didn't decode is broken for good: it would fail the same way.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Like `image::load_from_memory`, within [`limits`].
 fn decode_bytes(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    decode_bytes_within(data, limits())
+}
+
+fn decode_bytes_within(
+    data: &[u8],
+    limits: image::Limits,
+) -> image::ImageResult<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-    reader.limits(limits());
+    reader.limits(limits);
     reader.decode()
 }
 
@@ -392,11 +464,66 @@ pub struct ImageEvent {
     result: Result<(Encoded, (u32, u32))>,
 }
 
+/// What a failed build says about its file.
+enum Failure {
+    /// Its bytes don't decode: they never will.
+    File,
+    /// It decoded, but couldn't be drawn at the size asked: others still can.
+    Size,
+    /// It couldn't be read for now (too many files or processes open), or
+    /// it's gone from disk since it was downloaded: another time may go better.
+    Later,
+}
+
+/// A read that may go better another time: the file gone (TDLib fetches it
+/// again), or too many files or processes open.
+fn for_now(io: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, NotFound, TimedOut, WouldBlock};
+    #[cfg(unix)]
+    let too_many_open = matches!(io.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(not(unix))]
+    let too_many_open = false;
+    too_many_open || matches!(io.kind(), NotFound | Interrupted | TimedOut | WouldBlock)
+}
+
+/// Marks an encode that failed at one size, apart from the file not decoding.
+#[derive(Debug)]
+struct AtThisSize;
+
+impl std::fmt::Display for AtThisSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("it can't be drawn at this size")
+    }
+}
+
+impl Failure {
+    fn of(error: &anyhow::Error) -> Self {
+        let passing = |e: &(dyn std::error::Error + 'static)| {
+            let io = e
+                .downcast_ref::<std::io::Error>()
+                .or(match e.downcast_ref() {
+                    Some(image::ImageError::IoError(io)) => Some(io),
+                    _ => None,
+                });
+            io.is_some_and(for_now)
+        };
+        if error.downcast_ref::<AtThisSize>().is_some() {
+            Self::Size
+        } else if error.chain().any(passing) {
+            Self::Later
+        } else {
+            Self::File
+        }
+    }
+}
+
 enum FileState {
     Downloading,
     Ready(String),
-    /// When it failed: retried after [`RETRY_AFTER`].
+    /// The download failed, when: retried after [`RETRY_AFTER`].
     Failed(std::time::Instant),
+    /// Downloaded, but it doesn't decode: never retried.
+    Broken,
 }
 
 /// An encoded chat photo.
@@ -472,8 +599,8 @@ pub struct Images {
     /// in, and when. One of an older generation keeps its place until it's
     /// done: its thread still decodes, taking as much memory.
     building: HashMap<(u64, Key), std::time::Instant>,
-    /// Keys that failed to decode, and when: retried after [`RETRY_AFTER`].
-    failed: HashMap<Key, std::time::Instant>,
+    /// Keys that failed to decode; never retried.
+    failed: HashSet<Key>,
     files: HashMap<i32, FileState>,
     /// Where TDLib keeps its database and downloads: see
     /// [`from_this_computer`]. None known, no file is.
@@ -500,9 +627,6 @@ pub struct Images {
     /// doesn't revisit the cell when the image arrives after the frame,
     /// so they're sent before that frame (see [`Images::prime_transmits`]).
     untransmitted: Vec<Key>,
-    /// The codes of kitty images to be sent again, to a terminal that took
-    /// the pane over: see [`Images::retransmit`].
-    resend: Vec<String>,
 }
 
 impl Images {
@@ -518,7 +642,7 @@ impl Images {
             avatars: HashMap::new(),
             avatar_clock: 0,
             building: HashMap::new(),
-            failed: HashMap::new(),
+            failed: HashSet::new(),
             files: HashMap::new(),
             tdlib_dirs: Arc::new([]),
             pixels: HashMap::new(),
@@ -529,7 +653,6 @@ impl Images {
             kitty_budget: KITTY_BUDGET,
             transmits: Vec::new(),
             untransmitted: Vec::new(),
-            resend: Vec::new(),
         }
     }
 
@@ -598,6 +721,9 @@ impl Images {
         self.picker = picker;
         self.generation += 1;
         self.drop_all();
+        // What failed at the old pixels, or ran out of time, may do at the
+        // new ones; a broken file stays broken in `files`.
+        self.failed.clear();
         true
     }
 
@@ -651,7 +777,33 @@ impl Images {
 
     /// True when the photo can't be shown: its download or decode failed.
     pub fn is_broken(&self, photo: &Preview) -> bool {
-        matches!(self.files.get(&photo.file_id), Some(FileState::Failed(_)))
+        matches!(
+            self.files.get(&photo.file_id),
+            Some(FileState::Failed(_) | FileState::Broken)
+        )
+    }
+
+    /// `photo` can't be shown at this size: its file is broken, or making
+    /// the picture this size failed, which isn't tried again.
+    pub fn unavailable(&self, photo: &Preview, cols: u16, rows: u16, round: bool) -> bool {
+        let key = Key {
+            file_id: photo.file_id,
+            cols,
+            rows,
+            thumbnail: false,
+            avatar: false,
+            round,
+        };
+        self.is_broken(photo) || self.failed.contains(&key)
+    }
+
+    /// The sizes, in cells, the frame asked for pictures at.
+    #[cfg(test)]
+    pub fn wanted_sizes(&self) -> Vec<(u16, u16)> {
+        self.wanted
+            .iter()
+            .map(|(_, cols, rows, _)| (*cols, *rows))
+            .collect()
     }
 
     /// Called while drawing, for each photo on screen. `round` cuts it to a
@@ -736,13 +888,14 @@ impl Images {
                         (false, false) => Ok(open_photo(&path, &tdlib_dirs)?),
                     });
                 }
-                Some(FileState::Downloading) => {}
-                Some(FileState::Failed(at)) if at.elapsed() < RETRY_AFTER => {}
-                // A download that failed (or one past its cooldown) is asked
-                // for again: TDLib reports it no more otherwise.
-                Some(FileState::Failed(_)) | None => {
-                    self.files.insert(photo.file_id, FileState::Downloading);
-                    tg.download(photo.file_id);
+                state => {
+                    if let Some(ask) = download_to_ask(state) {
+                        self.files.insert(photo.file_id, FileState::Downloading);
+                        match ask {
+                            Ask::Reported => tg.download(photo.file_id),
+                            Ask::Quiet => tg.download_quiet(photo.file_id),
+                        }
+                    }
                 }
             }
             if let Some(data) = photo.thumbnail {
@@ -837,6 +990,10 @@ impl Images {
         if event.generation != self.generation {
             return;
         }
+        // One that took too long to count may still finish: it builds.
+        if event.result.is_ok() {
+            self.failed.remove(&event.key);
+        }
         match event.result {
             Ok((image, _)) if event.key.avatar => self.add_avatar(event.key, image),
             Ok((image, pixels)) => {
@@ -845,15 +1002,25 @@ impl Images {
                 }
                 self.add_ready(event.key, image);
             }
-            Err(_) => {
-                self.failed.insert(event.key, std::time::Instant::now());
-                if !event.key.thumbnail {
-                    self.files.insert(
-                        event.key.file_id,
-                        FileState::Failed(std::time::Instant::now()),
-                    );
-                }
+            // A thumbnail's bytes are in memory: only its decode can fail.
+            Err(_) if event.key.thumbnail => {
+                self.failed.insert(event.key);
             }
+            Err(e) => match Failure::of(&e) {
+                Failure::Size => {
+                    self.failed.insert(event.key);
+                }
+                // TDLib's file is asked for again later, as after a failed
+                // download; an attachment's (numbered below 0) isn't TDLib's.
+                Failure::Later if event.key.file_id > 0 => {
+                    let at = std::time::Instant::now();
+                    self.files.insert(event.key.file_id, FileState::Failed(at));
+                }
+                Failure::File | Failure::Later => {
+                    self.failed.insert(event.key);
+                    self.files.insert(event.key.file_id, FileState::Broken);
+                }
+            },
         }
     }
 
@@ -940,28 +1107,17 @@ impl Images {
         self.ready.clear();
     }
 
-    /// The terminal the pane is attached to changed (a tmux client took it
-    /// over): kitty's protocol keeps the images only in the terminal they
-    /// were sent to, so the placeholders the new one was given name images
-    /// it never got and draws them blank. Queue them all to be sent again.
-    /// True if any are: the screen must then be drawn afresh, since kitty
-    /// doesn't revisit a placeholder that came before its image.
-    pub fn retransmit(&mut self) -> bool {
-        if self.picker.protocol_type() != ProtocolType::Kitty {
+    /// Another terminal took the pane over (another tmux client attached):
+    /// kitty's protocol keeps images only in the terminal they were sent
+    /// to, so the new one would draw the placeholders it's given blank.
+    /// Every encode is dropped, to be made and sent again. True if that's
+    /// so: the screen must then be drawn afresh.
+    pub fn terminal_changed(&mut self) -> bool {
+        if !self.kitty() {
             return false;
         }
-        self.resend.clear();
-        self.resend.extend(
-            self.ready
-                .values()
-                .filter_map(|(e, _)| e.kitty_code().map(str::to_string))
-                .chain(
-                    self.avatars
-                        .values()
-                        .filter_map(|a| a.image.kitty_code().map(str::to_string)),
-                ),
-        );
-        !self.resend.is_empty()
+        self.drop_all();
+        true
     }
 
     /// Drops every encoded image, chat photos too, as tuigram quits: a
@@ -990,8 +1146,7 @@ impl Images {
     /// finished decoding with the viewer open stayed "Loading…" until a
     /// resize redrew every cell.
     pub fn prime_transmits(&mut self, terminal: &mut Terminal) {
-        let mut codes = std::mem::take(&mut self.resend);
-        codes.extend(self.pending_transmits());
+        let codes = self.pending_transmits();
         if !codes.is_empty() {
             let _ = term::send(terminal, codes);
         }
@@ -1000,8 +1155,7 @@ impl Images {
     /// The codes sending the [`Images::untransmitted`] images, rendering
     /// each off-screen so its transmit code is made, which its first cell
     /// then holds; the placeholders a frame draws later name an image the
-    /// terminal already has. The code is kept on the image, for
-    /// [`Images::retransmit`]: ratatui-image makes it only here.
+    /// terminal already has.
     fn pending_transmits(&mut self) -> Vec<String> {
         let mut codes = Vec::new();
         for key in std::mem::take(&mut self.untransmitted) {
@@ -1016,27 +1170,13 @@ impl Images {
             let area = Rect::new(0, 0, key.cols.max(1), key.rows.max(1));
             let mut buf = Buffer::empty(area);
             SlicedImage::new(image, SignedPosition::from((0, 0))).render(area, &mut buf);
-            let mut code = None;
             'cells: for y in 0..area.height {
                 for x in 0..area.width {
-                    if let Some(found) = transmit_in(&mut buf[(x, y)]) {
-                        code = Some(found);
+                    if let Some(code) = transmit_in(&mut buf[(x, y)]) {
+                        codes.push(code);
                         break 'cells;
                     }
                 }
-            }
-            if let Some(code) = code {
-                let kitty = if key.avatar {
-                    self.avatars
-                        .get_mut(&key)
-                        .and_then(|a| a.image.kitty.as_mut())
-                } else {
-                    self.ready.get_mut(&key).and_then(|(e, _)| e.kitty.as_mut())
-                };
-                if let Some(kitty) = kitty {
-                    kitty.code = Some(code.clone());
-                }
-                codes.push(code);
             }
         }
         codes
@@ -1146,23 +1286,18 @@ impl Images {
         self.building.retain(|&(started_in, key), started| {
             let alive = started.elapsed() < BUILD_TIMEOUT;
             if !alive && started_in == generation {
-                failed.insert(key, std::time::Instant::now());
+                failed.insert(key);
             }
             alive
         });
-        // Those still decoding for an older generation count too. A failed
-        // one is tried again once its cooldown passed.
-        let failed_recently = failed
-            .get(&key)
-            .is_some_and(|at| at.elapsed() < RETRY_AFTER);
+        // Those still decoding for an older generation count too.
         if built
             || self.building.contains_key(&(generation, key))
-            || failed_recently
+            || failed.contains(&key)
             || self.building.len() >= MAX_BUILDING
         {
             return;
         }
-        self.failed.remove(&key);
         self.building
             .insert((generation, key), std::time::Instant::now());
         let picker = self.picker.clone();
@@ -1173,7 +1308,8 @@ impl Images {
                 decode().and_then(|image| {
                     let pixels = (image.width(), image.height());
                     let size = Size::new(key.cols, key.rows);
-                    let image = encode(&picker, image, size, kitty)?;
+                    let image =
+                        encode(&picker, image, size, kitty).map_err(|e| e.context(AtThisSize))?;
                     Ok((image, pixels))
                 })
             });
@@ -1344,6 +1480,8 @@ mod tests {
         assert!(!images.measured(None), "a terminal that doesn't say");
         assert!(!images.measured(measure(10, 20)));
         images.insert_ready(key(1), DynamicImage::new_rgba8(8, 8));
+        // Failed at the old pixels, or out of time: another chance at the new.
+        images.failed.insert(key(3));
 
         // One on its way is the old size.
         let (go, wait) = std::sync::mpsc::channel::<()>();
@@ -1352,6 +1490,7 @@ mod tests {
             Ok(DynamicImage::new_rgba8(8, 8))
         });
         assert!(images.measured(measure(20, 40)));
+        assert!(!images.failed.contains(&key(3)), "tried again");
         let font = images.font_size();
         assert_eq!(
             (font.width, font.height),
@@ -1427,8 +1566,22 @@ mod tests {
         images.build(key(99), || Ok(DynamicImage::new_rgba8(8, 8)));
         assert!(images.building.contains_key(&(0, key(99))), "its turn came");
         assert!(
-            images.failed.contains_key(&key(0)),
+            images.failed.contains(&key(0)),
             "the stuck one counts as failed"
+        );
+
+        // It finishes after all: it builds, so it may be built again.
+        let image = DynamicImage::new_rgba8(8, 8);
+        let size = Size::new(key(0).cols, key(0).rows);
+        let encoded = encode(&images.picker, image, size, None).unwrap();
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(0),
+            result: Ok((encoded, (8, 8))),
+        });
+        assert!(
+            !images.failed.contains(&key(0)),
+            "dropped later, it's made again"
         );
     }
 
@@ -1576,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_terminal_is_sent_the_images_it_was_given_placeholders_of() {
+    fn a_new_terminal_has_every_image_made_and_sent_again() {
         let mut images = kitty();
         images.insert_ready(key(7), photo());
         let avatar = Key {
@@ -1584,27 +1737,23 @@ mod tests {
             ..key(9)
         };
         images.insert_ready(avatar, photo());
-        let codes = images.pending_transmits();
-        assert_eq!(codes.len(), 2, "sent once");
-        assert!(codes[0].contains("i=1,a=T"), "{codes:?}");
+        assert_eq!(images.pending_transmits().len(), 2, "sent once");
 
-        // Nothing waits to be sent anymore; a terminal that took the pane
-        // over never got them, so they're queued again.
-        assert!(images.retransmit());
-        assert_eq!(images.resend.len(), 2, "{:?}", images.resend);
-        assert!(images.resend.iter().all(|c| c.contains("a=T")));
-
-        // And again for the terminal after that one.
-        assert!(images.retransmit());
-        assert_eq!(images.resend.len(), 2);
+        // The new terminal never got them: they're made again when next
+        // drawn, and sent ahead of that frame.
+        assert!(images.terminal_changed());
+        assert!(images.ready.is_empty() && images.avatars.is_empty());
+        images.insert_ready(key(7), photo());
+        assert_eq!(images.pending_transmits().len(), 1);
     }
 
     #[test]
-    fn a_halfblocks_terminal_needs_no_retransmits() {
+    fn a_halfblocks_terminal_keeps_its_images_for_a_new_one() {
         let tx = tokio::sync::mpsc::unbounded_channel().0;
         let mut images = Images::new(Picker::halfblocks(), tx);
         images.insert_ready(key(7), photo());
-        assert!(!images.retransmit());
+        assert!(!images.terminal_changed());
+        assert!(!images.ready.is_empty());
     }
 
     #[test]
@@ -1776,24 +1925,208 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_failed_decode_is_built_again_after_its_cooldown() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    #[test]
+    fn a_file_that_doesnt_decode_isnt_fetched_or_decoded_again() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut images = Images::new(Picker::halfblocks(), tx);
-        images.failed.insert(key(7), std::time::Instant::now());
-        images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
+        images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(7),
+            result: Err(anyhow::anyhow!("not an image")),
+        });
+        assert!(images.is_broken(&preview(7)));
+        images.want(&preview(7), 4, 2, false);
+        images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
         assert!(
-            !images.building.contains_key(&(0, key(7))),
-            "still cooling down"
+            matches!(images.files.get(&7), Some(FileState::Broken)),
+            "not downloaded again: it would fail the same way"
+        );
+        assert!(!images.building.contains_key(&(0, key(7))), "nor decoded");
+    }
+
+    #[test]
+    fn a_file_that_only_fails_at_one_size_is_drawn_at_others() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(7),
+            result: Err(anyhow::anyhow!("too big").context(AtThisSize)),
+        });
+        assert!(!images.is_broken(&preview(7)));
+        assert!(
+            images.failed.contains(&key(7)),
+            "not tried again at that size"
+        );
+        assert!(matches!(images.files.get(&7), Some(FileState::Ready(_))));
+    }
+
+    #[test]
+    fn a_file_gone_from_disk_is_downloaded_again_after_a_while() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(7),
+            result: Err(image::ImageError::IoError(gone).into()),
+        });
+        assert!(matches!(images.files.get(&7), Some(FileState::Failed(_))));
+        assert!(
+            !images.failed.contains(&key(7)),
+            "built again once it's back"
         );
 
-        images
-            .failed
-            .insert(key(7), std::time::Instant::now() - RETRY_AFTER);
-        images.build(key(7), || Ok(DynamicImage::new_rgba8(8, 8)));
-        assert!(images.building.contains_key(&(0, key(7))), "tried again");
-        images.on_built(rx.recv().await.unwrap());
-        assert!(images.get(&preview(7), 4, 2, false).is_some());
+        // An attachment's file isn't TDLib's to download.
+        images.local_file(-1, "/nowhere/mine.jpg");
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(-1),
+            result: Err(image::ImageError::IoError(gone).into()),
+        });
+        assert!(matches!(images.files.get(&-1), Some(FileState::Broken)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_still_going_past_its_time_is_killed() {
+        let command = |program: &str, arg: &str| {
+            let mut command = std::process::Command::new(program);
+            command.arg(arg);
+            command
+        };
+        let started = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(200);
+        let (status, _) = run_within(command("sleep", "5"), limit).unwrap();
+        assert!(status.is_none(), "killed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let (status, out) = run_within(command("printf", "frame"), limit).unwrap();
+        assert!(status.is_some_and(|s| s.success()));
+        assert_eq!(out, b"frame");
+    }
+
+    #[test]
+    fn a_picture_that_cant_be_made_at_a_size_says_so_there_not_loading() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(7),
+            result: Err(anyhow::anyhow!("too big").context(AtThisSize)),
+        });
+        assert!(images.unavailable(&preview(7), 4, 2, false));
+        assert!(
+            !images.unavailable(&preview(7), 8, 4, false),
+            "another size may do"
+        );
+        assert!(
+            !images.unavailable(&preview(8), 4, 2, false),
+            "nothing failed"
+        );
+        images.files.insert(8, FileState::Broken);
+        assert!(images.unavailable(&preview(8), 8, 4, false), "at no size");
+    }
+
+    #[test]
+    fn a_failed_download_is_asked_again_without_saying_its_failure_again() {
+        use std::time::Instant;
+        assert_eq!(download_to_ask(None), Some(Ask::Reported));
+        let long_ago = Instant::now().checked_sub(RETRY_AFTER).unwrap();
+        assert_eq!(
+            download_to_ask(Some(&FileState::Failed(long_ago))),
+            Some(Ask::Quiet)
+        );
+        let just_now = FileState::Failed(Instant::now());
+        assert_eq!(download_to_ask(Some(&just_now)), None, "cooling down");
+        assert_eq!(download_to_ask(Some(&FileState::Downloading)), None);
+        assert_eq!(download_to_ask(Some(&FileState::Broken)), None);
+    }
+
+    #[test]
+    fn a_video_stickers_still_fails_with_ffmpegs_word_not_the_image_librarys() {
+        let dir = std::env::temp_dir().join(format!("tuigram-sticker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sticker.webm");
+        // EBML's magic, then nothing a decoder can use.
+        std::fs::write(&path, [0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0]).unwrap();
+        let error = open_sticker(path.to_str().unwrap()).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // ffmpeg's: it failed on the file, or wasn't there to ask.
+        assert!(matches!(error, image::ImageError::IoError(_)), "{error:?}");
+    }
+
+    #[test]
+    fn only_a_kind_the_image_library_doesnt_read_goes_to_ffmpeg() {
+        use image::error::{ImageFormatHint, UnsupportedError, UnsupportedErrorKind};
+        let asked = std::cell::Cell::new(0);
+        let still = || {
+            asked.set(asked.get() + 1);
+            Err(image::ImageError::IoError(
+                std::io::ErrorKind::InvalidData.into(),
+            ))
+        };
+        let gone = image::ImageError::IoError(std::io::ErrorKind::NotFound.into());
+        let result = or_still(Err(gone), still);
+        assert!(
+            matches!(&result, Err(image::ImageError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound),
+            "its own error: {result:?}"
+        );
+        assert_eq!(asked.get(), 0, "no ffmpeg for a file gone from disk");
+
+        let unknown = UnsupportedError::from_format_and_kind(
+            ImageFormatHint::Unknown,
+            UnsupportedErrorKind::Format(ImageFormatHint::Unknown),
+        );
+        assert!(or_still(Err(image::ImageError::Unsupported(unknown)), still).is_err());
+        assert_eq!(asked.get(), 1, "a WebM, say");
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_for_now_is_tried_again_but_bytes_that_dont_decode_arent() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let failing = |error: anyhow::Error| ImageEvent {
+            generation: 0,
+            key: key(7),
+            result: Err(error),
+        };
+        // Too many files open: another time may go better.
+        for passing in [
+            #[cfg(unix)]
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+            std::io::ErrorKind::WouldBlock.into(),
+        ] {
+            images.files.clear();
+            images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+            images.on_built(failing(passing.into()));
+            assert!(matches!(images.files.get(&7), Some(FileState::Failed(_))));
+            assert!(!images.failed.contains(&key(7)));
+        }
+        // Cut short, failing or killing ffmpeg, not ours to read, no ffmpeg,
+        // a decoder's own error: trying again changes nothing.
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::Other,
+        ] {
+            images.files.clear();
+            images.failed.clear();
+            images.on_downloaded(7, Some("/nowhere/7.jpg".into()));
+            let error = image::ImageError::IoError(kind.into());
+            images.on_built(failing(error.into()));
+            assert!(
+                matches!(images.files.get(&7), Some(FileState::Broken)),
+                "{kind:?}"
+            );
+        }
     }
 
     /// Whether the image at `path` is shown, with TDLib keeping its files

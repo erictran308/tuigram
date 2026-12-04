@@ -1,7 +1,6 @@
 //! User settings, changed in the app (`?`) and kept in `settings.toml` in the
 //! data directory.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -206,20 +205,7 @@ impl Settings {
     /// a crash halfway leaves the old settings rather than half of the new.
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string(self)?;
-        let new = path.with_extension("toml.new");
-        let write = || -> std::io::Result<()> {
-            // One left by a crash, maybe with other permissions.
-            let _ = std::fs::remove_file(&new);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(&new)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&new, path)
-        };
-        write().with_context(|| {
+        config::write_whole(path, text.as_bytes()).with_context(|| {
             let cant = lang::t("cannot write");
             format!("{cant} {}", config::shown(path))
         })

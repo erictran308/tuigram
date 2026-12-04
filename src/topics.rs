@@ -324,6 +324,11 @@ impl Forum {
         self.sort();
     }
 
+    /// Topic `id` is one the pane shows, or asked TDLib about.
+    pub fn wants(&self, id: i32) -> bool {
+        self.asking.contains(&id) || self.topics.iter().any(|t| t.id == id)
+    }
+
     /// TDLib couldn't say how a topic is: it's not asked again until
     /// something else changes in it.
     pub fn not_found(&mut self, id: i32) {

@@ -21,8 +21,9 @@ plateau — caches fill with content, then stop growing; no leak signal.
   notifications. There is no big win that doesn't trade it away
   (`use_message_database=false` would cut RSS hard, but scrolling back
   would hit the network every time).
-- tuigram's own caches are already bounded: `MAX_AVATARS=300`,
-  `MAX_READY=200` images, `MAX_LARGE=4` (`src/images.rs`).
+- tuigram's own caches are already bounded: `MAX_AVATARS` chat photos,
+  `MAX_READY` images, `MAX_LARGE` window-sized ones (`src/images.rs`;
+  300, 200 and 4 when measured).
 - The cheap win is glibc arena/trim tuning: tokio + TDLib run ~19
   threads, glibc spawns up to 8×CPU malloc arenas, each hoarding freed
   memory. `MALLOC_ARENA_MAX=2` + a low trim threshold measured **−43 MB
