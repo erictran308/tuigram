@@ -4153,6 +4153,7 @@ dependencies = [
  "textwrap",
  "tokio",
  "toml",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

@@ -23,7 +23,7 @@ pub fn init() -> Terminal {
 fn try_init() -> io::Result<Terminal> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        ratatui::restore();
+        let _ = ratatui::try_restore();
         hook(info);
     }));
     enable_raw_mode()?;
@@ -67,8 +67,12 @@ impl<W: Write> Backend for Crossterm<W> {
         self.0.hide_cursor()
     }
 
+    /// Never fails: ratatui's terminal shows the cursor as it's dropped and
+    /// prints why it couldn't, which, once the terminal is gone, panics. A
+    /// frame drawn then fails anyway.
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.0.show_cursor()
+        let _ = self.0.show_cursor();
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
@@ -281,6 +285,25 @@ mod tests {
                 " "
             ]
         );
+    }
+
+    #[test]
+    fn quitting_once_the_terminal_is_gone_has_nothing_to_complain_about() {
+        /// A closed window's.
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut backend = Crossterm(CrosstermBackend::new(Gone));
+        assert!(backend.hide_cursor().is_err(), "other codes still say so");
+        // What ratatui's terminal does as it's dropped, printing an error,
+        // which panics with nowhere to print it.
+        assert!(backend.show_cursor().is_ok());
     }
 
     #[test]

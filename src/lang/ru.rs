@@ -28,9 +28,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "{who} started a secret chat, which this computer took anyway: :leave ends it" => {
             "{who} начал(а) секретный чат, и этот компьютер всё равно его принял: :leave завершает его"
         }
-        "With {with}. It's end-to-end encrypted, and kept only" => {
-            "Собеседник: {with}. Чат защищён сквозным шифрованием и хранится"
-        }
+        "It's end-to-end encrypted, and kept only" => "Чат защищён сквозным шифрованием и хранится",
         "on this computer and on the device of theirs that" => {
             "только на этом компьютере и на том устройстве собеседника,"
         }
@@ -55,6 +53,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Join this group?" => "Вступить в группу?",
         "The text says: " => "В тексте:      ",
         "Full address:  " => "Полный адрес:  ",
+        "{name} downloaded: press O on it again to show it" => {
+            "Файл {name} скачан: нажмите на нём O ещё раз, чтобы показать"
+        }
+        "Couldn't show it in the file manager: {error}" => {
+            "Не удалось показать в файловом менеджере: {error}"
+        }
         "{name} downloaded: press Enter on it again to open it" => {
             "Файл {name} скачан: нажмите на нём Enter ещё раз, чтобы открыть"
         }
@@ -183,7 +187,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Сначала откройте группу или канал, который хотите покинуть"
         }
         "End this secret chat?" => "Завершить секретный чат?",
-        "With" => "Собеседник:",
+        "With {name}." => "Собеседник: {name}.",
         "Nothing more can be sent in it, by either of you," => {
             "Никто из вас больше не сможет в нём писать,"
         }
@@ -205,9 +209,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its unread marker goes too." => "Метка «непрочитано» тоже снимется.",
         "Mark all its topics as read?" => "Отметить все его темы прочитанными?",
         "Every topic in it shows as read," => "Все его темы покажутся прочитанными,",
-        "Its topics are read" => "Его темы прочитаны",
+        "Marked the topics of {forum} as read" => "Отмечены прочитанными темы «{forum}»",
         "Still reading the topics of {forum}" => "Ещё читаются темы «{forum}»",
-        "Its topics couldn't be read" => "Его темы не удалось прочитать",
+        "Couldn't read the topics of {forum}" => "Не удалось прочитать темы «{forum}»",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
         }
@@ -296,6 +300,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pressed" => "Нажато",
         "That message isn't loaded any more" => "Это сообщение больше не загружено",
         "The bot's link isn't a web address" => "Ссылка бота — не веб-адрес",
+        "The bot sent a link: press its button again to open it" => {
+            "Бот прислал ссылку: нажмите его кнопку ещё раз, чтобы открыть её"
+        }
+        "The web app's address isn't the one you agreed to, so it wasn't opened" => {
+            "Адрес мини-приложения не тот, на который вы согласились, поэтому оно не открыто"
+        }
+        "The web app is ready: press its button again to open it" => {
+            "Мини-приложение готово: нажмите его кнопку ещё раз, чтобы открыть"
+        }
         "Messages in secret chats can't be forwarded" => {
             "Сообщения из секретных чатов нельзя пересылать"
         }
@@ -339,6 +352,18 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "(has non-Latin letters)" => "(есть нелатинские буквы)",
         "Open this link?" => "Открыть ссылку?",
+        "Open this web app?" => "Открыть мини-приложение?",
+        // As wide as "The text says: ".
+        "Bot:           " => "Бот:           ",
+        "It opens in your browser signed in as you: the bot learns your name, username, photo and language." => {
+            "Оно откроется в браузере от вашего имени: бот узнает ваше имя, имя пользователя, фото и язык."
+        }
+        "Your browser keeps its address, which signs you in to the bot for a while." => {
+            "Браузер сохранит его адрес, по которому какое-то время можно войти к боту от вашего имени."
+        }
+        "Parts that need Telegram's own apps, such as its main button, won't work." => {
+            "То, что требует приложений Telegram, например его главная кнопка, работать не будет."
+        }
         "Open" => "Открыть",
         "Files like this can run programs on your computer." => {
             "Такие файлы могут запускать программы на вашем компьютере."
@@ -443,10 +468,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Sends as you" => "Отправляет от вашего имени",
         "Opens" => "Открывает",
         "Only Telegram's own apps can do this" => "Это умеют только приложения Telegram",
-        "Web apps only open in Telegram's own apps" => {
-            "Мини-приложения открываются только в приложениях Telegram"
+        "Asks the bot for its game, then opens it in your browser, asking first" => {
+            "Спрашивает у бота его игру и открывает её в браузере, сначала спросив"
         }
-        "Games only run in Telegram's own apps" => "Игры работают только в приложениях Telegram",
+        "Opens {host} in your browser signed in as you, asking first" => {
+            "Открывает {host} в браузере от вашего имени, сначала спросив"
+        }
+        "This web app's address isn't https" => "Адрес этого мини-приложения — не https",
+        "This web app answers only through Telegram's own apps" => {
+            "Это мини-приложение отвечает только через приложения Telegram"
+        }
         "Payments only work in Telegram's own apps" => {
             "Платежи работают только в приложениях Telegram"
         }
@@ -496,6 +527,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Video message" => "Видеосообщение",
         "Sticker" => "Стикер",
         "Poll" => "Опрос",
+        "Game" => "Игра",
         "Location" => "Геопозиция",
         "Contact" => "Контакт",
         "Photo expired" => "Срок действия фото истёк",
@@ -526,6 +558,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "The image on the clipboard is broken" => "Изображение в буфере обмена повреждено",
         "Can't save the image" => "Не удаётся сохранить изображение",
         "Nothing to paste: the clipboard is empty" => "Нечего вставить: буфер обмена пуст",
+        "The clipboard doesn't answer" => "Буфер обмена не отвечает",
+        "Reading the clipboard took too long" => "Буфер обмена слишком долго не отвечает",
         // config.rs
         "not a file" => "это не файл",
         "bigger than" => "больше",
@@ -823,8 +857,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Mute or unmute the chat" => "Выключить / включить уведомления чата",
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
-        "Mark the whole chat as read (asks first)" => {
-            "Отметить весь чат прочитанным (сначала спросит)"
+        "Mark the whole chat as read (asks first), and go to the next unread one" => {
+            "Отметить весь чат прочитанным (сначала спросит) и перейти к следующему непрочитанному"
         }
         "Clear the filter" => "Сбросить фильтр",
         "Forum topics" => "Темы форума",
@@ -973,9 +1007,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Кнопки ботов",
         "Move, as the buttons are laid out" => "Движение по кнопкам, как они разложены",
         "Next / previous button" => "Следующая / предыдущая кнопка",
-        "Press it: the bot answers, a link opens (asking first), a reply button sends its words" => {
-            "Нажать: бот ответит, ссылка откроется (сначала спросит), кнопка-ответ пошлёт свои слова"
+        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
+            "Нажать: бот ответит; ссылка, игра или мини-приложение откроется (сначала спросит); кнопка-ответ пошлёт свои слова"
         }
+        "Stop a web app still opening" => "Остановить мини-приложение, которое ещё открывается",
         "Secret chats" => "Секретные чаты",
         "Start one with the person in this chat (asks first); it's kept on this computer only" => {
             "Начать с человеком из этого чата (с подтверждением); хранится только на этом компьютере"
@@ -1012,8 +1047,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Отметить настройку или применить звук или тему (Enter тоже); сохраняется сразу"
         }
         "Switch tabs in this popup" => "Вкладки этого окна",
-        "Go ahead or not, when asked about a file, a link or joining" => {
-            "Согласиться или нет, когда спрашивают про файл, ссылку или вступление"
+        "Go ahead or not, when tuigram asks first" => {
+            "Согласиться или нет, когда tuigram сначала спрашивает"
         }
         // ui/info.rs
         "Couldn't get it" => "Не удалось получить",
@@ -1235,6 +1270,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Self-destruct timer · " => " Таймер самоуничтожения · ",
         " `Enter` set · `Esc` cancel " => " `Enter` задать · `Esc` отмена ",
         " Make the window bigger to compare the key." => " Увеличьте окно, чтобы сверить ключ.",
+        "Make the window bigger to read all of this." => {
+            "Увеличьте окно, чтобы прочитать всё целиком."
+        }
         " Encryption key " => " Ключ шифрования ",
         " `Enter` close " => " `Enter` закрыть ",
         "Encryption key" => "Ключ шифрования",
@@ -1321,22 +1359,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `h` wider · `l` narrower · `=` as at first · saved at once · `Esc` done" => {
             "  `h` шире · `l` уже · `=` как было · сохраняется сразу · `Esc` готово"
         }
-        "  `y` edit · `n` or `Esc` cancel" => "  `y` изменить · `n` или `Esc` отмена",
-        "  `y` join · `n` or `Esc` cancel" => "  `y` вступить · `n` или `Esc` отмена",
-        "channel|  `y` join · `n` or `Esc` cancel" => "  `y` подписаться · `n` или `Esc` отмена",
-        "  `y` leave · `n` or `Esc` cancel" => "  `y` покинуть · `n` или `Esc` отмена",
-        "  `y` log out · `n` or `Esc` cancel" => "  `y` выйти из аккаунта · `n` или `Esc` отмена",
-        "  `y` start it · `n` or `Esc` cancel" => "  `y` начать · `n` или `Esc` отмена",
-        "  `y` end it · `n` or `Esc` cancel" => "  `y` завершить · `n` или `Esc` отмена",
-        "  `y` use it · `n` or `Esc` cancel" => "  `y` использовать · `n` или `Esc` отмена",
-        "  `y` send · `n` or `Esc` cancel" => "  `y` отправить · `n` или `Esc` отмена",
+        "  `n` or `Esc` cancel" => "  `n` или `Esc` отмена",
+        "  `y` {verb} · `n` or `Esc` cancel" => "  `y` {verb} · `n` или `Esc` отмена",
         "● Recording {length} · `Esc` then `V` stops it" => {
             "● Запись {length} · `Esc`, затем `V` — стоп"
         }
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Запись {length} · `V` стоп · `Esc` отмена"
         }
-        "  `y` open · `n` or `Esc` cancel" => "  `y` открыть · `n` или `Esc` отмена",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` листать · `Tab` настройки · `Esc` закрыть"
         }
@@ -1466,6 +1496,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Reading the clipboard…" => "  Чтение буфера обмена…",
         "Looking for" => "Поиск:",
         " (Esc stops)" => " (Esc — стоп)",
+        "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",
         "thing|Unknown" => "Неизвестно",
         // ui/select.rs
         " `y` copy · `Esc` cancel " => " `y` скопировать · `Esc` отмена ",

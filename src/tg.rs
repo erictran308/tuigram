@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::json;
@@ -192,6 +192,22 @@ pub enum TgEvent {
         text: String,
         alert: bool,
         url: String,
+    },
+    /// A bot's web app, opened from a button pressed in this chat, is ready
+    /// at `url`: the button's address (`asked`) with who you are added.
+    WebApp {
+        chat_id: i64,
+        topic: Option<i32>,
+        asked: String,
+        /// When you agreed to open it.
+        since: SystemTime,
+        launch_id: i64,
+        url: String,
+    },
+    /// Telegram wouldn't open the web app agreed to at `since`.
+    WebAppFailed {
+        since: SystemTime,
+        why: String,
     },
     /// An invite link to a chat you're not in, to ask before joining.
     Invite {
@@ -1911,11 +1927,36 @@ impl Tg {
         data: String,
         label: String,
     ) {
+        let payload = enums::CallbackQueryPayload::Data(types::CallbackQueryPayloadData { data });
+        self.ask_bot(chat_id, topic, message_id, payload, label);
+    }
+
+    /// Presses a game's Play button: the bot answers with the game's page,
+    /// as [`TgEvent::BotAnswer`]'s link.
+    pub fn play_game(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        message_id: i64,
+        game_short_name: String,
+        label: String,
+    ) {
+        let payload =
+            enums::CallbackQueryPayload::Game(types::CallbackQueryPayloadGame { game_short_name });
+        self.ask_bot(chat_id, topic, message_id, payload, label);
+    }
+
+    fn ask_bot(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        message_id: i64,
+        payload: enums::CallbackQueryPayload,
+        label: String,
+    ) {
         let tx = self.tx.clone();
         let client_id = self.client_id;
         self.task(async move {
-            let payload =
-                enums::CallbackQueryPayload::Data(types::CallbackQueryPayloadData { data });
             let answer =
                 functions::get_callback_query_answer(chat_id, message_id, payload, client_id).await;
             let _ = match answer {
@@ -1932,6 +1973,58 @@ impl Tg {
                 Err(e) => tx.send(TgEvent::Error(e.message)),
             };
         });
+    }
+
+    /// Asks Telegram for the bot's web app at `url`, signed in as you, for
+    /// [`TgEvent::WebApp`], as agreed at `since`. TDLib keeps the launch
+    /// alive until it's closed.
+    pub fn open_web_app(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        bot_user_id: i64,
+        url: String,
+        since: SystemTime,
+    ) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let parameters = types::WebAppOpenParameters {
+                theme: None,
+                application_name: "tuigram".into(),
+                mode: None,
+            };
+            let topic_id = forum_topic(topic);
+            let info = functions::open_web_app(
+                chat_id,
+                bot_user_id,
+                url.clone(),
+                topic_id,
+                None,
+                parameters,
+                client_id,
+            )
+            .await;
+            let _ = match info {
+                Ok(enums::WebAppInfo::WebAppInfo(info)) => tx.send(TgEvent::WebApp {
+                    chat_id,
+                    topic,
+                    asked: url,
+                    since,
+                    launch_id: info.launch_id,
+                    url: info.url,
+                }),
+                Err(e) => tx.send(TgEvent::WebAppFailed {
+                    since,
+                    why: e.message,
+                }),
+            };
+        });
+    }
+
+    /// Tells TDLib a web app launch is over, so it stops keeping it alive.
+    pub fn close_web_app(&self, launch_id: i64) {
+        self.spawn(functions::close_web_app(launch_id, self.client_id));
     }
 
     /// Starts a secret chat with someone, then opens it. It waits for their
