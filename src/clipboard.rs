@@ -19,6 +19,12 @@ const PNG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Pasted images are kept this long: TDLib uploads from the file, and
 /// carries on with an upload after a restart.
 const OUTBOX_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long a paste may take. Under Wayland the program that copied hands
+/// over what it copied itself, and one that hangs never does.
+const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many pastes may be waiting for their program at once: one given up
+/// on goes on waiting.
+const MAX_PASTES: usize = 3;
 
 /// How text got to the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +77,8 @@ pub struct Clipboard {
     /// Where TDLib keeps its database and downloads: a photo from anywhere
     /// else is from this computer (see `images::open_photo`).
     tdlib_dirs: Arc<[PathBuf]>,
+    /// Each paste still reading the clipboard holds one, to count them.
+    pastes: Arc<()>,
 }
 
 impl Clipboard {
@@ -85,10 +93,15 @@ impl Clipboard {
             tx,
             outbox,
             tdlib_dirs,
+            pastes: Arc::new(()),
         }
     }
 
     fn system(&mut self) -> Result<&mut arboard::Clipboard, arboard::Error> {
+        // It would overwrite what the person running the tests had copied.
+        if cfg!(test) {
+            return Err(arboard::Error::ClipboardNotSupported);
+        }
         if self.system.is_none() {
             self.system = Some(arboard::Clipboard::new()?);
         }
@@ -105,6 +118,9 @@ impl Clipboard {
             && system.set_text(text).is_ok()
         {
             return Ok(Copied::System);
+        }
+        if cfg!(test) {
+            return Ok(Copied::Terminal);
         }
         let mut out = stdout();
         out.write_all(osc52(text).as_bytes())?;
@@ -135,16 +151,50 @@ impl Clipboard {
         });
     }
 
-    /// Reads the clipboard on a blocking thread, since an image takes a
-    /// moment to convert and save. It comes back as a [`Pasted`] for
-    /// `place`: files first, as a file manager copies an icon image along
-    /// with them, then an image, then text.
+    /// Reads the clipboard on a thread, since an image takes a moment to
+    /// convert and save. It comes back as a [`Pasted`] for `place`: files
+    /// first, as a file manager copies an icon image along with them, then
+    /// an image, then text.
     pub fn paste(&self, place: (i64, Option<i32>)) {
-        let tx = self.tx.clone();
         let outbox = self.outbox.clone();
-        tokio::task::spawn_blocking(move || {
-            let content = read(&outbox);
+        self.paste_from(place, PASTE_TIMEOUT, move || read(&outbox));
+    }
+
+    /// [`paste`](Self::paste), of what `read` gives within `timeout`.
+    fn paste_from(
+        &self,
+        place: (i64, Option<i32>),
+        timeout: Duration,
+        read: impl FnOnce() -> Result<Paste, String> + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let pasted = move |content| {
             let _ = tx.send(ClipboardEvent::Pasted(Pasted { place, content }));
+        };
+        if Arc::strong_count(&self.pastes) > MAX_PASTES {
+            return pasted(Err(lang::t("The clipboard doesn't answer").into()));
+        }
+        let counted = self.pastes.clone();
+        let (done, read_it) = tokio::sync::oneshot::channel();
+        // Not one of tokio's threads, which quitting waits for.
+        let started = std::thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                // Given up on meanwhile, so nobody sends it.
+                if let Err(Ok(Paste::Image(path))) = done.send(read()) {
+                    let _ = std::fs::remove_file(path);
+                }
+                drop(counted);
+            });
+        if let Err(e) = started {
+            let cant = lang::t("Can't reach the clipboard");
+            return pasted(Err(format!("{cant}: {e}")));
+        }
+        tokio::spawn(async move {
+            pasted(match tokio::time::timeout(timeout, read_it).await {
+                Ok(Ok(content)) => content,
+                _ => Err(lang::t("Reading the clipboard took too long").into()),
+            });
         });
     }
 
@@ -273,6 +323,68 @@ mod tests {
     #[test]
     fn the_terminal_gets_the_text_in_base64() {
         assert_eq!(osc52("hi ✓"), "\x1b]52;c;aGkg4pyT\x07");
+    }
+
+    #[test]
+    fn a_program_that_never_hands_over_what_it_copied_holds_up_neither_pasting_nor_quitting() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let clipboard = Clipboard::new(tx, PathBuf::new(), Arc::new([]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut paste = |timeout, read: fn() -> Result<Paste, String>| {
+            let pasted = runtime.block_on(async {
+                clipboard.paste_from((7, None), timeout, read);
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            });
+            let Ok(Some(ClipboardEvent::Pasted(pasted))) = pasted else {
+                panic!("no word of the paste");
+            };
+            assert_eq!(pasted.place, (7, None));
+            pasted.content
+        };
+        let answers = paste(PASTE_TIMEOUT, || Ok(Paste::Text("hi".into())));
+        assert!(matches!(answers, Ok(Paste::Text(text)) if text == "hi"));
+        for i in 0..MAX_PASTES + 2 {
+            let said = paste(Duration::from_millis(20), || {
+                loop {
+                    std::thread::park();
+                }
+            });
+            // However often it's tried, only so many threads wait.
+            assert_eq!(
+                said.err().as_deref(),
+                Some(match i < MAX_PASTES {
+                    true => "Reading the clipboard took too long",
+                    false => "The clipboard doesn't answer",
+                })
+            );
+        }
+        // As at the end of `main`, which waits for tokio's own threads.
+        drop(runtime);
+    }
+
+    #[test]
+    fn an_image_pasted_too_late_isnt_left_in_the_outbox() {
+        let path = std::env::temp_dir().join(format!("tuigram-late-{}.png", std::process::id()));
+        std::fs::write(&path, b"image").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let clipboard = Clipboard::new(tx, PathBuf::new(), Arc::new([]));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let image = path.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            clipboard.paste_from((7, None), Duration::from_millis(1), move || {
+                let _ = wait.recv();
+                Ok(Paste::Image(image))
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        });
+        assert!(path.exists());
+        go.send(()).unwrap();
+        let gone = (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !path.exists()
+        });
+        assert!(gone);
     }
 
     #[test]
