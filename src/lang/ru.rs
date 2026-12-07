@@ -53,6 +53,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Join this group?" => "Вступить в группу?",
         "The text says: " => "В тексте:      ",
         "Full address:  " => "Полный адрес:  ",
+        "{name} downloaded: press O on it again to show it" => {
+            "Файл {name} скачан: нажмите на нём O ещё раз, чтобы показать"
+        }
+        "Couldn't show it in the file manager: {error}" => {
+            "Не удалось показать в файловом менеджере: {error}"
+        }
         "{name} downloaded: press Enter on it again to open it" => {
             "Файл {name} скачан: нажмите на нём Enter ещё раз, чтобы открыть"
         }
@@ -552,6 +558,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "The image on the clipboard is broken" => "Изображение в буфере обмена повреждено",
         "Can't save the image" => "Не удаётся сохранить изображение",
         "Nothing to paste: the clipboard is empty" => "Нечего вставить: буфер обмена пуст",
+        "The clipboard doesn't answer" => "Буфер обмена не отвечает",
+        "Reading the clipboard took too long" => "Буфер обмена слишком долго не отвечает",
         // config.rs
         "not a file" => "это не файл",
         "bigger than" => "больше",

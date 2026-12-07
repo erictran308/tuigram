@@ -28,6 +28,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, select: &mut TextSelect, color
     let title = lang::t(" Select text ");
     let block = popup_block(title, keys, colors).padding(Padding::horizontal(1));
     let inner = block.inner(popup);
+    select.rows = inner.height;
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
     select

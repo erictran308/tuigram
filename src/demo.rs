@@ -207,7 +207,7 @@ async fn show(dir: &Path) -> Result<()> {
     };
     app.images.drop_all();
     app.images.send_deletions(&mut terminal);
-    ratatui::restore();
+    let _ = ratatui::try_restore();
     crate::tmux::restore();
     result
 }

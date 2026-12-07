@@ -50,6 +50,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Join this group?" => "Tham gia nhóm này?",
         "The text says: " => "Văn bản ghi:   ",
         "Full address:  " => "Địa chỉ thật:  ",
+        "{name} downloaded: press O on it again to show it" => {
+            "Đã tải xuống {name}: nhấn O vào đó lần nữa để hiện"
+        }
+        "Couldn't show it in the file manager: {error}" => {
+            "Không thể hiện trong trình quản lý tệp: {error}"
+        }
         "{name} downloaded: press Enter on it again to open it" => {
             "Đã tải xuống {name}: nhấn Enter vào đó lần nữa để mở"
         }
@@ -361,16 +367,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "No text to select in this message" => "Tin nhắn này không có văn bản để chọn",
         "Nothing selected: v starts a selection" => "Chưa chọn gì: v để bắt đầu chọn",
         "Over SSH, only text reaches your computer's clipboard" => {
-            "Qua SSH, chỉ văn bản mới tới được bộ nhớ tạm của máy tính bạn"
+            "Qua SSH, chỉ văn bản mới tới được clipboard của máy tính bạn"
         }
         "Copied" => "Đã sao chép",
-        "Sent to the terminal's clipboard" => "Đã gửi vào bộ nhớ tạm của terminal",
+        "Sent to the terminal's clipboard" => "Đã gửi vào clipboard của terminal",
         "Couldn't copy: " => "Không thể sao chép: ",
         "Can't play the sound for new messages: " => "Không thể phát âm thanh tin nhắn mới: ",
         "Can't play this voice message: " => "Không thể phát tin nhắn thoại này: ",
         "Files can't be added to an edit" => "Không thể thêm tệp khi chỉnh sửa",
         "Over SSH, paste with your terminal's own paste key: the clipboard here is the other computer's" => {
-            "Qua SSH, hãy dán bằng phím dán của chính terminal: bộ nhớ tạm ở đây là của máy tính kia"
+            "Qua SSH, hãy dán bằng phím dán của chính terminal: clipboard ở đây là của máy tính kia"
         }
         "The paste came after you left the messages: p pastes again" => {
             "Nội dung dán đến sau khi bạn rời khỏi khung tin nhắn: p để dán lại"
@@ -522,10 +528,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "its format is broken" => "định dạng bị hỏng",
         "it couldn't be decoded" => "không giải mã được tệp",
         // clipboard.rs
-        "Can't reach the clipboard" => "Không thể truy cập bộ nhớ tạm",
-        "The image on the clipboard is broken" => "Ảnh trong bộ nhớ tạm bị hỏng",
+        "Can't reach the clipboard" => "Không thể truy cập clipboard",
+        "The image on the clipboard is broken" => "Ảnh trong clipboard bị hỏng",
         "Can't save the image" => "Không thể lưu ảnh",
-        "Nothing to paste: the clipboard is empty" => "Không có gì để dán: bộ nhớ tạm trống",
+        "Nothing to paste: the clipboard is empty" => "Không có gì để dán: clipboard trống",
+        "The clipboard doesn't answer" => "Clipboard không phản hồi",
+        "Reading the clipboard took too long" => "Đọc clipboard mất quá nhiều thời gian",
         // config.rs
         "not a file" => "không phải tệp",
         "bigger than" => "lớn hơn",
@@ -864,7 +872,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Đính kèm tệp theo đường dẫn (Tab để điền tiếp)"
         }
         "Paste a photo, files or text from the clipboard" => {
-            "Dán ảnh, tệp hoặc văn bản từ bộ nhớ tạm"
+            "Dán ảnh, tệp hoặc văn bản từ clipboard"
         }
         "Record a voice message: V again stops it, y sends it" => {
             "Ghi một tin nhắn thoại: V lần nữa để dừng, y để gửi"
@@ -1436,7 +1444,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Closing… (q again to force)" => "  Đang đóng… (nhấn q lần nữa để thoát ngay)",
         "  Downloading… opens when done" => "  Đang tải xuống… sẽ mở khi xong",
         "  Downloading… copies when done" => "  Đang tải xuống… sẽ sao chép khi xong",
-        "  Reading the clipboard…" => "  Đang đọc bộ nhớ tạm…",
+        "  Reading the clipboard…" => "  Đang đọc clipboard…",
         "Looking for" => "Đang tìm",
         " (Esc stops)" => " (Esc để dừng)",
         "  Opening the web app… (Esc stops)" => "  Đang mở ứng dụng web… (Esc để dừng)",

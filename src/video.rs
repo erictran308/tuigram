@@ -1555,10 +1555,11 @@ impl Drop for Inline {
 
 /// The placeholder cells kitty's protocol draws an inline player's frames
 /// at: U+10EEEE with the image's number as the cell's foreground color, and
-/// the row, column and the number's high byte as diacritics on each row's
-/// first cell. Mirrored from ratatui-image's kitty backend, which can't be
-/// used here: it transmits the image's bytes itself, while a playing
-/// video's frames go as files ([`Inline::send_frame`]).
+/// the row, column and the number's high byte as diacritics, on every cell,
+/// so those past a popup over the left ones still show their part. Mirrored
+/// from ratatui-image's kitty backend, which can't be used here: it
+/// transmits the image's bytes itself, while a playing video's frames go as
+/// files ([`Inline::send_frame`]).
 pub struct InlineImage {
     /// Rows scrolled off the top: the first visible row's number.
     pub skip: u16,
@@ -1585,11 +1586,9 @@ impl ratatui::widgets::Widget for InlineImage {
                 };
                 symbol.clear();
                 symbol.push(crate::images::PLACEHOLDER);
-                if x == 0 {
-                    symbol.push(diacritic(row));
-                    symbol.push(diacritic(0));
-                    symbol.push(diacritic(u16::from(id_extra)));
-                }
+                symbol.push(diacritic(row));
+                symbol.push(diacritic(x));
+                symbol.push(diacritic(u16::from(id_extra)));
                 cell.set_symbol(&symbol)
                     .set_fg(fg)
                     .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
@@ -1601,7 +1600,7 @@ impl ratatui::widgets::Widget for InlineImage {
 /// Row/column diacritics for kitty's unicode placeholders.
 /// From https://sw.kovidgoyal.net/kitty/_downloads/1792bad15b12979994cd6ecc54c967a6/rowcolumn-diacritics.txt
 /// See https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders for further explanation.
-static DIACRITICS: [char; 297] = [
+pub(crate) static DIACRITICS: [char; 297] = [
     '\u{305}',
     '\u{30D}',
     '\u{30E}',
@@ -1911,6 +1910,24 @@ fn diacritic(y: u16) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inline_frames_cells_each_say_which_part_they_show_so_a_popup_can_cover_some() {
+        use ratatui::widgets::Widget;
+
+        let area = Rect::new(1, 0, 3, 2);
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 5, 2));
+        InlineImage { skip: 4 }.render(area, &mut buf);
+        let [top_byte, ..] = INLINE_KITTY_ID.to_be_bytes();
+        for (x, y) in area.positions().map(|p| (p.x, p.y)) {
+            let marks = [4 + y, x - 1, u16::from(top_byte)].map(diacritic);
+            let mut symbol = String::from(crate::images::PLACEHOLDER);
+            symbol.extend(marks);
+            assert_eq!(buf[(x, y)].symbol(), symbol);
+        }
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(4, 1)].symbol(), " ");
+    }
 
     /// A message with a video message `length` pixels wide.
     fn note_msg(length: u32) -> Msg {

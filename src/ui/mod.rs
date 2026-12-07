@@ -87,6 +87,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Login(login) => draw_login(frame, login, app.connection, &colors),
         Screen::Main => draw_main(frame, app, &colors),
     }
+    app.images.mend(frame.buffer_mut());
 }
 
 /// Chats you highlighted (`H`) stand out the most, then secret chats and

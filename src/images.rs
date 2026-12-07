@@ -11,13 +11,15 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use anyhow::Result;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Rect, Size};
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::style::Color;
 use ratatui::widgets::Widget;
 use ratatui_image::picker::cap_parser::Parser;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
@@ -31,6 +33,7 @@ use crate::lang;
 use crate::messages::Preview;
 use crate::term::{self, Terminal};
 use crate::tg::Tg;
+use crate::video::DIACRITICS;
 
 /// Scale both ways (`Fit` never enlarges, which would leave the tiny thumbnail
 /// tiny). Triangle filtering keeps the enlarged thumbnail soft, not blocky.
@@ -87,7 +90,7 @@ enum Ask {
 fn download_to_ask(state: Option<&FileState>) -> Option<Ask> {
     match state {
         None => Some(Ask::Reported),
-        Some(FileState::Failed(at)) if at.elapsed() >= RETRY_AFTER => Some(Ask::Quiet),
+        Some(FileState::Failed(again)) if *again <= Instant::now() => Some(Ask::Quiet),
         _ => None,
     }
 }
@@ -356,6 +359,19 @@ fn kitty_id_base() -> u32 {
 /// that sends the image in the first cell of its first drawing.
 pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
 
+/// The cells a kitty image was drawn in, for [`Images::mend`].
+struct Drawn {
+    cells: Rect,
+    /// The image's row in the first of them: the ones above are scrolled
+    /// away.
+    first_row: u16,
+    /// What tells its cells from another image's: its number, all but the
+    /// top byte, as a color.
+    color: Color,
+    /// The mark for that byte.
+    top_byte: char,
+}
+
 /// The code that sends a kitty image, taken out of `cell`, the first an
 /// image was drawn in, if it holds one: its placeholder stays.
 fn transmit_in(cell: &mut ratatui::buffer::Cell) -> Option<String> {
@@ -408,6 +424,17 @@ const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// chat photo that failed once stayed a colored square forever. A file
 /// that didn't decode is broken for good: it would fail the same way.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Each time it fails again, the wait doubles, up to this: a file that's
+/// gone for good fails every time.
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long a file that failed `times` times in a row waits for the next
+/// try.
+fn retry_wait(times: u32) -> std::time::Duration {
+    let doubled = 1 << times.saturating_sub(1).min(16);
+    (RETRY_AFTER * doubled).min(MAX_RETRY_WAIT)
+}
 
 /// Like `image::load_from_memory`, within [`limits`].
 fn decode_bytes(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
@@ -520,8 +547,9 @@ impl Failure {
 enum FileState {
     Downloading,
     Ready(String),
-    /// The download failed, when: retried after [`RETRY_AFTER`].
-    Failed(std::time::Instant),
+    /// The download failed, or the file couldn't be read for now: tried
+    /// again from then on.
+    Failed(Instant),
     /// Downloaded, but it doesn't decode: never retried.
     Broken,
 }
@@ -602,6 +630,8 @@ pub struct Images {
     /// Keys that failed to decode; never retried.
     failed: HashSet<Key>,
     files: HashMap<i32, FileState>,
+    /// How many times in a row each file failed: see [`retry_wait`].
+    failures: HashMap<i32, u32>,
     /// Where TDLib keeps its database and downloads: see
     /// [`from_this_computer`]. None known, no file is.
     tdlib_dirs: Arc<[PathBuf]>,
@@ -627,6 +657,8 @@ pub struct Images {
     /// doesn't revisit the cell when the image arrives after the frame,
     /// so they're sent before that frame (see [`Images::prime_transmits`]).
     untransmitted: Vec<Key>,
+    /// The kitty images the frame being drawn has so far.
+    drawn: Vec<Drawn>,
 }
 
 impl Images {
@@ -644,6 +676,7 @@ impl Images {
             building: HashMap::new(),
             failed: HashSet::new(),
             files: HashMap::new(),
+            failures: HashMap::new(),
             tdlib_dirs: Arc::new([]),
             pixels: HashMap::new(),
             wanted: Vec::new(),
@@ -653,6 +686,7 @@ impl Images {
             kitty_budget: KITTY_BUDGET,
             transmits: Vec::new(),
             untransmitted: Vec::new(),
+            drawn: Vec::new(),
         }
     }
 
@@ -931,11 +965,8 @@ impl Images {
             );
             // A failed chat photo's download is asked for again once its
             // cooldown passed: it stays a colored square forever otherwise.
-            let retry = matches!(
-                self.files.get(&photo.file_id),
-                Some(FileState::Failed(at)) if at.elapsed() >= RETRY_AFTER
-            );
-            if retry {
+            let state = self.files.get(&photo.file_id);
+            if download_to_ask(state) == Some(Ask::Quiet) {
                 tg.download_quiet(photo.file_id);
                 self.files.insert(photo.file_id, FileState::Downloading);
             }
@@ -968,11 +999,22 @@ impl Images {
     }
 
     pub fn on_downloaded(&mut self, file_id: i32, path: Option<String>) {
-        let state = path.map_or(
-            FileState::Failed(std::time::Instant::now()),
-            FileState::Ready,
-        );
-        self.files.insert(file_id, state);
+        match (path, self.files.get(&file_id)) {
+            (Some(path), _) => {
+                self.files.insert(file_id, FileState::Ready(path));
+            }
+            // Known already: this one was asked for by something else.
+            (None, Some(FileState::Failed(_) | FileState::Broken)) => {}
+            (None, _) => self.file_failed(file_id),
+        }
+    }
+
+    /// `file_id` can't be had for now: tried again after a while.
+    fn file_failed(&mut self, file_id: i32) {
+        let times = self.failures.entry(file_id).or_default();
+        *times += 1;
+        let again = Instant::now() + retry_wait(*times);
+        self.files.insert(file_id, FileState::Failed(again));
     }
 
     /// The photo numbered `file_id` is a file on this computer, such as one
@@ -993,6 +1035,9 @@ impl Images {
         // One that took too long to count may still finish: it builds.
         if event.result.is_ok() {
             self.failed.remove(&event.key);
+            if !event.key.thumbnail {
+                self.failures.remove(&event.key.file_id);
+            }
         }
         match event.result {
             Ok((image, _)) if event.key.avatar => self.add_avatar(event.key, image),
@@ -1012,10 +1057,7 @@ impl Images {
                 }
                 // TDLib's file is asked for again later, as after a failed
                 // download; an attachment's (numbered below 0) isn't TDLib's.
-                Failure::Later if event.key.file_id > 0 => {
-                    let at = std::time::Instant::now();
-                    self.files.insert(event.key.file_id, FileState::Failed(at));
-                }
+                Failure::Later if event.key.file_id > 0 => self.file_failed(event.key.file_id),
                 Failure::File | Failure::Later => {
                     self.failed.insert(event.key);
                     self.files.insert(event.key.file_id, FileState::Broken);
@@ -1203,16 +1245,83 @@ impl Images {
         let Some(image) = pick(self) else {
             return false;
         };
+        let size = image.size();
         frame.render_widget(SlicedImage::new(image, at), area);
-        self.take_transmit(frame, area, at);
+        if self.picker.protocol_type() == ProtocolType::Kitty {
+            self.take_transmit(frame, area, at);
+            self.drawn_at(frame.buffer_mut(), area, at, size);
+        }
         true
+    }
+
+    /// A kitty image of `size` was just drawn at `at` in `area`: see
+    /// [`mend`](Self::mend).
+    fn drawn_at(&mut self, buf: &Buffer, area: Rect, at: SignedPosition, size: Size) {
+        // The cells `SlicedImage` draws it in.
+        let (x, y) = (at.x.max(0) as u16, at.y.max(0) as u16);
+        let first_row = at.y.min(0).unsigned_abs();
+        let cells = Rect {
+            x: area.x.saturating_add(x),
+            y: area.y.saturating_add(y),
+            width: size.width.min(area.width.saturating_sub(x)),
+            height: size
+                .height
+                .saturating_sub(first_row)
+                .min(area.height.saturating_sub(y)),
+        }
+        .intersection(buf.area);
+        if cells.is_empty() {
+            return;
+        }
+        // Its first cell has the marks: the row's, the column's and the
+        // number's top byte's.
+        let cell = &buf[cells.as_position()];
+        let Some(top_byte) = cell.symbol().chars().nth(3) else {
+            return;
+        };
+        self.drawn.push(Drawn {
+            cells,
+            first_row,
+            color: cell.fg,
+            top_byte,
+        });
+    }
+
+    /// Called at the end of a frame, once all that goes over the pictures is
+    /// drawn. A kitty image's cells say which part of it they show only at
+    /// the start of each row, the rest going by the cell on their left: past
+    /// a popup or a toast over that start, they'd show nothing, or the wrong
+    /// part. So the first one past it says it too.
+    pub fn mend(&mut self, buf: &mut Buffer) {
+        let drawn = std::mem::take(&mut self.drawn);
+        for (i, image) in drawn.iter().enumerate() {
+            // Where it was drawn again over itself, as the viewer's copy is
+            // over the chat's: those cells are that one's.
+            let again = drawn[i + 1..].iter().filter(|d| d.color == image.color);
+            let again: Vec<Rect> = again.map(|d| d.cells).collect();
+            let shows = |buf: &Buffer, at: Position| {
+                buf[at].fg == image.color
+                    && buf[at].symbol().starts_with(PLACEHOLDER)
+                    && !again.iter().any(|cells| cells.contains(at))
+            };
+            let Rect { x, y, .. } = image.cells;
+            for at @ Position { x: col, y: row } in image.cells.positions() {
+                if col == x || !shows(buf, at) || shows(buf, Position::new(col - 1, row)) {
+                    continue;
+                }
+                let mark = |n: u16| DIACRITICS.get(usize::from(n));
+                if let (Some(row_mark), Some(col_mark)) =
+                    (mark(image.first_row + row - y), mark(col - x))
+                {
+                    let symbol = [PLACEHOLDER, *row_mark, *col_mark, image.top_byte];
+                    buf[at].set_symbol(&String::from_iter(symbol));
+                }
+            }
+        }
     }
 
     /// See [`draw`](Self::draw).
     fn take_transmit(&mut self, frame: &mut Frame, area: Rect, at: SignedPosition) {
-        if self.picker.protocol_type() != ProtocolType::Kitty {
-            return;
-        }
         // ratatui-image puts the code in the first cell of the image in the
         // buffer: from where `SlicedImage` starts drawing it, the first that
         // holds a placeholder. Images to its left are kept out by starting
@@ -1264,6 +1373,7 @@ impl Images {
         self.drop_all();
         self.failed.clear();
         self.files.clear();
+        self.failures.clear();
         self.pixels.clear();
         self.wanted.clear();
         self.wanted_avatars.clear();
@@ -1858,6 +1968,73 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_past_a_popup_over_its_left_says_which_part_it_shows() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+
+        let mut images = kitty();
+        // A number past a color's three bytes, as most are.
+        images.kitty_id = 0x0200_0000;
+        images.insert_ready(key(7), photo());
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        // Its first row scrolled away.
+        let (area, at) = (Rect::new(1, 0, 4, 4), SignedPosition::from((0, -1)));
+        let mut draw = |images: &mut Images, popup: &str| {
+            terminal
+                .draw(|frame| {
+                    assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2, false)));
+                    let over = Rect::new(0, 0, popup.len() as u16, 1);
+                    frame.render_widget(Paragraph::new(popup.to_string()), over);
+                    images.mend(frame.buffer_mut());
+                })
+                .unwrap()
+                .buffer
+                .clone()
+        };
+        let bare = PLACEHOLDER.to_string();
+        // Kitty's marks for 0 to 3.
+        let marks = ['\u{305}', '\u{30D}', '\u{30E}', '\u{310}'];
+        let said = |row: usize, col: usize| {
+            String::from_iter([PLACEHOLDER, marks[row], marks[col], marks[2]])
+        };
+        let buf = draw(&mut images, "");
+        assert_eq!(buf[(1, 0)].symbol(), said(1, 0));
+        assert!((2..5).all(|x| buf[(x, 0)].symbol() == bare), "by the first");
+
+        let buf = draw(&mut images, "pop");
+        assert_eq!(buf[(3, 0)].symbol(), said(1, 2));
+        assert_eq!(buf[(4, 0)].symbol(), bare, "by the one before it");
+        let buf = draw(&mut images, "popup");
+        assert_eq!(buf[(4, 0)].symbol(), "p", "all covered");
+        assert!(images.drawn.is_empty());
+
+        // The same one drawn over it, as the viewer may: each says its own.
+        for (under, over) in [(1, 3), (3, 1)] {
+            let buf = terminal
+                .draw(|frame| {
+                    for x in [under, over] {
+                        let (area, at) = (Rect::new(x, 0, 4, 2), SignedPosition::from((0, 0)));
+                        assert!(images.draw(frame, area, at, |i| i.get(&preview(7), 4, 2, false)));
+                    }
+                    images.mend(frame.buffer_mut());
+                })
+                .unwrap()
+                .buffer;
+            let over = usize::from(over);
+            for row in 0..2 {
+                let at = |x: usize| buf[(x as u16, row as u16)].symbol();
+                assert_eq!(at(over), said(row, 0));
+                assert!((over + 1..over + 4).all(|x| at(x) == bare));
+                match under {
+                    1 => assert_eq!((at(1), at(2)), (&*said(row, 0), &*bare)),
+                    _ => assert_eq!((at(5), at(6)), (&*said(row, 2), &*bare)),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_images_code_is_found_where_it_starts_drawing_though_its_corner_is_off_the_screen() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -1913,16 +2090,75 @@ mod tests {
             "still cooling down"
         );
 
-        images.files.insert(
-            3,
-            FileState::Failed(std::time::Instant::now() - RETRY_AFTER),
-        );
+        images.files.insert(3, FileState::Failed(Instant::now()));
         images.want(&preview(3), 4, 2, false);
         images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
         assert!(
             matches!(images.files.get(&3), Some(FileState::Downloading)),
             "tried again"
         );
+    }
+
+    #[test]
+    fn a_file_that_keeps_failing_is_tried_less_and_less_often() {
+        let tg = Tg::detached(tokio::sync::mpsc::unbounded_channel().0);
+        let tx = tokio::sync::mpsc::unbounded_channel().0;
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let avatar = ChatPhoto {
+            file_id: 4,
+            path: None,
+            thumbnail: None,
+        };
+        // How many minutes until it's tried again.
+        let wait = |images: &Images, file_id| match images.files.get(&file_id) {
+            Some(FileState::Failed(again)) => {
+                again.duration_since(Instant::now()).as_secs().div_ceil(60)
+            }
+            _ => panic!("not waiting"),
+        };
+        for (try_, minutes) in [1, 2, 4, 8, 16, 32, 60, 60].into_iter().enumerate() {
+            for file_id in [3, 4] {
+                images.on_downloaded(file_id, None);
+                assert_eq!(wait(&images, file_id), minutes, "try {try_}");
+                // Enter on it failing too is no reason to wait longer.
+                images.on_downloaded(file_id, None);
+                assert_eq!(wait(&images, file_id), minutes, "try {try_}");
+                images
+                    .files
+                    .insert(file_id, FileState::Failed(Instant::now()));
+            }
+            images.want(&preview(3), 4, 2, false);
+            images.want_avatar(&avatar, 4, 2);
+            images.fetch(&tg);
+            for file_id in [3, 4] {
+                let state = images.files.get(&file_id);
+                assert!(matches!(state, Some(FileState::Downloading)), "try {try_}");
+            }
+        }
+        // Shown at last, then gone from disk: from the start again.
+        images.on_downloaded(3, Some("/nowhere/3.jpg".into()));
+        let image = encode(&images.picker, photo(), Size::new(4, 2), None).unwrap();
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(3),
+            result: Ok((image, (8, 8))),
+        });
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        images.on_built(ImageEvent {
+            generation: 0,
+            key: key(3),
+            result: Err(image::ImageError::IoError(gone).into()),
+        });
+        assert_eq!(wait(&images, 3), 1);
+    }
+
+    #[test]
+    fn a_file_that_doesnt_decode_stays_so_when_its_download_for_another_app_fails() {
+        let tx = tokio::sync::mpsc::unbounded_channel().0;
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        images.files.insert(3, FileState::Broken);
+        images.on_downloaded(3, None);
+        assert!(images.is_broken(&preview(3)));
     }
 
     #[test]
@@ -2035,15 +2271,11 @@ mod tests {
 
     #[test]
     fn a_failed_download_is_asked_again_without_saying_its_failure_again() {
-        use std::time::Instant;
         assert_eq!(download_to_ask(None), Some(Ask::Reported));
-        let long_ago = Instant::now().checked_sub(RETRY_AFTER).unwrap();
-        assert_eq!(
-            download_to_ask(Some(&FileState::Failed(long_ago))),
-            Some(Ask::Quiet)
-        );
-        let just_now = FileState::Failed(Instant::now());
-        assert_eq!(download_to_ask(Some(&just_now)), None, "cooling down");
+        let over = FileState::Failed(Instant::now());
+        assert_eq!(download_to_ask(Some(&over)), Some(Ask::Quiet));
+        let later = FileState::Failed(Instant::now() + RETRY_AFTER);
+        assert_eq!(download_to_ask(Some(&later)), None, "cooling down");
         assert_eq!(download_to_ask(Some(&FileState::Downloading)), None);
         assert_eq!(download_to_ask(Some(&FileState::Broken)), None);
     }

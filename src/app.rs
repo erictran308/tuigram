@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{self, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -996,6 +997,9 @@ pub struct App {
     pub mouse: crate::mouse::Map,
     /// The decoder thread's word reaches the app through here.
     video_tx: UnboundedSender<VideoEvent>,
+    /// Where what became of showing a file in the file manager comes back.
+    /// None until [`App::run`], so tests and the demo bring up no windows.
+    reveal_tx: Option<UnboundedSender<std::io::Result<()>>>,
     /// `I`: what a chat is, and who's in it.
     pub chat_info: Option<ChatInfo>,
     /// `v`: a message's text, to select part of it and copy that.
@@ -1190,6 +1194,7 @@ impl App {
             inline_video: None,
             mouse: crate::mouse::Map::default(),
             video_tx,
+            reveal_tx: None,
             chat_info: None,
             text_select: None,
             picker: None,
@@ -1306,6 +1311,8 @@ impl App {
         let mut keys =
             EventStream::new().filter(|event| futures::future::ready(!mouse_moved(event)));
         let mut signals = quit_signals();
+        let (reveal_tx, mut reveals) = tokio::sync::mpsc::unbounded_channel();
+        self.reveal_tx = Some(reveal_tx);
         // What broke the terminal, if it went away: the app then closes as
         // `q` closes it, without drawing, and returns this.
         let mut failed: Option<anyhow::Error> = None;
@@ -1508,6 +1515,7 @@ impl App {
                 Some(event) = clipboard.recv() => self.on_clipboard(event),
                 Some(event) = voice_events.recv() => self.on_voice(event),
                 Some(event) = video_events.recv() => self.on_video(event),
+                Some(shown) = reveals.recv() => self.on_revealed(shown),
                 Some(event) = keys.next(), if failed.is_none() => match event {
                     Ok(event) => self.on_terminal_event(event),
                     Err(e) => {
@@ -1829,8 +1837,7 @@ impl App {
                         // manager it can be opened as Enter would.
                         Some(path) => {
                             mark_downloaded(path);
-                            reveal_in_file_manager(path);
-                            self.status = Some(lang::t("Shown in the file manager").into());
+                            self.reveal_downloaded(path);
                         }
                         None => self.status = Some(lang::t("Download failed").into()),
                     }
@@ -2460,6 +2467,7 @@ impl App {
                         let _ = std::fs::remove_file(path);
                     }
                 }
+                self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
                 if let Some(open) = self
                     .open
                     .as_mut()
@@ -2478,6 +2486,7 @@ impl App {
                 if u.message.scheduling_state.is_some() {
                     self.give_back_scheduled(&u.message, &u.error.message);
                 }
+                self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
                 if let Some(open) = self
                     .open
                     .as_mut()
@@ -7646,6 +7655,36 @@ impl App {
         }
     }
 
+    /// A file finished downloading for `O`. The file manager takes the keys
+    /// as it comes up: not while they're going into a message or a popup.
+    fn reveal_downloaded(&mut self, path: &str) {
+        // The media browser has an `O` of its own, and stays up under it.
+        let browser = self.media_menu.take();
+        let busy = self.busy();
+        self.media_menu = browser;
+        if busy {
+            self.status = Some(lang::f(
+                "{name} downloaded: press O on it again to show it",
+                &[("name", &file_name(path))],
+            ));
+            return;
+        }
+        if let Some(tell) = self.reveal_tx.clone() {
+            let path = path.to_string();
+            std::thread::spawn(move || tell.send(reveal_in_file_manager(&path)));
+        }
+    }
+
+    fn on_revealed(&mut self, shown: std::io::Result<()>) {
+        self.status = Some(match shown {
+            Ok(()) => lang::t("Shown in the file manager").into(),
+            Err(e) => lang::f(
+                "Couldn't show it in the file manager: {error}",
+                &[("error", &e)],
+            ),
+        });
+    }
+
     /// Plays voice message `message_id` of the open chat, or pauses it if
     /// it's the one playing.
     fn play_voice(&mut self, message_id: i64, file_id: i32) {
@@ -7706,13 +7745,7 @@ impl App {
             self.open_externally(&path);
             return;
         }
-        // The file name is the sender's.
-        let name = text::clean(
-            &Path::new(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
+        let name = file_name(&path);
         // A slow download can finish while you're busy with something else:
         // a warning popping up then would take keys meant for that.
         if self.busy() {
@@ -7891,6 +7924,26 @@ impl App {
                     targets,
                     selected: 0,
                 })
+            }
+        }
+    }
+
+    /// A message's id changed, as it does once it's sent: what's open about
+    /// it stays about it, so an edit or a deletion still closes it.
+    fn renumber(&mut self, chat_id: i64, old_id: i64, id: i64) {
+        let select = self.text_select.as_mut();
+        let photo = self.photo_view.as_mut();
+        let video = self.video_view.as_mut();
+        let inline = self.inline_video.as_mut();
+        let open = [
+            select.map(|s| (s.chat_id, &mut s.message_id)),
+            photo.map(|p| (p.chat_id, &mut p.message_id)),
+            video.map(|v| (v.chat_id, &mut v.message_id)),
+            inline.map(|i| (i.chat_id, &mut i.message_id)),
+        ];
+        for (chat, message) in open.into_iter().flatten() {
+            if (chat, *message) == (chat_id, old_id) {
+                *message = id;
             }
         }
     }
@@ -9012,8 +9065,9 @@ fn mouse_moved(event: &std::io::Result<Event>) -> bool {
     )
 }
 
-/// The QWERTY key a Cyrillic keycap sits on: `н` is `y`, `р` is `h`, so
-/// commands work without switching layouts. Anything else is left alone.
+/// What the QWERTY key a Russian or Ukrainian keycap sits on types, with
+/// Shift for a capital: `н` is `y`, `Ж` is `:`, so commands work without
+/// switching layouts. Anything else is left alone.
 fn qwerty(c: char) -> char {
     let lower = c.to_lowercase().next().unwrap_or(c);
     let mapped = match lower {
@@ -9028,10 +9082,10 @@ fn qwerty(c: char) -> char {
         'щ' => 'o',
         'з' => 'p',
         'х' => '[',
-        'ъ' => ']',
+        'ъ' | 'ї' => ']',
         'ё' => '`',
         'ф' => 'a',
-        'ы' => 's',
+        'ы' | 'і' => 's',
         'в' => 'd',
         'а' => 'f',
         'п' => 'g',
@@ -9040,7 +9094,7 @@ fn qwerty(c: char) -> char {
         'л' => 'k',
         'д' => 'l',
         'ж' => ';',
-        'э' => '\'',
+        'э' | 'є' => '\'',
         'я' => 'z',
         'ч' => 'x',
         'с' => 'c',
@@ -9052,55 +9106,97 @@ fn qwerty(c: char) -> char {
         'ю' => '.',
         _ => return c,
     };
-    if c.is_uppercase() {
-        mapped.to_ascii_uppercase()
-    } else {
-        mapped
+    match mapped {
+        _ if !c.is_uppercase() => mapped,
+        '[' => '{',
+        ']' => '}',
+        '`' => '~',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        letter => letter.to_ascii_uppercase(),
     }
 }
 
-/// Shows `path` in the file manager rather than opening it: the file
-/// itself picked where the manager answers org.freedesktop.FileManager1
-/// (Nautilus, Dolphin, Nemo…), its folder opened where none does. A
-/// manager the bus has to start answers the call that woke it with a mere
-/// "started", losing what it was told to show: so it's started first,
-/// then told, in a thread that can wait for it to wake.
-fn reveal_in_file_manager(path: &str) {
-    let path = path.to_string();
-    std::thread::spawn(move || {
-        let uri = format!("file://{}", percent_encode(&path));
-        let run = |args: &[String]| {
-            std::process::Command::new("dbus-send")
-                .arg("--session")
-                .arg("--print-reply")
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-        };
-        let started = run(&[
-            "--dest=org.freedesktop.DBus".into(),
-            "/org/freedesktop/DBus".into(),
-            "org.freedesktop.DBus.StartServiceByName".into(),
-            "string:org.freedesktop.FileManager1".into(),
-            "uint32:0".into(),
-        ]);
-        let shown = matches!(started, Ok(s) if s.success())
-            && matches!(
-                run(&[
-                    "--dest=org.freedesktop.FileManager1".into(),
-                    "/org/freedesktop/FileManager1".into(),
-                    "org.freedesktop.FileManager1.ShowItems".into(),
-                    format!("array:string:{uri}"),
-                    "string:".into(),
-                ]),
-                Ok(s) if s.success()
-            );
-        if !shown && let Some(dir) = Path::new(&path).parent() {
-            let _ = open::that_detached(dir);
-        }
-    });
+/// The name of the file at `path`, to show: it's the sender's.
+fn file_name(path: &str) -> String {
+    let name = Path::new(path).file_name().unwrap_or_default();
+    text::clean(&name.to_string_lossy())
+}
+
+/// Shows `path` in the file manager rather than opening it: the file itself
+/// picked in Finder, in Explorer, and where the manager answers
+/// org.freedesktop.FileManager1 (Nautilus, Dolphin, Nemo…); its folder
+/// opened elsewhere. It can take a while: it's for a thread of its own.
+fn reveal_in_file_manager(path: &str) -> std::io::Result<()> {
+    let shown = if cfg!(target_os = "macos") {
+        runs(process::Command::new("/usr/bin/open").arg("-R").arg(path))
+    } else if cfg!(windows) {
+        show_in_explorer(path)
+    } else {
+        show_over_dbus(path)
+    };
+    match Path::new(path).parent() {
+        // Finder's `open` says whether it worked; others may not return
+        // until the file manager is closed.
+        Some(dir) if !shown && cfg!(target_os = "macos") => open::that(dir),
+        Some(dir) if !shown => open::that_detached(dir),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `command`, without a shell, to its end; whether it succeeded.
+fn runs(command: &mut process::Command) -> bool {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Explorer reads its own quoting, not Rust's, and no path on Windows holds
+/// a quote. It says it failed even when it showed the file, so only a
+/// failure to start it counts.
+#[cfg(windows)]
+fn show_in_explorer(path: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let select = format!("/select,\"{}\"", path.replace('/', "\\"));
+    let explorer = process::Command::new("explorer").raw_arg(select).status();
+    explorer.is_ok()
+}
+
+#[cfg(not(windows))]
+fn show_in_explorer(_: &str) -> bool {
+    false
+}
+
+/// A manager the bus has to start answers the call that woke it with a mere
+/// "started", losing what it was told to show: so it's started first, then
+/// told.
+fn show_over_dbus(path: &str) -> bool {
+    let dbus = |args: &[&str]| {
+        runs(
+            process::Command::new("dbus-send")
+                .args(["--session", "--print-reply"])
+                .args(args),
+        )
+    };
+    dbus(&[
+        "--dest=org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.StartServiceByName",
+        "string:org.freedesktop.FileManager1",
+        "uint32:0",
+    ]) && dbus(&[
+        "--dest=org.freedesktop.FileManager1",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
+        &format!("array:string:file://{}", percent_encode(path)),
+        "string:",
+    ])
 }
 
 /// The path part of a `file://` URI: bytes outside a small safe set as
@@ -13965,6 +14061,22 @@ mod tests {
         assert_eq!(qwerty('ю'), '.');
         assert_eq!(qwerty('a'), 'a');
         assert_eq!(qwerty('/'), '/');
+        // The signs Shift gives on a QWERTY keyboard.
+        assert_eq!(
+            "ХЪЖЭБЮЁ".chars().map(qwerty).collect::<String>(),
+            "{}:\"<>~"
+        );
+        // Ukrainian's own letters.
+        assert_eq!("іїєІЇЄ".chars().map(qwerty).collect::<String>(), "s]'S}\"");
+
+        // Shift-ж is `:`, whichever way the terminal tells it.
+        for (c, shift) in [('Ж', KeyModifiers::NONE), ('ж', KeyModifiers::SHIFT)] {
+            let mut app = test_app("layout-colon");
+            app.focus = Focus::Messages;
+            press(&mut app, KeyCode::Char(c), shift);
+            let prompt = app.prompt.expect("the command prompt");
+            assert!(prompt.kind == PromptKind::Command);
+        }
 
         // `н` sits on `y`: it copies as y does, no layout switch needed.
         let mut app = test_app("layout");
@@ -13977,6 +14089,68 @@ mod tests {
         app.focus = Focus::Input;
         press(&mut app, KeyCode::Char('ы'), KeyModifiers::NONE);
         assert_eq!(app.composer.lines().join("\n"), "ы");
+    }
+
+    #[test]
+    fn a_file_downloaded_to_show_waits_while_the_keys_are_in_use() {
+        let mut app = test_app("reveal-busy");
+        app.focus = Focus::Messages;
+        let (_, id) = video_message(&mut app);
+        let downloading = "Downloading to show in the file manager…";
+        let waits = "route.mp4 downloaded: press O on it again to show it";
+        let says = |app: &mut App| {
+            app.on_tg(TgEvent::Downloaded {
+                file_id: 50,
+                path: Some("/nonexistent/route.mp4".into()),
+            });
+            assert!(app.revealing.is_empty());
+            app.status.take()
+        };
+        let press_o = |app: &mut App| press(app, KeyCode::Char('O'), KeyModifiers::NONE);
+        press_o(&mut app);
+        assert_eq!(says(&mut app).as_deref(), Some(downloading), "shown");
+
+        // While you write, and under a popup.
+        press_o(&mut app);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(says(&mut app).as_deref(), Some(waits));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press_o(&mut app);
+        app.delete_menu = Some(DeleteMenu {
+            message_id: id,
+            snippet: "hi".into(),
+            choices: Vec::new(),
+            selected: 0,
+        });
+        assert_eq!(says(&mut app).as_deref(), Some(waits));
+        app.delete_menu = None;
+
+        // The media browser is where O was pressed, unless something is
+        // over it.
+        app.media_menu = Some(crate::search::MediaMenu::new(
+            "has:video".into(),
+            crate::search::parse("has:video").unwrap(),
+        ));
+        app.revealing.insert(50);
+        app.status = Some(downloading.into());
+        assert_eq!(says(&mut app).as_deref(), Some(downloading), "shown");
+        assert!(app.media_menu.is_some(), "it stays");
+        app.revealing.insert(50);
+        app.confirm = Some(Confirm::new("?", Vec::new(), Confirmed::Logout));
+        assert_eq!(says(&mut app).as_deref(), Some(waits));
+        assert!(app.media_menu.is_some());
+    }
+
+    #[test]
+    fn what_became_of_showing_a_file_is_said_once_its_known() {
+        let mut app = test_app("reveal-said");
+        app.on_revealed(Ok(()));
+        assert_eq!(app.status.as_deref(), Some("Shown in the file manager"));
+        app.on_revealed(Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Couldn't show it in the file manager: entity not found")
+        );
     }
 
     #[test]
@@ -14048,6 +14222,56 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_a_popup_covers_the_left_of_still_says_which_part_shows() {
+        use crate::images::{Key, PLACEHOLDER};
+
+        let mut app = test_app("covered-picture");
+        app.focus = Focus::Messages;
+        let (_, id) = video_message(&mut app);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        (msg.outgoing, msg.video) = (true, None);
+        // Short, for a popup narrow enough to leave its right uncovered.
+        msg.text = "look at this".into();
+        msg.styles.clear();
+        screen_of(&mut app, 140);
+        let (cols, rows) = app.images.wanted_sizes()[0];
+        let key = Key {
+            file_id: 51,
+            cols,
+            rows,
+            thumbnail: false,
+            avatar: false,
+            round: false,
+        };
+        app.images
+            .insert_ready(key, image::DynamicImage::new_rgb8(240, 240));
+        // Where a row of the picture starts, and the mark for which of its
+        // columns that is.
+        let starts = |app: &mut App| -> Vec<(u16, Option<char>)> {
+            let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+            terminal.draw(|f| ui::draw(f, app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let picture = |x: u16, y: u16| buf[(x, y)].symbol().starts_with(PLACEHOLDER);
+            (0..20)
+                .flat_map(|y| (1..140).map(move |x| (x, y)))
+                .filter(|&(x, y)| picture(x, y) && !picture(x - 1, y))
+                .map(|(x, y)| (x, buf[(x, y)].symbol().chars().nth(2)))
+                .collect()
+        };
+        let whole = starts(&mut app);
+        let (left, first) = whole[0];
+        assert!(whole.iter().all(|&start| start == (left, first)));
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.delete_menu.is_some());
+        let cut = starts(&mut app);
+        assert!(cut.iter().any(|&(x, _)| x > left), "the popup's over it");
+        for (x, mark) in cut {
+            let column = usize::from(x - left);
+            assert_eq!(mark, Some(crate::video::DIACRITICS[column]), "{column}");
+        }
+    }
+
+    #[test]
     fn v_takes_nothing_telegram_says_cant_be_saved_nor_a_message_without_text() {
         let mut app = test_app("select-none");
         app.focus = Focus::Messages;
@@ -14109,16 +14333,25 @@ mod tests {
             Some("The message was edited: v selects again")
         );
 
+        // One that gets its real id meanwhile, once it's sent, is the same.
+        let sent = id + 512;
         press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
-        assert!(app.text_select.is_some());
-        let deleted = Update::DeleteMessages(tdlib_rs::types::UpdateDeleteMessages {
-            chat_id,
-            message_ids: vec![id],
-            is_permanent: true,
-            from_cache: false,
-        });
-        app.on_tg(TgEvent::Update(Box::new(deleted)));
-        assert!(app.text_select.is_none());
+        app.renumber(chat_id + 1, id, sent);
+        assert_eq!(app.text_select.as_ref().unwrap().message_id, id);
+        app.renumber(chat_id, id, sent);
+        let mut delete = |id| {
+            let deleted = tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![id],
+                is_permanent: true,
+                from_cache: false,
+            };
+            let update = Update::DeleteMessages(deleted);
+            app.on_tg(TgEvent::Update(Box::new(update)));
+            app.text_select.is_none()
+        };
+        assert!(!delete(id + 1));
+        assert!(delete(sent));
     }
     /// Adds a photo shown only while open, lasting 10 seconds once opened,
     /// as the newest message of the open chat, under the cursor.
