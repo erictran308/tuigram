@@ -1,4 +1,5 @@
 /target
+.DS_Store
 
 # Secrets: API credentials and the TDLib database (holds your login session)
 .env
