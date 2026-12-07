@@ -209,9 +209,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its unread marker goes too." => "Метка «непрочитано» тоже снимется.",
         "Mark all its topics as read?" => "Отметить все его темы прочитанными?",
         "Every topic in it shows as read," => "Все его темы покажутся прочитанными,",
-        "Its topics are read" => "Его темы прочитаны",
+        "Marked the topics of {forum} as read" => "Отмечены прочитанными темы «{forum}»",
         "Still reading the topics of {forum}" => "Ещё читаются темы «{forum}»",
-        "Its topics couldn't be read" => "Его темы не удалось прочитать",
+        "Couldn't read the topics of {forum}" => "Не удалось прочитать темы «{forum}»",
         "Open a chat with someone to start a secret chat with them" => {
             "Откройте чат с человеком, чтобы начать с ним секретный чат"
         }
@@ -857,8 +857,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Mute or unmute the chat" => "Выключить / включить уведомления чата",
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
-        "Mark the whole chat as read (asks first)" => {
-            "Отметить весь чат прочитанным (сначала спросит)"
+        "Mark the whole chat as read (asks first), and go to the next unread one" => {
+            "Отметить весь чат прочитанным (сначала спросит) и перейти к следующему непрочитанному"
         }
         "Clear the filter" => "Сбросить фильтр",
         "Forum topics" => "Темы форума",

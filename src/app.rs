@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
-use crate::chats::{Badge, Chats, List, Peer, Presence};
+use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
 use crate::chime::{self, Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
@@ -4570,8 +4570,8 @@ impl App {
     /// forum's newest message, which is one topic's — so a forum is read
     /// topic by topic, from its topics.
     fn ask_to_read_chat(&mut self) {
-        // What `y` would read, and how much is unread meanwhile.
-        let (chat_id, topic, unread, name) = match self.focus {
+        // What `y` would read.
+        let (chat_id, topic, name) = match self.focus {
             Focus::Topics => {
                 let Some(forum) = self.forum.as_ref() else {
                     return;
@@ -4579,46 +4579,29 @@ impl App {
                 let Some(topic) = forum.current() else {
                     return;
                 };
-                (
-                    forum.chat_id,
-                    Some(topic.id),
-                    topic.unread,
-                    topic.name.clone(),
-                )
+                (forum.chat_id, Some(topic.id), topic.name.clone())
             }
             _ => {
                 let Some(chat_id) = self.selected else {
                     return;
                 };
-                // Reading the chat would leave every topic but the newest's
-                // unread, so its topics are read together.
-                if self.chats.is_forum(chat_id) {
-                    self.ask_to_read_forum(chat_id);
-                    return;
-                }
-                // Read from here, a secret chat's messages would start their
-                // self-destruct timers unseen.
-                if self.chats.is_secret(chat_id) {
-                    self.status = Some(lang::t("Open a secret chat to read it").into());
-                    return;
-                }
                 let Some(chat) = self.chats.get(chat_id) else {
                     return;
                 };
-                (chat_id, None, chat.unread, chat.title.clone())
+                (chat_id, None, chat.title.clone())
             }
         };
+        if let Some(why) = self.cant_read(chat_id, topic) {
+            self.status = Some(why);
+            return;
+        }
+        // Reading the chat would leave every topic but the newest's unread,
+        // so its topics are read together.
+        if topic.is_none() && self.chats.is_forum(chat_id) {
+            self.ask_to_read_forum(chat_id);
+            return;
+        }
         let marked = topic.is_none() && self.chats.get(chat_id).is_some_and(|c| c.marked_unread);
-        if unread == 0 && !marked {
-            self.status = Some(lang::t("Nothing unread in it").into());
-            return;
-        }
-        if unread > 0 && self.read_newest(chat_id, topic) == 0 {
-            // viewMessages reads up to an id, which TDLib gives with the chat
-            // or topic: without one, nothing would be read.
-            self.status = Some(lang::t("Its messages aren't loaded yet").into());
-            return;
-        }
         let mut lines = vec![
             name,
             lang::t("Everything in it shows as read,").into(),
@@ -4637,20 +4620,45 @@ impl App {
         self.confirm = Some(confirm);
     }
 
+    /// Why `R` won't read a chat, or a topic in it, for now, if it won't.
+    fn cant_read(&self, chat_id: i64, topic: Option<i32>) -> Option<String> {
+        if topic.is_none() && self.chats.is_forum(chat_id) {
+            // A second read would drop the first's answers, leaving it partly
+            // read; every read ends, answered or not.
+            let read = self.read_forum.as_ref()?;
+            let forum = self.chats.title(read.chat_id).unwrap_or_default();
+            return Some(lang::f(
+                "Still reading the topics of {forum}",
+                &[("forum", &forum)],
+            ));
+        }
+        // Read from the list, a secret chat's messages would start their
+        // self-destruct timers unseen.
+        if self.chats.is_secret(chat_id) {
+            return Some(lang::t("Open a secret chat to read it").into());
+        }
+        let (unread, marked) = match topic {
+            Some(id) => (self.forum.as_ref()?.get(id)?.unread, false),
+            None => {
+                let chat = self.chats.get(chat_id)?;
+                (chat.unread, chat.marked_unread)
+            }
+        };
+        if unread == 0 && !marked {
+            return Some(lang::t("Nothing unread in it").into());
+        }
+        // viewMessages reads up to an id, which TDLib gives with the chat or
+        // topic: without one, nothing would be read.
+        if unread > 0 && self.read_newest(chat_id, topic) == 0 {
+            return Some(lang::t("Its messages aren't loaded yet").into());
+        }
+        None
+    }
+
     /// The ask for a forum picked in the chat list. Its topics aren't
     /// known here, so the ask names none: it says what reading does and
     /// reads them all once agreed ([`App::read_forum`]).
     fn ask_to_read_forum(&mut self, chat_id: i64) {
-        // A second read would drop the first's answers, leaving it partly
-        // read; every read ends, answered or not.
-        if let Some(read) = &self.read_forum {
-            let forum = self.chats.title(read.chat_id).unwrap_or_default();
-            self.status = Some(lang::f(
-                "Still reading the topics of {forum}",
-                &[("forum", &forum)],
-            ));
-            return;
-        }
         let Some(chat) = self.chats.get(chat_id) else {
             return;
         };
@@ -4708,7 +4716,11 @@ impl App {
         let Some(page) = page else {
             // Not read whole, it isn't said to be, nor the chat marked read.
             self.read_forum = None;
-            self.status = Some(lang::t("Its topics couldn't be read").into());
+            let forum = self.chats.title(chat_id).unwrap_or_default();
+            self.status = Some(lang::f(
+                "Couldn't read the topics of {forum}",
+                &[("forum", &forum)],
+            ));
             return;
         };
         let next = topics::Offset {
@@ -4792,7 +4804,11 @@ impl App {
         // TDLib recounts the row only when the chat itself is viewed, so it's
         // read too, which also clears a mark set by hand.
         self.mark_chat_read(read.chat_id, None);
-        self.status = Some(lang::t("Its topics are read").into());
+        let forum = self.chats.title(read.chat_id).unwrap_or_default();
+        self.status = Some(lang::f(
+            "Marked the topics of {forum} as read",
+            &[("forum", &forum)],
+        ));
     }
 
     /// The newest message of this chat, or of this topic in it, which
@@ -4826,7 +4842,7 @@ impl App {
     }
 
     /// `R`'s read receipt, sent only once its `Confirm` was agreed to, and
-    /// never for a secret chat (see [`App::ask_to_read_chat`]): views
+    /// never for a secret chat (see [`App::cant_read`]): views
     /// `newest`, which reads everything up to it.
     fn read_up_to(&mut self, chat_id: i64, topic: Option<i32>, newest: i64) {
         self.tg.view_messages(chat_id, topic, vec![newest]);
@@ -7834,9 +7850,18 @@ impl App {
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
                         Confirmed::Leave(chat_id) => self.tg.leave_chat(chat_id),
                         Confirmed::ReadChat { chat_id, topic } => {
-                            self.mark_chat_read(chat_id, topic)
+                            // Asked again: what it said may have changed.
+                            if let Some(why) = self.cant_read(chat_id, topic) {
+                                self.status = Some(why);
+                            } else {
+                                self.mark_chat_read(chat_id, topic);
+                                self.move_past_read(chat_id);
+                            }
                         }
-                        Confirmed::ReadForum { chat_id } => self.read_forum(chat_id),
+                        Confirmed::ReadForum { chat_id } => {
+                            self.read_forum(chat_id);
+                            self.move_past_read(chat_id);
+                        }
                         Confirmed::Logout => self.log_out(),
                         Confirmed::StartSecret { user_id, with } => {
                             let request = format!("{} {with}", lang::t("a secret chat with"));
@@ -8574,6 +8599,35 @@ impl App {
         }
     }
 
+    /// `R` agreed to in the chat list, and its read started: the cursor goes
+    /// on to the next unread chat below that `R` can read
+    /// ([`App::cant_read`]), so it can go down the list one chat after
+    /// another, or else to the one that takes its row. It stops on a forum
+    /// that waits for another's read to end, rather than leave it behind
+    /// unread. It goes at once, not when the read lands, which can be seconds
+    /// later for a forum, with the cursor or the list somewhere else.
+    fn move_past_read(&mut self, chat_id: i64) {
+        if self.focus != Focus::Chats || self.selected != Some(chat_id) {
+            return;
+        }
+        let ids = self.chats.ids();
+        let Some(row) = ids.iter().position(|&id| id == chat_id) else {
+            return;
+        };
+        let reading = self.read_forum.as_ref().map(|r| r.chat_id);
+        let next = (row + 1..ids.len())
+            .find(|&i| {
+                let id = ids[i];
+                let waits = self.chats.is_forum(id) && reading != Some(id);
+                self.chats.get(id).is_some_and(Chat::is_unread)
+                    && (waits || self.cant_read(id, None).is_none())
+            })
+            .or_else(|| self.chats.drops_once_read(chat_id).then_some(row + 1));
+        if let Some(next) = next {
+            self.select_chat_at(next);
+        }
+    }
+
     /// Moves the chat list cursor by `delta` rows, clamped to the list.
     fn move_chat_cursor(&mut self, delta: isize) {
         let ids = self.chats.ids();
@@ -8588,9 +8642,15 @@ impl App {
             Some(current) => current.saturating_add_signed(delta).min(last),
             None => 0,
         };
-        self.selected = Some(ids[index]);
+        self.select_chat_at(index);
+    }
 
-        if index + LOAD_AHEAD >= last {
+    /// Puts the chat list cursor on a row, loading more chats near the end.
+    fn select_chat_at(&mut self, index: usize) {
+        let ids = self.chats.ids();
+        let near_end = index + LOAD_AHEAD >= ids.len() - 1;
+        self.selected = Some(ids[index]);
+        if near_end {
             self.load_more_chats(self.chats.shown());
         }
     }
@@ -12699,6 +12759,212 @@ mod tests {
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
     }
 
+    /// An app with these chats last in its list, by id and unread count,
+    /// the cursor on `selected`.
+    fn app_with_chats(tag: &str, chats: &[(i64, i32)], selected: i64) -> App {
+        let mut app = test_app(tag);
+        for &(id, unread) in chats {
+            let chat = app.chats.add_local(id, "Catch up", None);
+            chat.unread = unread;
+            chat.last_message = 42;
+        }
+        app.focus = Focus::Chats;
+        app.selected = Some(selected);
+        app.chats.refresh();
+        app
+    }
+
+    /// `R`, and `y` once it counts.
+    fn read_with_r(app: &mut App) {
+        press(app, KeyCode::Char('R'), KeyModifiers::NONE);
+        agree(app);
+    }
+
+    /// `y` to what's asked, once it counts.
+    fn agree(app: &mut App) {
+        app.confirm.as_mut().expect("asks first").shown =
+            Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "read");
+    }
+
+    /// TDLib's update once a chat's read lands.
+    fn read_lands(app: &mut App, chat_id: i64) {
+        app.on_update(Update::ChatReadInbox(
+            tdlib_rs::types::UpdateChatReadInbox {
+                chat_id,
+                last_read_inbox_message_id: 42,
+                unread_count: 0,
+            },
+        ));
+        app.chats.refresh();
+        assert!(!app.chats.get(chat_id).unwrap().is_unread());
+    }
+
+    #[test]
+    fn r_takes_the_cursor_on_to_the_next_unread_chat() {
+        let (quiet, above, read, next) = (7134, 7135, 7136, 7137);
+        let chats = [(quiet, 0), (above, 2), (read, 2), (next, 2)];
+        let mut app = app_with_chats("mark-read-next", &chats, read);
+        read_with_r(&mut app);
+        assert_eq!(app.selected, Some(next));
+
+        // A message elsewhere moves every row down before the read lands.
+        app.chats.set_unread(quiet, 1);
+        app.chats.refresh();
+        read_lands(&mut app, read);
+        assert_eq!(app.selected, Some(next), "still that chat");
+    }
+
+    #[test]
+    fn a_read_landing_late_leaves_the_cursor_where_it_was_moved() {
+        let (quiet, above, read, next) = (7134, 7135, 7136, 7137);
+        let chats = [(quiet, 0), (above, 2), (read, 2), (next, 2)];
+        let mut app = app_with_chats("mark-read-late", &chats, read);
+        read_with_r(&mut app);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.selected, Some(read), "back on it");
+
+        app.chats.set_unread(quiet, 1);
+        app.chats.refresh();
+        read_lands(&mut app, read);
+        assert_eq!(app.selected, Some(read));
+    }
+
+    #[test]
+    fn r_skips_read_chats_pinned_above_the_unread_ones() {
+        let (first, second, unread) = (7134, 7135, 7136);
+        let mut app = app_with_chats("mark-read-pinned", &[(unread, 2)], unread);
+        for (id, unread) in [(first, 2), (second, 0)] {
+            let chat = app.chats.add_local(id, "Pinned", None);
+            chat.unread = unread;
+            chat.last_message = 42;
+            chat.set_pinned(List::Main, true);
+            // `R` takes a forum whose count says nothing is unread, too.
+            chat.peer = (id == second).then_some(Peer::Supergroup(id));
+        }
+        app.chats.set_forum(second, true);
+        app.selected = Some(first);
+        app.chats.refresh();
+        read_with_r(&mut app);
+        let selected = app.chats.get(app.selected.unwrap()).unwrap();
+        assert!(selected.is_unread() && !selected.pinned(List::Main));
+    }
+
+    #[test]
+    fn r_on_the_last_unread_chat_leaves_the_cursor_on_its_row() {
+        let (above, last) = (7134, 7135);
+        let mut app = app_with_chats("mark-read-last", &[(above, 2), (last, 2)], last);
+        let row = |app: &App, chat| app.chats.ids().iter().position(|&id| Some(id) == chat);
+        let before = row(&app, Some(last));
+        read_with_r(&mut app);
+        read_lands(&mut app, last);
+        assert!(row(&app, Some(last)) > before, "older, it drops");
+        assert_eq!(row(&app, app.selected), before);
+    }
+
+    #[test]
+    fn r_on_a_chat_that_keeps_its_place_leaves_the_cursor_on_it() {
+        let (pinned, below) = (7134, 7135);
+        let mut app = app_with_chats("mark-read-stays", &[(below, 0)], below);
+        for id in app.chats.ids().to_vec() {
+            app.chats.set_unread(id, 0);
+            app.chats.set_marked_unread(id, false);
+        }
+        let chat = app.chats.add_local(pinned, "Pinned", None);
+        chat.unread = 2;
+        chat.last_message = 42;
+        chat.set_pinned(List::Main, true);
+        app.selected = Some(pinned);
+        app.chats.refresh();
+        let before = app.chats.ids().to_vec();
+        read_with_r(&mut app);
+        read_lands(&mut app, pinned);
+        assert_eq!(app.chats.ids(), before, "it keeps its place");
+        assert_eq!(app.selected, Some(pinned));
+    }
+
+    #[test]
+    fn r_leaves_a_cursor_that_is_on_another_chat_by_then() {
+        let (elsewhere, read, next) = (7134, 7135, 7136);
+        let chats = [(elsewhere, 2), (read, 2), (next, 2)];
+        let mut app = app_with_chats("mark-read-elsewhere", &chats, read);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        app.selected = Some(elsewhere);
+        agree(&mut app);
+        assert_eq!(app.selected, Some(elsewhere));
+    }
+
+    #[test]
+    fn r_stays_on_a_chat_it_can_no_longer_read_at_the_y() {
+        let (read, next) = (7134, 7135);
+        let mut app = app_with_chats("mark-read-gone", &[(read, 2), (next, 2)], read);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        // Its last message is deleted while it asks.
+        app.chats.set_last_message(read, None, &[]);
+        agree(&mut app);
+        assert_eq!(app.selected, Some(read));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Its messages aren't loaded yet")
+        );
+    }
+
+    #[test]
+    fn r_skips_the_forum_being_read_but_stops_on_another() {
+        let (above, forum, other, plain) = (7134, 7135, 7136, 7137);
+        let mut app = app_with_chats("mark-read-forum-next", &[(above, 2)], above);
+        for id in [forum, other, plain] {
+            let chat = app.chats.add_local(id, "Catch up", None);
+            chat.unread = 2;
+            chat.last_message = 42;
+            chat.peer = (id != plain).then_some(Peer::Supergroup(id));
+        }
+        app.chats.set_forum(forum, true);
+        app.chats.set_forum(other, true);
+        app.chats.refresh();
+
+        read_with_r(&mut app);
+        assert_eq!(app.selected, Some(forum), "none is being read yet");
+        read_with_r(&mut app);
+        assert!(app.read_forum.is_some(), "not answered yet");
+        assert_eq!(app.selected, Some(other), "not left behind unread");
+        app.selected = Some(above);
+        read_with_r(&mut app);
+        assert_eq!(app.selected, Some(other), "past the one being read");
+    }
+
+    #[test]
+    fn r_on_a_topic_leaves_the_chat_list_cursor_on_its_forum() {
+        let mut app = app_with_chats("mark-read-topic-cursor", &[(7134, 2)], 7134);
+        crate::demo::show_forum(&mut app);
+        let forum = app.forum.as_mut().unwrap();
+        let chat_id = forum.chat_id;
+        let mut topic = crate::topics::Topic::local(77, "Fresh", 0, 3, "unread things");
+        topic.newest = 100;
+        forum.add_local(topic);
+        forum.selected = Some(77);
+        app.selected = Some(chat_id);
+        app.chats.refresh();
+        read_with_r(&mut app);
+        assert_eq!(app.selected, Some(chat_id));
+    }
+
+    #[test]
+    fn r_skips_secret_chats_and_ones_whose_messages_are_not_loaded() {
+        let (read, secret, unloaded, next) = (7134, 7135, 7136, 7137);
+        let mut app = app_with_chats("mark-read-refused", &[(read, 2)], read);
+        for id in [secret, unloaded, next] {
+            let chat = app.chats.add_local(id, "Catch up", None);
+            chat.unread = 2;
+            chat.last_message = if id == unloaded { 0 } else { 42 };
+            chat.secret_id = (id == secret).then_some(9);
+        }
+        app.chats.refresh();
+        read_with_r(&mut app);
+        assert_eq!(app.selected, Some(next));
+    }
+
     #[test]
     fn r_when_there_is_nothing_to_read_says_so_without_asking() {
         let mut app = test_app("mark-read-nothing");
@@ -12826,7 +13092,9 @@ mod tests {
             topic: Some(Box::new(topic(13, "Quiet", 1, 0))),
         });
         assert!(app.read_forum.is_none(), "nothing owed");
-        assert_eq!(app.status.as_deref(), Some("Its topics are read"));
+        let forum = app.chats.title(forum_id).unwrap();
+        let said = format!("Marked the topics of {forum} as read");
+        assert_eq!(app.status, Some(said), "named: the cursor has moved on");
     }
 
     #[test]
@@ -12954,7 +13222,9 @@ mod tests {
             page: None,
         });
         assert!(app.read_forum.is_none());
-        assert_eq!(app.status.as_deref(), Some("Its topics couldn't be read"));
+        let forum = app.chats.title(forum_id).unwrap();
+        let said = format!("Couldn't read the topics of {forum}");
+        assert_eq!(app.status, Some(said));
     }
 
     #[test]

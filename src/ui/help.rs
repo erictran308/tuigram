@@ -85,7 +85,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
             ),
-            ("R", lang::key("Mark the whole chat as read (asks first)")),
+            (
+                "R",
+                lang::key(
+                    "Mark the whole chat as read (asks first), and go to the next unread one",
+                ),
+            ),
             ("Esc", lang::key("Clear the filter")),
         ],
     ),

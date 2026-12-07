@@ -130,6 +130,11 @@ fn archive() -> &'static str {
 }
 
 impl Chat {
+    /// It has unread messages, or was marked as unread by hand.
+    pub fn is_unread(&self) -> bool {
+        self.unread > 0 || self.marked_unread
+    }
+
     /// TDLib's order of the chat in a list; 0 if it isn't in it.
     fn order(&self, list: List) -> i64 {
         self.positions.get(&list).map_or(0, |p| p.order)
@@ -531,11 +536,7 @@ impl Chats {
 
     /// Call when a chat is opened, before it's marked as read.
     pub fn opened(&mut self, chat_id: i64) {
-        self.held = Some(chat_id).filter(|id| {
-            self.by_id
-                .get(id)
-                .is_some_and(|c| c.unread > 0 || c.marked_unread)
-        });
+        self.held = Some(chat_id).filter(|id| self.by_id.get(id).is_some_and(Chat::is_unread));
         self.dirty = true;
     }
 
@@ -560,14 +561,31 @@ impl Chats {
             });
             self.sorted = sorted;
         }
-        // Pinned chats stay on top, as you put them; unread ones come next.
-        let (by_id, held) = (&self.by_id, self.held);
-        self.sorted.sort_unstable_by_key(|&id| {
-            let chat = &by_id[&id];
-            let unread = chat.unread > 0 || chat.marked_unread || held == Some(id);
-            std::cmp::Reverse((chat.pinned(list), unread, chat.order(list), id))
+        let mut sorted = std::mem::take(&mut self.sorted);
+        sorted.sort_unstable_by_key(|&id| {
+            let unread = self.by_id[&id].is_unread();
+            std::cmp::Reverse(self.rank(id, unread))
         });
+        self.sorted = sorted;
         self.dirty = false;
+    }
+
+    /// A chat's place in the list shown, highest first: pinned chats stay on
+    /// top, as you put them; unread ones come next.
+    fn rank(&self, id: i64, unread: bool) -> (bool, bool, i64, i64) {
+        let chat = &self.by_id[&id];
+        let unread = unread || self.held == Some(id);
+        (chat.pinned(self.shown), unread, chat.order(self.shown), id)
+    }
+
+    /// Once a chat in the list is read, the one listed after it takes its
+    /// row.
+    pub fn drops_once_read(&self, chat_id: i64) -> bool {
+        let mut from = self.sorted.iter().skip_while(|&&id| id != chat_id);
+        let (Some(&chat), Some(&next)) = (from.next(), from.next()) else {
+            return false;
+        };
+        self.rank(next, self.by_id[&next].is_unread()) > self.rank(chat, false)
     }
 
     /// Lists only chats whose title contains `query`; empty lists them all.

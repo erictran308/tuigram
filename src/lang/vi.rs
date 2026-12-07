@@ -205,9 +205,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Its unread marker goes too." => "Dấu chưa đọc của nó cũng biến mất.",
         "Mark all its topics as read?" => "Đánh dấu tất cả chủ đề của nó là đã đọc?",
         "Every topic in it shows as read," => "Mọi chủ đề trong đó sẽ hiển thị là đã đọc,",
-        "Its topics are read" => "Các chủ đề của nó đã được đọc",
-        "Still reading the topics of {forum}" => "Vẫn đang đọc các chủ đề của {forum}",
-        "Its topics couldn't be read" => "Không thể đọc các chủ đề của nó",
+        "Marked the topics of {forum} as read" => "Đã đánh dấu đọc các chủ đề của {forum}",
+        "Still reading the topics of {forum}" => "Vẫn đang đánh dấu đã đọc các chủ đề của {forum}",
+        "Couldn't read the topics of {forum}" => "Không thể đánh dấu đã đọc các chủ đề của {forum}",
         "Open a chat with someone to start a secret chat with them" => {
             "Hãy mở cuộc trò chuyện với một người để bắt đầu cuộc trò chuyện bí mật với họ"
         }
@@ -809,8 +809,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Archive the chat, or move it out of the archive" => {
             "Lưu trữ cuộc trò chuyện, hoặc đưa ra khỏi lưu trữ"
         }
-        "Mark the whole chat as read (asks first)" => {
-            "Đánh dấu toàn bộ cuộc trò chuyện là đã đọc (hỏi trước)"
+        "Mark the whole chat as read (asks first), and go to the next unread one" => {
+            "Đánh dấu toàn bộ cuộc trò chuyện là đã đọc (hỏi trước), rồi đến cuộc trò chuyện chưa đọc tiếp theo"
         }
         "Clear the filter" => "Xóa bộ lọc",
         "Forum topics" => "Chủ đề diễn đàn",
