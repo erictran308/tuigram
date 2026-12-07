@@ -20,7 +20,7 @@ use tdlib_rs::types::{
 use crate::draft::Draft;
 use crate::images::Thumbnail;
 use crate::lang;
-use crate::messages::{Sender, decode_minithumbnail, without_spoilers};
+use crate::messages::{Sender, decode_minithumbnail, one_line, without_spoilers};
 use crate::search;
 use crate::secret::Secret;
 use crate::service::Service;
@@ -282,6 +282,8 @@ pub struct Chats {
     presence: HashMap<i64, Presence>,
     /// User ids of bots, which have no last seen.
     bots: HashSet<i64>,
+    /// Why Telegram restricts someone for you, by user id, in its words.
+    restrictions: HashMap<i64, String>,
     /// Secret chats, by TDLib's secret chat id.
     secrets: HashMap<i32, Secret>,
 }
@@ -813,6 +815,22 @@ impl Chats {
         self.bots.contains(&user_id)
     }
 
+    /// Telegram's restriction on someone, from `updateUser`. One without a
+    /// reason only covers their media, as 18+.
+    pub fn set_restriction(&mut self, user_id: i64, info: Option<&types::RestrictionInfo>) {
+        match info.filter(|i| !i.restriction_reason.is_empty()) {
+            Some(info) => self
+                .restrictions
+                .insert(user_id, one_line(&info.restriction_reason)),
+            None => self.restrictions.remove(&user_id),
+        };
+    }
+
+    /// Why Telegram restricts someone for you, if it does.
+    pub fn restriction(&self, user_id: i64) -> Option<&str> {
+        self.restrictions.get(&user_id).map(String::as_str)
+    }
+
     /// What to say about anyone, as for a chat with them: that they're a
     /// bot, or when they were last on Telegram, if TDLib told.
     pub fn user_seen(&self, user_id: i64) -> Option<Seen> {
@@ -1169,6 +1187,7 @@ fn labeled_text(content: &MessageContent, text: impl Fn(&FormattedText) -> Strin
             format!("[{} {}]", lang::t("Sticker"), m.sticker.emoji)
         }
         MessageContent::MessagePoll(m) => labeled(lang::t("Poll"), &m.poll.question),
+        MessageContent::MessageGame(m) => format!("[{}] {}", lang::t("Game"), m.game.title),
         MessageContent::MessageLocation(_) => format!("[{}]", lang::t("Location")),
         MessageContent::MessageContact(_) => format!("[{}]", lang::t("Contact")),
         MessageContent::MessageExpiredPhoto => {

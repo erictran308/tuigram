@@ -27,9 +27,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "{who} started a secret chat, which this computer took anyway: :leave ends it" => {
             "{who} đã bắt đầu cuộc trò chuyện bí mật, và máy tính này vẫn nhận nó: :leave để kết thúc"
         }
-        "With {with}. It's end-to-end encrypted, and kept only" => {
-            "Với {with}. Được mã hóa đầu cuối và chỉ được lưu"
-        }
+        "It's end-to-end encrypted, and kept only" => "Được mã hóa đầu cuối và chỉ được lưu",
         "on this computer and on the device of theirs that" => {
             "trên máy tính này và trên thiết bị mà người kia"
         }
@@ -179,7 +177,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "New message" => "Tin nhắn mới",
         "Open the group or channel to leave first" => "Hãy mở nhóm hoặc kênh muốn rời trước",
         "End this secret chat?" => "Kết thúc cuộc trò chuyện bí mật này?",
-        "With" => "Với",
+        "With {name}." => "Với {name}.",
         "Nothing more can be sent in it, by either of you," => {
             "Cả hai bạn sẽ không gửi được gì vào đó nữa,"
         }
@@ -290,6 +288,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pressed" => "Đã nhấn",
         "That message isn't loaded any more" => "Tin nhắn đó không còn được tải",
         "The bot's link isn't a web address" => "Liên kết của bot không phải địa chỉ web",
+        "The bot sent a link: press its button again to open it" => {
+            "Bot đã gửi một liên kết: nhấn lại nút của bot để mở"
+        }
+        "The web app's address isn't the one you agreed to, so it wasn't opened" => {
+            "Địa chỉ của ứng dụng web không phải địa chỉ bạn đã đồng ý nên nó không được mở"
+        }
+        "The web app is ready: press its button again to open it" => {
+            "Ứng dụng web đã sẵn sàng: nhấn lại nút của nó để mở"
+        }
         "Messages in secret chats can't be forwarded" => {
             "Không thể chuyển tiếp tin nhắn trong cuộc trò chuyện bí mật"
         }
@@ -331,6 +338,18 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "(has non-Latin letters)" => "(có chữ cái không phải Latinh)",
         "Open this link?" => "Mở liên kết này?",
+        "Open this web app?" => "Mở ứng dụng web này?",
+        // As wide as "The text says: ".
+        "Bot:           " => "Bot:           ",
+        "It opens in your browser signed in as you: the bot learns your name, username, photo and language." => {
+            "Ứng dụng mở trong trình duyệt dưới tên bạn: bot sẽ biết tên, tên người dùng, ảnh và ngôn ngữ của bạn."
+        }
+        "Your browser keeps its address, which signs you in to the bot for a while." => {
+            "Trình duyệt sẽ lưu địa chỉ, địa chỉ này giúp đăng nhập vào bot dưới tên bạn trong một thời gian."
+        }
+        "Parts that need Telegram's own apps, such as its main button, won't work." => {
+            "Những phần cần ứng dụng Telegram chính thức, như nút chính của nó, sẽ không hoạt động."
+        }
         "Open" => "Mở",
         "Files like this can run programs on your computer." => {
             "Những tệp như thế này có thể chạy chương trình trên máy tính của bạn."
@@ -430,11 +449,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Only Telegram's own apps can do this" => {
             "Chỉ ứng dụng Telegram chính thức mới làm được việc này"
         }
-        "Web apps only open in Telegram's own apps" => {
-            "Ứng dụng web chỉ mở được trong ứng dụng Telegram chính thức"
+        "Asks the bot for its game, then opens it in your browser, asking first" => {
+            "Lấy trò chơi từ bot, rồi mở trong trình duyệt, có hỏi trước"
         }
-        "Games only run in Telegram's own apps" => {
-            "Trò chơi chỉ chạy được trong ứng dụng Telegram chính thức"
+        "Opens {host} in your browser signed in as you, asking first" => {
+            "Mở {host} trong trình duyệt, đăng nhập bằng tài khoản của bạn, có hỏi trước"
+        }
+        "This web app's address isn't https" => "Địa chỉ của ứng dụng web này không phải https",
+        "This web app answers only through Telegram's own apps" => {
+            "Ứng dụng web này chỉ trả lời qua ứng dụng Telegram chính thức"
         }
         "Payments only work in Telegram's own apps" => {
             "Thanh toán chỉ dùng được trong ứng dụng Telegram chính thức"
@@ -472,6 +495,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Video message" => "Tin nhắn video",
         "Sticker" => "Nhãn dán",
         "Poll" => "Bình chọn",
+        "Game" => "Trò chơi",
         "Location" => "Vị trí",
         "Contact" => "Liên hệ",
         "Photo expired" => "Ảnh đã hết hạn",
@@ -935,9 +959,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Nút của bot",
         "Move, as the buttons are laid out" => "Di chuyển theo cách bố trí các nút",
         "Next / previous button" => "Nút sau / trước",
-        "Press it: the bot answers, a link opens (asking first), a reply button sends its words" => {
-            "Bấm nút: bot trả lời, liên kết được mở (hỏi trước), nút trả lời gửi nội dung của nó"
+        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
+            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước); nút trả lời gửi nội dung của nó"
         }
+        "Stop a web app still opening" => "Dừng ứng dụng web đang mở",
         "Secret chats" => "Cuộc trò chuyện bí mật",
         "Start one with the person in this chat (asks first); it's kept on this computer only" => {
             "Bắt đầu với người trong cuộc trò chuyện này (hỏi trước); chỉ lưu trên máy tính này"
@@ -974,9 +999,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Đánh dấu một cài đặt, hoặc dùng âm thanh hay giao diện (cả Enter); lưu ngay"
         }
         "Switch tabs in this popup" => "Chuyển tab trong cửa sổ này",
-        "Go ahead or not, when asked about a file, a link or joining" => {
-            "Đồng ý hay không, khi được hỏi về tệp, liên kết hoặc tham gia"
-        }
+        "Go ahead or not, when tuigram asks first" => "Đồng ý hay không, khi tuigram hỏi trước",
         // ui/info.rs
         "Couldn't get it" => "Không lấy được thông tin",
         "Username" => "Tên người dùng",
@@ -1192,6 +1215,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Self-destruct timer · " => " Hẹn giờ tự hủy · ",
         " `Enter` set · `Esc` cancel " => " `Enter` đặt · `Esc` hủy ",
         " Make the window bigger to compare the key." => " Hãy phóng to cửa sổ để so sánh khóa.",
+        "Make the window bigger to read all of this." => {
+            "Hãy phóng to cửa sổ để đọc hết nội dung này."
+        }
         " Encryption key " => " Khóa mã hóa ",
         " `Enter` close " => " `Enter` đóng ",
         "Encryption key" => "Khóa mã hóa",
@@ -1276,21 +1302,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `h` wider · `l` narrower · `=` as at first · saved at once · `Esc` done" => {
             "  `h` rộng hơn · `l` hẹp hơn · `=` như ban đầu · lưu ngay · `Esc` xong"
         }
-        "  `y` edit · `n` or `Esc` cancel" => "  `y` chỉnh sửa · `n` hoặc `Esc` hủy",
-        "  `y` join · `n` or `Esc` cancel" => "  `y` tham gia · `n` hoặc `Esc` hủy",
-        "  `y` leave · `n` or `Esc` cancel" => "  `y` rời · `n` hoặc `Esc` hủy",
-        "  `y` log out · `n` or `Esc` cancel" => "  `y` đăng xuất · `n` hoặc `Esc` hủy",
-        "  `y` start it · `n` or `Esc` cancel" => "  `y` bắt đầu · `n` hoặc `Esc` hủy",
-        "  `y` end it · `n` or `Esc` cancel" => "  `y` kết thúc · `n` hoặc `Esc` hủy",
-        "  `y` use it · `n` or `Esc` cancel" => "  `y` dùng · `n` hoặc `Esc` hủy",
-        "  `y` send · `n` or `Esc` cancel" => "  `y` gửi · `n` hoặc `Esc` hủy",
+        "  `n` or `Esc` cancel" => "  `n` hoặc `Esc` hủy",
+        "  `y` {verb} · `n` or `Esc` cancel" => "  `y` {verb} · `n` hoặc `Esc` hủy",
         "● Recording {length} · `Esc` then `V` stops it" => {
             "● Đang ghi {length} · `Esc` rồi `V` để dừng"
         }
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Đang ghi {length} · `V` dừng · `Esc` hủy"
         }
-        "  `y` open · `n` or `Esc` cancel" => "  `y` mở · `n` hoặc `Esc` hủy",
         "  `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
         }
@@ -1420,6 +1439,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Reading the clipboard…" => "  Đang đọc bộ nhớ tạm…",
         "Looking for" => "Đang tìm",
         " (Esc stops)" => " (Esc để dừng)",
+        "  Opening the web app… (Esc stops)" => "  Đang mở ứng dụng web… (Esc để dừng)",
         " Language" => " Ngôn ngữ",
         // ui/select.rs
         " `y` copy · `Esc` cancel " => " `y` sao chép · `Esc` hủy ",

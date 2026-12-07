@@ -350,10 +350,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "Enter",
                 lang::key(
-                    "Press it: the bot answers, a link opens (asking first), a reply button sends its words",
+                    "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words",
                 ),
             ),
             ("Esc / q", lang::key("Close")),
+            ("Esc", lang::key("Stop a web app still opening")),
         ],
     ),
     (
@@ -425,7 +426,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Tab / h / l", lang::key("Switch tabs in this popup")),
             (
                 "y / n",
-                lang::key("Go ahead or not, when asked about a file, a link or joining"),
+                lang::key("Go ahead or not, when tuigram asks first"),
             ),
         ],
     ),

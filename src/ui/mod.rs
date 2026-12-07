@@ -12,8 +12,8 @@ use unicode_width::UnicodeWidthStr;
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 use crate::app::{
-    App, Command, Confirm, Confirmed, DeleteMenu, Focus, HelpTab, Jumps, Login, LoginStep,
-    MenuAction, Notice, PickMenu, PromptKind, Resizing, Screen, SettingsMenu, Target, Toast,
+    App, Command, Confirm, DeleteMenu, Focus, HelpTab, Jumps, Login, LoginStep, MenuAction, Notice,
+    PickMenu, PromptKind, Resizing, Screen, SettingsMenu, Target, Toast,
 };
 use crate::attach::{self, Attachment, Kind};
 use crate::buttons::ButtonMenu;
@@ -534,6 +534,20 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         }
         None => (None, chat_area),
     };
+    // Before the chat list, which it may reach over: a pane too small for all
+    // of it gives it the whole window.
+    let mut confirm_area = chat_area;
+    if let Some(confirm) = &mut app.confirm {
+        if confirm_lines(chat_area, confirm, colors).is_none() {
+            confirm_area = body;
+        }
+        let cut = confirm_lines(confirm_area, confirm, colors).is_none();
+        // It can be read only from now on: a `y` may have been typed before.
+        if confirm.cut && !cut {
+            confirm.shown = now;
+        }
+        confirm.cut = cut;
+    }
     // What the mouse will point at this frame.
     app.mouse.reset();
     app.mouse.chats = list_area;
@@ -546,9 +560,10 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         open: app.open.as_ref().map(|o| o.chat_id),
         loading: app.chats_loading(),
         focused: app.focus == Focus::Chats,
-        // The settings popup, the command list and toasts can reach over it;
-        // a toast only when the list is on the right, where toasts go.
+        // These can reach over it; a toast only when the list is on the
+        // right, where toasts go.
         covered: app.settings_menu.is_some()
+            || (app.confirm.is_some() && confirm_area == body)
             || app.photo_view.is_some()
             || app.video_view.is_some()
             || (app.toast.is_some() && app.settings.chat_list_side == Side::Right)
@@ -817,7 +832,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         crate::video::VideoView::draw(view, frame, body, font, colors);
     }
     if let Some(confirm) = &app.confirm {
-        draw_confirm(frame, chat_area, confirm, colors);
+        draw_confirm(frame, confirm_area, confirm, colors);
     }
     if let Some(menu) = &mut app.settings_menu {
         draw_settings(
@@ -1779,32 +1794,76 @@ fn short_path(path: &std::path::Path) -> String {
     text::clean(&path.display().to_string())
 }
 
-/// Rows one line of a [`Confirm`] may wrap onto: enough for tuigram's own
-/// sentences, while a sender's long name or link text can't push what
-/// follows out of the popup.
+/// Rows one line of a [`Confirm`] may wrap onto: enough for a sentence, while
+/// a sender's long name or link text can't push what follows out of the
+/// popup. tuigram's own warnings take as many as they need.
 const CONFIRM_LINE_ROWS: usize = 3;
 
-/// The "are you sure" popup over the message pane, for a file that could
-/// run code, a link that hides where it goes, a chat to join or a proxy.
-/// Long lines wrap, so a warning is read in full.
+/// Columns a [`Confirm`]'s site gets at least: less could leave only the end
+/// of its host in sight.
+const MIN_SITE: usize = 20;
+
+/// The "are you sure" popup over the message pane, or the whole window where
+/// that's too small, for a file that could run code, a link that hides where
+/// it goes, a chat to join, a bot's web app or a proxy. Long lines wrap, so a
+/// warning is read in full; in a window too small for that, it asks for a
+/// bigger one instead.
 fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &Confirm, colors: &Colors) {
-    // Wide enough for "The text says: ", so what follows lines up.
-    const LABEL: usize = 15;
-    let title = format!(" {} ", confirm.title);
-    let verdict = confirm.badge.map(|badge| match badge {
+    let cancel = format!("`Esc` {} ", lang::t("cancel"));
+    let width = confirm_width(area, confirm);
+    let (lines, keys) = match confirm_lines(area, confirm, colors) {
+        Some(lines) => {
+            let keys = format!(" `y` {} · {cancel}", confirm.action.verb());
+            // Cut to fit, it would lose its start: the `y`.
+            let fits = hint_width(&keys) + 2 <= usize::from(width);
+            let short = || " `y` · `Esc` ".to_string();
+            (lines, if fits { keys } else { short() })
+        }
+        None => {
+            let text = lang::t("Make the window bigger to read all of this.");
+            let rows = confirm_rows(text, confirm_room(width), usize::MAX);
+            let lines = rows.into_iter().map(|row| Line::from(format!(" {row}")));
+            (lines.collect(), format!(" {cancel}"))
+        }
+    };
+    let border = match confirm.badge {
+        Some(Badge::Scam | Badge::Fake) => colors.error,
+        _ => colors.warning,
+    };
+    // A file's name keeps its end: the extension says what would open.
+    let title = format!(" {} ", truncate_start(&confirm.title, confirm_room(width)));
+    let block = popup_block(title, &keys, colors).border_style(Style::new().fg(border));
+    let popup = center(area, width, lines.len() as u16 + 2);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Wide enough for "The text says: ", so what follows lines up.
+const CONFIRM_LABEL: usize = 15;
+
+/// How far in a sender's words are under their label, where little of them
+/// would fit after it: the site's own rows aren't set in at all.
+const UNDER_LABEL: usize = 4;
+
+/// What Telegram says about the chat a [`Confirm`] is about.
+fn confirm_verdict(badge: Badge) -> &'static str {
+    match badge {
         Badge::Scam => lang::t("Telegram marks it as a SCAM"),
         Badge::Fake => lang::t("Telegram marks it as FAKE: it poses as someone else"),
         Badge::Official => lang::t("Verified by Telegram ✓"),
-    });
-    let site_width = confirm
-        .site
-        .as_ref()
-        .map_or(0, |site| LABEL + site.host.width());
+    }
+}
+
+/// Columns a [`Confirm`] takes in `area`.
+fn confirm_width(area: Rect, confirm: &Confirm) -> u16 {
+    let site = confirm.site.as_ref();
     let longest = confirm
         .lines
         .iter()
         .map(|l| l.width())
-        .chain(verdict.map(|v| v.width()))
+        .chain(confirm.badge.map(|b| confirm_verdict(b).width()))
+        .chain(site.map(|site| CONFIRM_LABEL + site.host.width()))
+        .chain([confirm.title.width() + 2])
         .max()
         .unwrap_or(0);
     let keys = format!(
@@ -1812,57 +1871,99 @@ fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &Confirm, colors: &Color
         confirm.action.verb(),
         lang::t("cancel")
     );
-    let width = (longest.max(title.width()).max(site_width) as u16 + 4)
-        .max(hint_width(&keys) as u16 + 2)
-        .min(area.width)
-        .max(40.min(area.width));
-    let border = match confirm.badge {
-        Some(Badge::Scam | Badge::Fake) => colors.error,
-        _ => colors.warning,
-    };
-    let block = popup_block(title, &keys, colors).border_style(Style::new().fg(border));
-    let room = (block.inner(Rect::new(0, 0, width, 2)).width as usize).saturating_sub(2);
+    let wanted = (longest + 4).max(hint_width(&keys) + 2).max(40);
+    wanted.min(usize::from(area.width)) as u16
+}
+
+/// Columns of a [`Confirm`]'s words, within the border and a margin.
+fn confirm_room(width: u16) -> usize {
+    usize::from(width.saturating_sub(4))
+}
+
+/// All a [`Confirm`] says, or `None` if `area` is too small for it.
+fn confirm_lines(area: Rect, confirm: &Confirm, colors: &Colors) -> Option<Vec<Line<'static>>> {
+    let room = confirm_room(confirm_width(area, confirm));
     let mut lines: Vec<Line> = Vec::new();
     // What Telegram says about the chat goes first, on a line of its own,
     // so a long name can't push it out of sight or pose as it.
-    if let (Some(verdict), Some(badge)) = (verdict, confirm.badge) {
+    if let Some(badge) = confirm.badge {
         let style = match badge {
             Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
             Badge::Official => Style::new().fg(colors.accent),
         };
-        lines.push(Line::styled(format!(" {}", truncate(verdict, room)), style));
+        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
+            lines.push(Line::styled(format!(" {row}"), style));
+        }
     }
-    // The site goes right after what the text says, on one row, and keeps
-    // its end: a long host can only hide the part a sender made up.
-    let site = confirm.site.as_ref().map(|site| {
-        let host = truncate_start(&site.host, room.saturating_sub(LABEL));
-        Line::from(format!(" {:<LABEL$}{host}", site.label))
-    });
-    let mut site = site.into_iter();
+    let mut site = site_lines(confirm, room).into_iter();
     for (i, line) in confirm.lines.iter().enumerate() {
-        for row in confirm_rows(line, room) {
-            lines.push(Line::from(format!(" {row}")));
+        // By a site, a sender's words come after a label: those that wrap
+        // stay under themselves, where they can't pose as the site's row.
+        let senders = i < confirm.action.lines_from_elsewhere();
+        let labeled = (senders && confirm.site.is_some())
+            .then(|| line.char_indices().nth(CONFIRM_LABEL))
+            .flatten();
+        let (label, rest) = line.split_at(labeled.map_or(0, |(at, _)| at));
+        // The other lines are tuigram's own warnings: never cut.
+        let most = match senders {
+            true => CONFIRM_LINE_ROWS,
+            false => usize::MAX,
+        };
+        let mut lead = label.to_string();
+        let beside = room.saturating_sub(label.width());
+        if !label.is_empty() && beside < rest.width().min(MIN_SITE) {
+            lines.push(Line::from(format!(" {label}")));
+            lead = " ".repeat(UNDER_LABEL);
+        }
+        for row in confirm_rows(rest, room.saturating_sub(lead.width()), most) {
+            lines.push(Line::from(format!(" {lead}{row}")));
+            lead = " ".repeat(lead.width());
         }
         if i == 0 {
             lines.extend(site.by_ref());
         }
     }
     lines.extend(site);
-    let popup = center(area, width, lines.len() as u16 + 2);
-    frame.render_widget(Cover, popup);
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    let fits =
+        lines.len() + 2 <= usize::from(area.height) && (confirm.site.is_none() || room >= MIN_SITE);
+    fits.then_some(lines)
 }
 
-/// `line` wrapped to `room` columns, on at most [`CONFIRM_LINE_ROWS`] rows,
-/// the last ending in `…` if that cut it.
-fn confirm_rows(line: &str, room: usize) -> Vec<String> {
+/// The site a [`Confirm`] is about, right after what the text says. It keeps
+/// its end: a long host can only hide the part a sender made up. Where little
+/// of it would fit after its label, it takes the row under it.
+fn site_lines(confirm: &Confirm, room: usize) -> Vec<Line<'static>> {
+    let Some(site) = &confirm.site else {
+        return Vec::new();
+    };
+    let beside = room.saturating_sub(CONFIRM_LABEL);
+    let mut rows = if beside < site.host.width().min(MIN_SITE) {
+        vec![site.label.to_string(), truncate_start(&site.host, room)]
+    } else {
+        let host = truncate_start(&site.host, beside);
+        vec![format!("{:<CONFIRM_LABEL$}{host}", site.label)]
+    };
+    // Browsers show other scripts' letters as such, so a look-alike host can
+    // pass for a familiar one. Apart from the host, which it could push out.
+    if !site.host.is_ascii() {
+        let note = lang::t("(has non-Latin letters)");
+        rows.extend(confirm_rows(note, room, usize::MAX));
+    }
+    rows.into_iter()
+        .map(|row| Line::from(format!(" {row}")))
+        .collect()
+}
+
+/// `line` wrapped to `room` columns, on at most `most` rows, the last ending
+/// in `…` if that cut it.
+fn confirm_rows(line: &str, room: usize, most: usize) -> Vec<String> {
     let room = room.max(1);
     let mut rows: Vec<String> = messages::wrap(line, room)
         .into_iter()
         .map(|(row, _)| row)
         .collect();
-    if rows.len() > CONFIRM_LINE_ROWS {
-        rows.truncate(CONFIRM_LINE_ROWS);
+    if rows.len() > most {
+        rows.truncate(most);
         if let Some(last) = rows.last_mut() {
             while last.width() + 1 > room && last.pop().is_some() {}
             last.push('…');
@@ -1873,9 +1974,9 @@ fn confirm_rows(line: &str, room: usize) -> Vec<String> {
 
 /// The popup Enter opens on a bot's message: the message on a line, then
 /// its buttons as the bot laid them out, a row of the popup for each row of
-/// buttons, then the message's file and links. Buttons only Telegram's own
-/// apps can press are greyed out. Under them, what Enter does, in full: a
-/// button's words are cut to fit, and a reply button sends all of its own.
+/// buttons, then the message's file and links. Buttons that can't be pressed
+/// here are greyed out. Under them, what Enter does, in full: a button's
+/// words are cut to fit, and a reply button sends all of its own.
 fn draw_buttons(frame: &mut Frame, area: Rect, menu: &ButtonMenu, colors: &Colors) {
     let widest = menu
         .rows
@@ -3094,6 +3195,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         .fg(colors.bg)
         .bg(colors.insert);
     let picking = app.focus == Focus::Input && app.stickers.is_some();
+    let confirming = app.confirm.as_ref().map(|confirm| match confirm.cut {
+        true => lang::t("  `n` or `Esc` cancel").to_string(),
+        false => {
+            let verb = confirm.action.verb();
+            lang::f("  `y` {verb} · `n` or `Esc` cancel", &[("verb", &verb)])
+        }
+    });
     let (mode, hints) = match app.focus {
         _ if app.resizing.is_some() => (
             Span::from(lang::t(" RESIZE "))
@@ -3108,28 +3216,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 ),
             },
         ),
-        _ if app.confirm.is_some() => (
-            normal,
-            match app.confirm.as_ref().map(|c| &c.action) {
-                Some(Confirmed::Edit { .. }) => lang::t("  `y` edit · `n` or `Esc` cancel"),
-                Some(
-                    Confirmed::Join { channel: true, .. }
-                    | Confirmed::JoinLink { channel: true, .. },
-                ) => lang::tc("channel", "  `y` join · `n` or `Esc` cancel"),
-                Some(Confirmed::Join { .. } | Confirmed::JoinLink { .. }) => {
-                    lang::t("  `y` join · `n` or `Esc` cancel")
-                }
-                Some(Confirmed::Leave(_)) => lang::t("  `y` leave · `n` or `Esc` cancel"),
-                Some(Confirmed::Logout) => lang::t("  `y` log out · `n` or `Esc` cancel"),
-                Some(Confirmed::StartSecret { .. }) => {
-                    lang::t("  `y` start it · `n` or `Esc` cancel")
-                }
-                Some(Confirmed::EndSecret { .. }) => lang::t("  `y` end it · `n` or `Esc` cancel"),
-                Some(Confirmed::UseProxy(_)) => lang::t("  `y` use it · `n` or `Esc` cancel"),
-                Some(Confirmed::Voice { .. }) => lang::t("  `y` send · `n` or `Esc` cancel"),
-                _ => lang::t("  `y` open · `n` or `Esc` cancel"),
-            },
-        ),
+        _ if confirming.is_some() => (normal, confirming.as_deref().unwrap_or_default()),
         _ if app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) => (
             normal,
             lang::t("  `j/k` scroll · `Tab` settings · `Esc` close"),
@@ -3392,27 +3479,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     if let Some(connection) = app.connection {
         spans.push(Span::from(format!("  {}", lang::t(connection))).fg(colors.warning));
     }
-    let muted = Style::new().fg(colors.muted);
-    if context.is_empty() {
-        spans.extend(hint_spans(&hints, muted, colors));
-    } else {
-        // Keys that only work right here go first, a bit brighter.
-        let here = format!("  {} · ", context.join(" · "));
-        spans.extend(hint_spans(&here, Style::new().fg(colors.fg), colors));
-        spans.extend(hint_spans(hints.trim_start(), muted, colors));
-    }
-    match app.resizing {
-        Some(Resizing::List) => {
-            let width = format!("  {} {}%", lang::t("chat list"), app.settings.list_width());
-            spans.push(Span::from(width).fg(colors.fg));
-        }
-        Some(Resizing::Topics) => {
-            let n = app.settings.topics_pane_width();
-            let width = lang::n(n.into(), "  topics {n} column", "  topics {n} columns", &[]);
-            spans.push(Span::from(width).fg(colors.fg));
-        }
-        None => {}
-    }
+    // Before the hints too: the message pane's are wider than most windows.
     if let Some(recording) = &app.recording {
         let hint = recording_hint(recording.duration(), app.focus == Focus::Input);
         spans.push(Span::from(format!("  {hint}")).fg(colors.warning));
@@ -3434,6 +3501,30 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         spans.push(Span::from(looking).fg(colors.warning));
     } else if let Some(message) = &app.status {
         spans.push(Span::from(format!("  {message}")).fg(colors.error));
+    } else if app.web_app_wait().is_some() {
+        let opening = lang::t("  Opening the web app… (Esc stops)");
+        spans.push(Span::from(opening).fg(colors.warning));
+    }
+    let muted = Style::new().fg(colors.muted);
+    if context.is_empty() {
+        spans.extend(hint_spans(&hints, muted, colors));
+    } else {
+        // Keys that only work right here go first, a bit brighter.
+        let here = format!("  {} · ", context.join(" · "));
+        spans.extend(hint_spans(&here, Style::new().fg(colors.fg), colors));
+        spans.extend(hint_spans(hints.trim_start(), muted, colors));
+    }
+    match app.resizing {
+        Some(Resizing::List) => {
+            let width = format!("  {} {}%", lang::t("chat list"), app.settings.list_width());
+            spans.push(Span::from(width).fg(colors.fg));
+        }
+        Some(Resizing::Topics) => {
+            let n = app.settings.topics_pane_width();
+            let width = lang::n(n.into(), "  topics {n} column", "  topics {n} columns", &[]);
+            spans.push(Span::from(width).fg(colors.fg));
+        }
+        None => {}
     }
     frame.render_widget(Line::from(spans), area);
 }
@@ -3515,6 +3606,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::Confirmed;
     use crate::messages::{Editable, MediaFile};
 
     /// Every row of the buffer as a string.
@@ -4353,6 +4445,8 @@ mod tests {
             album: 0,
             reactions: Vec::new(),
             keyboard: None,
+            via_bot: 0,
+            game: None,
             pinned: false,
             destruct: None,
             hidden: None,
@@ -4664,6 +4758,242 @@ mod tests {
         }
         assert_eq!(truncate_start("abcdef", 4), "…def");
         assert_eq!(truncate_start("abc", 4), "abc");
+    }
+
+    #[test]
+    fn a_long_name_cant_pose_as_the_site_under_it() {
+        let name = format!(
+            "It\u{a0}goes\u{a0}to:\u{a0}bank.com{}",
+            "\u{2800}".repeat(40)
+        );
+        let mut confirm = Confirm::new(
+            "Open this web app?",
+            vec![format!("Bot:           {name}")],
+            crate::app::Confirmed::OpenWebApp {
+                chat_id: 1,
+                topic: None,
+                bot: 2,
+                url: "https://evil.example/".into(),
+            },
+        );
+        confirm.site = Some(crate::app::Site::link("evil.example".into()));
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let site = rows.iter().find(|r| r.contains("evil.example")).unwrap();
+        let posing = rows.iter().find(|r| r.contains("bank.com")).unwrap();
+        assert!(posing.contains("Bot:"), "{posing}");
+        assert!(column(posing, "to:") > column(site, "to:"), "{posing}");
+    }
+
+    #[test]
+    fn what_a_web_app_learns_and_telegrams_verdict_are_read_in_full_in_a_narrow_pane() {
+        let warning = "It opens in your browser signed in as you: the bot learns your name, username, photo and language.";
+        let mut confirm = Confirm::new(
+            "Open this web app?",
+            vec![
+                format!("Bot:           {}", "x".repeat(200)),
+                warning.into(),
+            ],
+            crate::app::Confirmed::OpenWebApp {
+                chat_id: 1,
+                topic: None,
+                bot: 2,
+                url: "https://evil.example/".into(),
+            },
+        );
+        confirm.site = Some(crate::app::Site::link("evil.example".into()));
+        confirm.badge = Some(Badge::Scam);
+        let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let words: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.trim_matches(['│', ' ']).split_whitespace())
+            .collect();
+        let text = words.join(" ");
+        assert!(text.contains("Telegram marks it as a SCAM"), "{rows:#?}");
+        assert!(text.contains(warning), "{rows:#?}");
+        let name = rows.iter().filter(|r| r.contains("xxx")).count();
+        assert_eq!(name, CONFIRM_LINE_ROWS, "the name is still cut: {rows:#?}");
+    }
+
+    #[test]
+    fn a_pane_too_narrow_for_the_site_after_its_label_still_shows_it() {
+        let url = "https://secure.evil.example/";
+        let mut confirm = Confirm::new(
+            "Open this link?",
+            vec![
+                "The text says: bank.com".into(),
+                format!("Full address:  {url}"),
+            ],
+            Confirmed::OpenLink(url.into()),
+        );
+        confirm.site = Some(crate::app::Site::link("secure.evil.example".into()));
+        let drawn = |width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+                .unwrap();
+            buffer_rows(terminal.backend().buffer())
+        };
+        // The pane a forum leaves in 80 columns.
+        let rows = drawn(26);
+        let site = rows.iter().position(|r| r.contains("It goes to:")).unwrap();
+        assert!(rows[site + 1].contains(" secure.evil.example"), "{rows:#?}");
+        // One no host fits in can't be agreed to.
+        let rows = drawn(20).join("\n");
+        assert!(rows.contains("Make the window"), "{rows}");
+        assert!(!rows.contains("y open"), "{rows}");
+    }
+
+    #[test]
+    fn a_narrow_pane_shows_more_of_an_address_than_fits_after_its_label() {
+        let url = "https://secure.evil.example/a/path";
+        let mut confirm = Confirm::new(
+            "Open this link?",
+            vec![
+                "The text says: a map".into(),
+                format!("Full address:  {url}"),
+            ],
+            Confirmed::OpenLink(url.into()),
+        );
+        confirm.site = Some(crate::app::Site::link("secure.evil.example".into()));
+        let mut terminal = Terminal::new(TestBackend::new(26, 14)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let text: String = rows.iter().map(|r| r.trim_matches(['│', ' '])).collect();
+        assert!(text.contains(url), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("The text says: a map")));
+        // Set in, so it can't pose as the site's row.
+        let site = rows.iter().find(|r| r.contains("It goes to:")).unwrap();
+        let address = rows.iter().find(|r| r.contains("https://")).unwrap();
+        assert!(column(address, "https://") > column(site, "It goes to:"));
+    }
+
+    #[test]
+    fn an_address_of_any_length_can_be_asked_about() {
+        let confirm = Confirm::new(
+            "Open this link?",
+            vec!["x".repeat(usize::from(u16::MAX) - 2)],
+            Confirmed::OpenLink("https://evil.example/".into()),
+        );
+        let area = Rect::new(0, 0, 60, 14);
+        assert_eq!(confirm_width(area, &confirm), 60);
+    }
+
+    #[test]
+    fn a_narrow_pane_still_names_the_keys_of_a_confirmation() {
+        crate::lang::set(crate::lang::Lang::Ru);
+        let confirm = Confirm::new("Прокси?", vec![], Confirmed::UseProxy(String::new()));
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        crate::lang::set(crate::lang::Lang::En);
+        let rows = buffer_rows(terminal.backend().buffer()).join("\n");
+        assert!(rows.contains(" y · Esc "), "{rows}");
+    }
+
+    #[test]
+    fn labels_by_a_site_are_as_wide_as_confirm_lines_takes_them_in_every_language() {
+        use crate::lang::{Lang, set, t};
+        for lang in [Lang::En, Lang::Ru, Lang::Vi] {
+            set(lang);
+            for label in [
+                t("The text says: "),
+                t("Full address:  "),
+                t("Proxy:         "),
+                t("Bot:           "),
+            ] {
+                assert_eq!(label.chars().count(), CONFIRM_LABEL, "{label:?}");
+                assert_eq!(label.width(), CONFIRM_LABEL, "{label:?}");
+            }
+        }
+        set(Lang::En);
+    }
+
+    #[test]
+    fn a_warning_without_a_site_is_read_in_full_too() {
+        let warning = "Telegram would see your IP address, and your network that you use Telegram.";
+        let confirm = Confirm::new(
+            "Connect directly?",
+            vec!["tuigram would stop using it.".into(), warning.into()],
+            Confirmed::NoProxy,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(26, 14)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        assert!(
+            rows.iter().any(|r| r.contains("use Telegram.")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_files_warning_and_its_kind_are_read_in_full_in_a_narrow_pane() {
+        let warning = "Files like this can run programs on your computer.";
+        let mut confirm = Confirm::new(
+            format!("Open {}.pdf.command?", "invoice".repeat(9)),
+            vec![warning.into()],
+            Confirmed::OpenFile("/tmp/x.command".into()),
+        );
+        confirm.badge = Some(Badge::Fake);
+        let mut terminal = Terminal::new(TestBackend::new(18, 24)).unwrap();
+        terminal
+            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let text: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| r.trim_matches(['│', ' ']).split_whitespace())
+            .collect();
+        let text = text.join(" ");
+        assert!(text.contains(warning), "{rows:#?}");
+        assert!(text.contains("FAKE: it poses as someone else"), "{rows:#?}");
+        assert!(
+            text.contains(".command?"),
+            "what would open shows its extension: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_long_address_cant_pose_as_the_site_over_it() {
+        // At some width, it wraps right before the words that pose.
+        let url = format!(
+            "https://evil.example/{}It\u{2800}goes\u{2800}to:\u{2800}bank.com",
+            "x".repeat(60)
+        );
+        let mut confirm = Confirm::new(
+            "Open this link?",
+            vec![
+                "The text says: a map".into(),
+                format!("Full address:  {url}"),
+            ],
+            crate::app::Confirmed::OpenLink(url),
+        );
+        confirm.site = Some(crate::app::Site::link("evil.example".into()));
+        for width in 40..100 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+                .unwrap();
+            let rows = buffer_rows(terminal.backend().buffer());
+            let label = rows.iter().find(|r| r.contains("The text says:")).unwrap();
+            let left = column(label, "The text says:");
+            for row in rows.iter().filter(|r| r.contains("It\u{2800}goes")) {
+                let posing = column(row, "It\u{2800}goes");
+                assert!(posing > left, "{width}: {row}");
+            }
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
-use crate::buttons::{ButtonMenu, Press};
+use crate::buttons::{self, ButtonMenu, Press};
 use crate::chats::{Badge, Chats, List, Peer, Presence};
 use crate::chime::{self, Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
@@ -32,8 +32,8 @@ use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
 use crate::messages::{
-    Editable, Editing, Link, MediaFile, OpenChat, Replied, SendState, Sender, link_host, one_line,
-    web_url,
+    Editable, Editing, Link, MediaFile, OpenChat, Replied, SendState, Sender, https_url, link_host,
+    one_line, web_url,
 };
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
@@ -82,8 +82,12 @@ const WHEEL_LINES: isize = 3;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a toast stays up.
 const TOAST_TIME: Duration = Duration::from_secs(2);
-/// A confirmation ignores `y` for this long after it comes up.
+/// A confirmation ignores `y` for this long after it comes up, or after a
+/// window too small for it got big enough.
 const CONFIRM_GRACE: Duration = Duration::from_millis(500);
+/// A web app opens only this soon after `y`: a browser coming up later
+/// would be a surprise.
+const WEB_APP_PATIENCE: Duration = Duration::from_secs(15);
 /// Without a key press for this long, you're no longer shown as online.
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 /// Even in a window the terminal says has focus, nothing is marked read
@@ -232,15 +236,19 @@ pub struct Confirm {
     pub title: String,
     /// Why it asks, and what exactly would open.
     pub lines: Vec<String>,
-    /// For a link, the site it goes to; for a proxy, its server.
+    /// For a link or a web app, the site it goes to; for a proxy, its server.
     pub site: Option<Site>,
-    /// For a chat to join: what Telegram says about it, on a line of its
-    /// own at the top.
+    /// For a chat to join, or a web app's bot: what Telegram says about it,
+    /// on a line of its own at the top.
     pub badge: Option<Badge>,
     pub action: Confirmed,
-    /// When it came up. A `y` in the first moments was typed for whatever
-    /// was on screen before, so it doesn't count.
+    /// When it came up, or could first be read in full. A `y` in the first
+    /// moments was typed for whatever was on screen before, so it doesn't
+    /// count.
     pub shown: Instant,
+    /// The window, as last drawn, is too small for all of it: what can't be
+    /// read can't be agreed to, so `y` waits for a bigger one.
+    pub cut: bool,
 }
 
 impl Confirm {
@@ -252,6 +260,7 @@ impl Confirm {
             badge: None,
             action,
             shown: Instant::now(),
+            cut: false,
         }
     }
 }
@@ -356,13 +365,44 @@ pub enum Confirmed {
         topic: Option<i32>,
         take: Take,
     },
+    /// Open this bot's web app in the browser, signed in as you.
+    OpenWebApp {
+        chat_id: i64,
+        topic: Option<i32>,
+        bot: i64,
+        url: String,
+    },
 }
 
 impl Confirmed {
+    /// How many of its [`Confirm`]'s lines, from the first, hold words from
+    /// elsewhere, such as a name or a link, so long ones are cut. The rest
+    /// are tuigram's own warnings, which never are.
+    pub fn lines_from_elsewhere(&self) -> usize {
+        match self {
+            Confirmed::OpenFile(_) | Confirmed::Edit { .. } | Confirmed::Logout => 0,
+            // What its text says, and its address.
+            Confirmed::OpenLink(_) => 2,
+            Confirmed::Join { .. }
+            | Confirmed::JoinLink { .. }
+            | Confirmed::Leave(_)
+            | Confirmed::ReadChat { .. }
+            | Confirmed::ReadForum { .. }
+            | Confirmed::StartSecret { .. }
+            | Confirmed::EndSecret { .. }
+            | Confirmed::UseProxy(_)
+            | Confirmed::NoProxy
+            | Confirmed::Voice { .. }
+            | Confirmed::OpenWebApp { .. } => 1,
+        }
+    }
+
     /// What `y` does, for the key hints.
     pub fn verb(&self) -> &'static str {
         match self {
-            Confirmed::OpenFile(_) | Confirmed::OpenLink(_) => lang::t("open"),
+            Confirmed::OpenFile(_) | Confirmed::OpenLink(_) | Confirmed::OpenWebApp { .. } => {
+                lang::t("open")
+            }
             Confirmed::Edit { .. } => lang::t("edit"),
             // Joining a channel is subscribing to it, in Russian too.
             Confirmed::Join { channel: true, .. } | Confirmed::JoinLink { channel: true, .. } => {
@@ -468,6 +508,8 @@ pub struct Notice {
     /// The button's words.
     pub title: String,
     pub text: String,
+    /// The link that came with it, which asks once the alert is closed.
+    pub link: Option<Link>,
 }
 
 /// A note in the corner that something worked, gone after [`TOAST_TIME`].
@@ -963,6 +1005,11 @@ pub struct App {
     /// A chat being looked up to open. Opening another chat meanwhile
     /// drops the answer.
     pub finding: Option<Finding>,
+    /// When you agreed to open the web app Telegram is getting ready. Esc,
+    /// leaving its chat, or another one meanwhile, drops the answer.
+    pub opening_web_app: Option<SystemTime>,
+    /// The launch of the web app opened last, which TDLib keeps alive.
+    web_app: Option<i64>,
     /// Suggestions for the `@name` or `:emoji` being typed; only in Insert
     /// mode.
     pub completion: Option<Completion>,
@@ -1147,6 +1194,8 @@ impl App {
             text_select: None,
             picker: None,
             finding: None,
+            opening_web_app: None,
+            web_app: None,
             completion: None,
             stickers: None,
             resizing: None,
@@ -1441,6 +1490,8 @@ impl App {
                 self.picker.as_ref().and_then(ChatPicker::search_at),
                 self.completion.as_ref().and_then(Completion::search_at),
                 self.tmux_check_at,
+                // The status bar stops saying a web app is opening.
+                self.web_app_wait().map(|left| Instant::now() + left),
             ]
             .into_iter()
             .flatten()
@@ -1989,6 +2040,29 @@ impl App {
                 alert,
                 url,
             } => self.on_bot_answer((chat_id, topic), label, &text, alert, &url),
+            TgEvent::WebApp {
+                chat_id,
+                topic,
+                asked,
+                since,
+                launch_id,
+                url,
+            } => {
+                let place = (chat_id, topic);
+                // With no browser to show it, TDLib needn't keep it alive.
+                if let Some(url) = self.web_app_to_open(place, &asked, since, launch_id, &url)
+                    && !self.open_externally(&url)
+                    && let Some(launch) = self.web_app.take()
+                {
+                    self.tg.close_web_app(launch);
+                }
+            }
+            // One you no longer wait for has nothing to say.
+            TgEvent::WebAppFailed { since, why } => {
+                if self.opening_web_app.take_if(|at| *at == since).is_some() {
+                    self.status = Some(why);
+                }
+            }
             TgEvent::Invite {
                 request,
                 link,
@@ -2296,9 +2370,17 @@ impl App {
                     .set_presence(u.user.id, Presence::of(&u.user.status));
                 let bot = matches!(u.user.r#type, UserType::Bot(_));
                 self.chats.set_bot(u.user.id, bot);
+                self.chats
+                    .set_restriction(u.user.id, u.user.restriction_info.as_ref());
             }
             Update::UserStatus(u) => {
                 self.chats.set_presence(u.user_id, Presence::of(&u.status));
+            }
+            // The web app is done: TDLib leaves closing it to its clients.
+            Update::WebAppMessageSent(u) => {
+                if let Some(launch) = self.web_app.take_if(|l| *l == u.web_app_launch_id) {
+                    self.tg.close_web_app(launch);
+                }
             }
             Update::Supergroup(u) => {
                 let group = &u.supergroup;
@@ -2670,8 +2752,10 @@ impl App {
             Screen::Main if self.notice.is_some() => {
                 // Not any key: one typed for something else as it came up
                 // would close it unread.
-                if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
-                    self.notice = None;
+                if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
+                    && let Some(link) = self.notice.take().and_then(|n| n.link)
+                {
+                    self.open_link_outside(link);
                 }
             }
             Screen::Main if self.key_view.is_some() => {
@@ -2712,6 +2796,10 @@ impl App {
         // up won't open over it.
         if self.busy() {
             self.finding = None;
+        }
+        // Any Esc stops it: none should be followed by a browser coming up.
+        if key.code == KeyCode::Esc {
+            self.opening_web_app = None;
         }
     }
 
@@ -3071,10 +3159,10 @@ impl App {
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
             (Focus::Messages, KeyCode::Char('n')) => self.next_match(1),
             (Focus::Messages, KeyCode::Char('N')) => self.next_match(-1),
-            // Esc stops a lookup with `s`. In the chat pane it then ends a
-            // search, then an edit, then removes the files, then ends a
-            // reply, before it leaves the pane.
+            // Esc stops a lookup, or a web app on its way. In the chat pane it
+            // then ends a search, an edit, the files and a reply, one a press.
             (_, KeyCode::Esc) if self.finding.is_some() => self.finding = None,
+            (_, KeyCode::Esc) if self.web_app_wait().is_some() => self.opening_web_app = None,
             (Focus::Chats, KeyCode::Esc) => self.chats.set_filter(""),
             (Focus::Chats, KeyCode::Char('p')) if !ctrl => self.toggle_pin(),
             (Focus::Chats, KeyCode::Char('m')) if !ctrl => self.toggle_mute(),
@@ -4428,7 +4516,7 @@ impl App {
             self.confirm = Some(Confirm::new(
                 lang::t("End this secret chat?"),
                 vec![
-                    format!("{} {title}.", lang::t("With")),
+                    lang::f("With {name}.", &[("name", &title)]),
                     lang::t("Nothing more can be sent in it, by either of you,").into(),
                     lang::t("and its messages are deleted from this computer.").into(),
                 ],
@@ -4770,10 +4858,8 @@ impl App {
             .cloned()
             .unwrap_or_else(|| lang::t("them").into());
         let lines = vec![
-            lang::f(
-                "With {with}. It's end-to-end encrypted, and kept only",
-                &[("with", &with)],
-            ),
+            lang::f("With {name}.", &[("name", &with)]),
+            lang::t("It's end-to-end encrypted, and kept only").into(),
             lang::t("on this computer and on the device of theirs that").into(),
             lang::t("accepts it: your other devices won't have it.").into(),
         ];
@@ -4923,6 +5009,9 @@ impl App {
         self.copying.clear();
         self.close_popups();
         self.finding = None;
+        // Its launch went with the old client.
+        self.opening_web_app = None;
+        self.web_app = None;
         self.completion = None;
         self.stickers = None;
         // The next account says if it has Premium; one without may not.
@@ -5372,6 +5461,8 @@ impl App {
         // A recording is for these messages: talking on in another chat,
         // its `y` would send it where it wasn't meant to go.
         self.recording = None;
+        // A web app on its way opens only where its button is.
+        self.opening_web_app = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -5759,13 +5850,17 @@ impl App {
                     let Some((_, captioned)) = open.caption_holder() else {
                         return;
                     };
-                    self.button_menu = Some(ButtonMenu::new(
+                    let mut menu = ButtonMenu::new(
                         id,
                         msg.snippet(),
                         keyboard,
                         openable_file(msg),
                         &captioned.links,
-                    ));
+                    );
+                    if let Err(why) = self.web_app_bot(id) {
+                        menu.refuse_web_apps(&why);
+                    }
+                    self.button_menu = Some(menu);
                 }
                 _ => self.status = Some(lang::t("Wait until it's sent").into()),
             }
@@ -6265,8 +6360,8 @@ impl App {
     }
 
     /// Enter in the button popup: does what the button under the cursor
-    /// does, and closes the popup. One tuigram can't press says why, and
-    /// the popup stays.
+    /// does, and closes the popup. One greyed out, which tuigram can't press,
+    /// says why, and the popup stays.
     fn press_button(&mut self) {
         let Some(menu) = &self.button_menu else {
             return;
@@ -6275,7 +6370,7 @@ impl App {
             return;
         };
         if let Press::Unsupported(why) = button.press {
-            self.status = Some(why.into());
+            self.status = Some(why);
             return;
         }
         let message_id = menu.message_id;
@@ -6306,6 +6401,21 @@ impl App {
                     }
                 }
             }
+            Press::Game => {
+                let game = self.open.as_ref().and_then(|o| o.messages.get(&message_id));
+                match game.and_then(|m| m.game.clone()) {
+                    Some(game) => {
+                        self.show_toast(lang::t("Pressed"), &button.label);
+                        let topic = self.open.as_ref().and_then(|o| o.topic);
+                        self.tg
+                            .play_game(chat_id, topic, message_id, game, button.label);
+                    }
+                    None => {
+                        self.status = Some(lang::t("That message isn't loaded any more").into())
+                    }
+                }
+            }
+            Press::WebApp(url) => self.ask_to_open_web_app(message_id, url),
             Press::Telegram(url) => {
                 self.finding = Some(Finding::new(&url));
                 self.tg.find_link(url.clone(), url);
@@ -6346,27 +6456,166 @@ impl App {
     ) {
         let text = one_line(text);
         // Still in the chat, and the topic, of the button pressed.
-        let here = self.open.as_ref().is_some_and(|o| o.place() == place) && !self.busy();
-        if !text.is_empty() {
-            if alert && here {
-                self.notice = Some(Notice {
-                    title: label.clone(),
-                    text,
-                });
-            } else {
-                self.show_toast(&label, &text);
+        let here = self.open.as_ref().is_some_and(|o| o.place() == place);
+        let free = !self.busy();
+        let mut link = None;
+        if here && !url.is_empty() {
+            match web_url(url) {
+                Some(_) if !free => {
+                    self.status = Some(
+                        lang::t("The bot sent a link: press its button again to open it").into(),
+                    );
+                }
+                Some(url) => {
+                    link = Some(Link {
+                        url,
+                        disguise: Some(label.clone()),
+                    });
+                }
+                None => self.status = Some(lang::t("The bot's link isn't a web address").into()),
             }
         }
-        if url.is_empty() || !here || self.notice.is_some() {
+        if alert && here && free && !text.is_empty() {
+            self.notice = Some(Notice {
+                title: label,
+                text,
+                link,
+            });
             return;
         }
-        match web_url(url) {
-            Some(url) => self.open_link_outside(Link {
-                url,
-                disguise: Some(label),
-            }),
-            None => self.status = Some(lang::t("The bot's link isn't a web address").into()),
+        if !text.is_empty() {
+            self.show_toast(&label, &text);
         }
+        if let Some(link) = link {
+            self.open_link_outside(link);
+        }
+    }
+
+    /// The bot a web app on this message of the open chat signs you in to,
+    /// or why it can't open here.
+    fn web_app_bot(&self, message_id: i64) -> Result<i64, String> {
+        let found = self
+            .open
+            .as_ref()
+            .and_then(|o| Some((o.chat_id, o.messages.get(&message_id)?)));
+        let Some((chat_id, msg)) = found else {
+            return Err(lang::t("That message isn't loaded any more").into());
+        };
+        // Through another bot's inline results, or on a message you forwarded
+        // here, the button's site would get what this bot signs.
+        let own = |id: &i64| match msg.via_bot {
+            0 => !msg.outgoing,
+            via => via == *id,
+        };
+        let bot = self.chats.person(chat_id);
+        let Some(bot) = bot.filter(|id| self.chats.is_bot(*id) && own(id)) else {
+            return Err(buttons::elsewhere().into());
+        };
+        // TDLib leaves refusing a restricted bot's web app to its clients.
+        match self.chats.restriction(bot) {
+            Some(why) => Err(why.into()),
+            None => Ok(bot),
+        }
+    }
+
+    /// Asks before opening a bot's web app: unlike a link, it opens signed
+    /// in as you, and the address the browser keeps signs you in again.
+    fn ask_to_open_web_app(&mut self, message_id: i64, url: String) {
+        let Some((chat_id, topic)) = self.open.as_ref().map(|o| o.place()) else {
+            return;
+        };
+        let bot = match self.web_app_bot(message_id) {
+            Ok(bot) => bot,
+            Err(why) => {
+                self.status = Some(why);
+                return;
+            }
+        };
+        let name = self.chats.title(chat_id).unwrap_or_default();
+        // As wide as the site's label, which a name without one could pose as.
+        let named = format!("{}{name}", lang::t("Bot:           "));
+        let mut confirm = Confirm::new(
+            lang::t("Open this web app?"),
+            vec![
+                named,
+                lang::t(
+                    "It opens in your browser signed in as you: the bot learns your name, username, photo and language.",
+                )
+                .into(),
+                lang::t(
+                    "Your browser keeps its address, which signs you in to the bot for a while.",
+                )
+                .into(),
+                lang::t(
+                    "Parts that need Telegram's own apps, such as its main button, won't work.",
+                )
+                .into(),
+            ],
+            Confirmed::OpenWebApp {
+                chat_id,
+                topic,
+                bot,
+                url: url.clone(),
+            },
+        );
+        confirm.site = link_host(&url).map(Site::link);
+        confirm.badge = self.chats.badge(chat_id);
+        self.confirm = Some(confirm);
+    }
+
+    /// Telegram made the web app's address: the browser gets it only while
+    /// you still want it and are where you pressed its button, and only for
+    /// the site you agreed to. The address to open, its launch kept; else the
+    /// launch is closed. Apart from opening it, so tests don't start a browser.
+    fn web_app_to_open(
+        &mut self,
+        place: (i64, Option<i32>),
+        asked: &str,
+        since: SystemTime,
+        launch_id: i64,
+        url: &str,
+    ) -> Option<String> {
+        // Logging out or quitting: the launch goes with the client.
+        if !matches!(self.screen, Screen::Main) || self.quit_deadline.is_some() {
+            return None;
+        }
+        if self.opening_web_app.take_if(|at| *at == since).is_none() {
+            self.tg.close_web_app(launch_id);
+            return None;
+        }
+        let here = self.open.as_ref().is_some_and(|o| o.place() == place);
+        let soon = patience_left(since).is_some();
+        match web_app_url(asked, url) {
+            Some(url) if here && soon && !self.busy() => {
+                // TDLib renews a launch every minute until it's closed, and a
+                // browser never says its tab closed: only the newest is kept.
+                if let Some(old) = self.web_app.replace(launch_id) {
+                    self.tg.close_web_app(old);
+                }
+                return Some(url);
+            }
+            Some(_) if here => {
+                self.status =
+                    Some(lang::t("The web app is ready: press its button again to open it").into());
+            }
+            None if here => {
+                self.status = Some(
+                    lang::t(
+                        "The web app's address isn't the one you agreed to, so it wasn't opened",
+                    )
+                    .into(),
+                );
+            }
+            _ => {}
+        }
+        self.tg.close_web_app(launch_id);
+        None
+    }
+
+    /// How much longer the web app on its way would open by itself. After
+    /// that, its answer only says to press the button again.
+    pub fn web_app_wait(&self) -> Option<Duration> {
+        self.opening_web_app.and_then(patience_left)
     }
 
     /// `f`: forwards the message under the cursor, or its whole album, to a
@@ -7432,23 +7681,20 @@ impl App {
                 url,
                 disguise: Some(shown),
             } => {
-                // Browsers show other scripts' letters as such, so a look-alike
-                // host can pass for a familiar one.
-                let site = link_host(&url).map(|host| match host.is_ascii() {
-                    true => host,
-                    false => format!("{host} {}", lang::t("(has non-Latin letters)")),
-                });
                 // Each label is as wide as the site's, so what follows lines up.
                 let (said, address) = (lang::t("The text says: "), lang::t("Full address:  "));
+                let site = link_host(&url).map(Site::link);
                 let mut confirm = Confirm::new(
                     lang::t("Open this link?"),
                     vec![format!("{said}{shown}"), format!("{address}{url}")],
                     Confirmed::OpenLink(url),
                 );
-                confirm.site = site.map(Site::link);
+                confirm.site = site;
                 self.confirm = Some(confirm);
             }
-            link => self.open_externally(&link.url),
+            link => {
+                self.open_externally(&link.url);
+            }
         }
     }
 
@@ -7527,10 +7773,13 @@ impl App {
             || self.text_select.is_some()
     }
 
-    fn open_externally(&mut self, target: &str) {
-        if let Err(e) = open_externally(target) {
+    /// `false` if nothing could be started to open it, which is then said.
+    fn open_externally(&mut self, target: &str) -> bool {
+        let opened = open_externally(target);
+        if let Err(e) = &opened {
             self.status = Some(format!("{}{e}", lang::t("Couldn't open it: ")));
         }
+        opened.is_ok()
     }
 
     /// The confirmation takes all keys while it's up. Only `y` goes ahead, so
@@ -7541,12 +7790,12 @@ impl App {
                 if self
                     .confirm
                     .as_ref()
-                    .is_some_and(|c| c.shown.elapsed() >= CONFIRM_GRACE) =>
+                    .is_some_and(|c| c.shown.elapsed() >= CONFIRM_GRACE && !c.cut) =>
             {
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
                         Confirmed::OpenFile(target) | Confirmed::OpenLink(target) => {
-                            self.open_externally(&target)
+                            self.open_externally(&target);
                         }
                         Confirmed::Edit { id, text } => self.start_edit(id, text),
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
@@ -7581,6 +7830,21 @@ impl App {
                             topic,
                             take,
                         } => self.send_voice(chat_id, topic, take),
+                        Confirmed::OpenWebApp {
+                            chat_id,
+                            topic,
+                            bot,
+                            url,
+                        } => {
+                            // It may have been restricted while this asked.
+                            if let Some(why) = self.chats.restriction(bot) {
+                                self.status = Some(why.into());
+                                return;
+                            }
+                            let since = SystemTime::now();
+                            self.opening_web_app = Some(since);
+                            self.tg.open_web_app(chat_id, topic, bot, url, since);
+                        }
                     }
                 }
             }
@@ -8704,6 +8968,22 @@ fn quit_signals() -> UnboundedReceiver<()> {
     rx
 }
 
+/// What's left of the [`WEB_APP_PATIENCE`] a web app agreed to at `since` opens
+/// within. By the wall clock, which goes on while the computer sleeps.
+fn patience_left(since: SystemTime) -> Option<Duration> {
+    let waited = since.elapsed().ok()?;
+    WEB_APP_PATIENCE
+        .checked_sub(waited)
+        .filter(|left| !left.is_zero())
+}
+
+/// The web app's address TDLib gave, if it's on the site of the button's,
+/// which the [`Confirm`] named, and https: it signs you in.
+fn web_app_url(asked: &str, given: &str) -> Option<String> {
+    let given = https_url(given)?;
+    (link_host(&given)? == link_host(asked)?).then_some(given)
+}
+
 /// Hands a file path or web link to the system: the default app for a file
 /// (Preview for images on macOS, QuickTime for video…), the browser for a link.
 /// No shell is involved, so a `&` or `|` in a link stays part of it: Windows
@@ -8952,7 +9232,11 @@ mod tests {
     }
 
     fn screen_of(app: &mut App, width: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        screen_sized(app, width, 20)
+    }
+
+    fn screen_sized(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::draw(f, app)).unwrap();
         let buf = terminal.backend().buffer();
         (0..buf.area.height)
@@ -9879,6 +10163,47 @@ mod tests {
             }),
             reply_markup: None,
         }
+    }
+
+    fn game() -> tdlib_rs::enums::MessageContent {
+        use tdlib_rs::types;
+        tdlib_rs::enums::MessageContent::MessageGame(types::MessageGame {
+            game: types::Game {
+                id: 3,
+                short_name: "lumberjack".into(),
+                title: "Lumber Jack".into(),
+                text: types::FormattedText::default(),
+                description: "Chop wood".into(),
+                photo: types::Photo::default(),
+                animation: None,
+            },
+        })
+    }
+
+    #[test]
+    fn a_game_shows_its_title_and_its_play_button_asks_for_it_by_short_name() {
+        use crate::messages::Msg;
+        use tdlib_rs::{enums, types};
+        let mut message = tdlib_text(1, 2, "");
+        message.content = game();
+        message.reply_markup = Some(enums::ReplyMarkup::InlineKeyboard(
+            types::ReplyMarkupInlineKeyboard {
+                rows: vec![vec![types::InlineKeyboardButton {
+                    text: "Play Lumber Jack".into(),
+                    icon_custom_emoji_id: 0,
+                    style: enums::ButtonStyle::Default,
+                    r#type: enums::InlineKeyboardButtonType::CallbackGame,
+                }]],
+            },
+        ));
+        let msg = Msg::from(message);
+        assert_eq!(msg.text, "[Game] Lumber Jack");
+        assert_eq!(
+            msg.game.as_deref(),
+            Some("lumberjack"),
+            "what the bot knows it by"
+        );
+        assert_eq!(msg.keyboard.unwrap().rows[0][0].press, Press::Game);
     }
 
     #[test]
@@ -10887,8 +11212,8 @@ mod tests {
         msg.keyboard = Some(Keyboard {
             rows: vec![vec![
                 Button {
-                    label: "Play".into(),
-                    press: Press::Unsupported("Games only run in Telegram's own apps"),
+                    label: "Pay".into(),
+                    press: Press::Unsupported("Payments only work in Telegram's own apps".into()),
                 },
                 Button {
                     label: "Our site".into(),
@@ -10908,7 +11233,7 @@ mod tests {
         assert!(rows.contains(" Buttons "), "{rows}");
         assert!(rows.contains("Open link: example.com"), "{rows}");
         assert!(
-            rows.contains("Games only run in Telegram's own apps"),
+            rows.contains("Payments only work in Telegram's own apps"),
             "what Enter does"
         );
 
@@ -10921,7 +11246,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, none);
         assert_eq!(
             app.status.as_deref(),
-            Some("Games only run in Telegram's own apps")
+            Some("Payments only work in Telegram's own apps")
         );
         assert!(app.button_menu.is_some(), "stays up");
         press(&mut app, KeyCode::Char('l'), none);
@@ -10936,6 +11261,457 @@ mod tests {
         app.button_menu.as_mut().unwrap().shown = ago;
         press(&mut app, KeyCode::Char('2'), none);
         assert!(app.confirm.is_none() && app.button_menu.is_some());
+    }
+
+    /// Makes the open chat one with a bot.
+    fn open_with_bot(app: &mut App, bot: i64, name: &str) {
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let chat = app.chats.add_local(chat_id, name, None);
+        (chat.is_private, chat.peer) = (true, Some(Peer::User(bot)));
+        app.chats.set_bot(bot, true);
+        let messages = app.open.as_mut().unwrap().messages.values_mut();
+        messages.for_each(|m| m.outgoing = false);
+    }
+
+    /// Enter on a message with one button, then on the button.
+    fn press_a_button(app: &mut App, button: Press) -> i64 {
+        use crate::buttons::{Button, Keyboard};
+        app.focus = Focus::Messages;
+        let id = plain_message(app);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        msg.sender = Sender::User(1);
+        msg.links.clear();
+        msg.file = None;
+        msg.keyboard = Some(Keyboard {
+            rows: vec![vec![Button {
+                label: "Open shop".into(),
+                press: button,
+            }]],
+            reply: false,
+        });
+        app.button_menu = None;
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+        app.button_menu.as_mut().expect("the buttons").shown = Instant::now() - CONFIRM_GRACE;
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+        id
+    }
+
+    #[test]
+    fn a_web_app_asks_first_saying_whom_it_signs_you_in_to_and_where() {
+        let mut app = test_app("web-app-ask");
+        let bot = 7_700_001;
+        let url = "https://shop.example/app";
+        // Sixty-four wide characters, as long as Telegram takes a name.
+        let name = format!("Shop Bot{}", "買".repeat(56));
+        open_with_bot(&mut app, bot, &name);
+        app.chats.set_badge(Peer::User(bot), Some(Badge::Scam));
+        press_a_button(&mut app, Press::WebApp(url.into()));
+
+        let confirm = app.confirm.as_ref().expect("asks first");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        assert!(matches!(
+            &confirm.action,
+            Confirmed::OpenWebApp { chat_id: c, topic: None, bot: b, url: u }
+                if *c == chat_id && *b == bot && u == url
+        ));
+        assert_eq!(confirm.site.as_ref().unwrap().host, "shop.example");
+        let rows = screen(&mut app).join("\n");
+        assert!(rows.contains("Open this web app?"), "{rows}");
+        assert!(rows.contains("Bot:           Shop"), "{rows}");
+        assert!(rows.contains("Telegram marks it as a SCAM"), "{rows}");
+        assert!(rows.contains("shop.example"), "{rows}");
+        let narrow = screen_of(&mut app, 60).join("\n");
+        assert!(narrow.contains("photo and language."), "{narrow}");
+        // What you agree to is there to its last word, in every language.
+        for lang in [lang::Lang::En, lang::Lang::Ru, lang::Lang::Vi] {
+            lang::set(lang);
+            app.confirm = None;
+            press_a_button(&mut app, Press::WebApp(url.into()));
+            let lines = app.confirm.as_ref().unwrap().lines.clone();
+            let narrow = screen_of(&mut app, 60).join("\n");
+            for line in &lines[1..] {
+                let end = line.split_whitespace().last().unwrap();
+                assert!(narrow.contains(end), "{line}\n{narrow}");
+            }
+        }
+        lang::set(lang::Lang::En);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "only y goes ahead");
+    }
+
+    #[test]
+    fn a_warning_the_window_is_too_small_for_cant_be_agreed_to() {
+        let mut app = test_app("confirm-cut");
+        open_with_bot(&mut app, 7_700_006, "Shop Bot");
+        press_a_button(&mut app, Press::WebApp("https://shop.example/".into()));
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+
+        let rows = screen_sized(&mut app, 100, 8).join("\n");
+        assert!(rows.contains("Make the window bigger"), "{rows}");
+        assert!(!rows.contains("y open"), "nor in the status bar: {rows}");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "what couldn't be read");
+
+        let rows = screen_sized(&mut app, 100, 20).join("\n");
+        assert!(rows.contains("y open · Esc"), "{rows}");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let confirm = app.confirm.as_mut().expect("it can only now be read");
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        screen_sized(&mut app, 100, 20);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert!(app.opening_web_app.is_some());
+    }
+
+    #[test]
+    fn a_confirmation_too_big_for_the_message_pane_takes_the_whole_window() {
+        let mut app = test_app("confirm-pane");
+        // Leaves the messages 18 columns.
+        app.settings.chat_list_width = 70;
+        app.open_link_outside(Link {
+            url: "https://evil.example/".into(),
+            disguise: Some("a shop".into()),
+        });
+        let rows = screen_of(&mut app, 60).join("\n");
+        assert!(rows.contains("It goes to:    evil.example"), "{rows}");
+        assert!(rows.contains("y open · Esc"), "{rows}");
+        assert!(!app.confirm.as_ref().unwrap().cut);
+    }
+
+    #[test]
+    fn a_host_in_other_letters_says_so_without_hiding_itself() {
+        let mut app = test_app("confirm-idn");
+        app.open_link_outside(Link {
+            url: "https://раураl.example/".into(),
+            disguise: Some("a shop".into()),
+        });
+        for width in [60, 80] {
+            let rows = screen_of(&mut app, width).join("\n");
+            assert!(rows.contains("It goes to:    раураl.example"), "{rows}");
+            assert!(rows.contains("(has non-Latin letters)"), "{rows}");
+        }
+    }
+
+    #[test]
+    fn a_web_app_anywhere_but_a_bots_own_chat_says_why_it_wont_open() {
+        let mut app = test_app("web-app-group");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        press_a_button(&mut app, Press::WebApp("https://shop.example/".into()));
+        assert!(app.confirm.is_none());
+        let why = "Only Telegram's own apps can do this";
+        assert_eq!(app.status.as_deref(), Some(why));
+        let menu = app.button_menu.as_ref().expect("greyed out, so it stays");
+        assert_eq!(menu.current().unwrap().describe(), why);
+    }
+
+    #[test]
+    fn the_status_bar_says_what_y_does_as_the_popup_does() {
+        let mut app = test_app("confirm-hints");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let topic = None;
+        for (action, verb) in [
+            (Confirmed::ReadChat { chat_id, topic }, "mark it read"),
+            (Confirmed::ReadForum { chat_id }, "mark it read"),
+            (Confirmed::NoProxy, "connect directly"),
+            (Confirmed::Logout, "log out"),
+        ] {
+            app.confirm = Some(Confirm::new("Sure?", Vec::new(), action));
+            let rows = screen(&mut app);
+            let status = rows.last().unwrap();
+            assert!(status.contains(&format!("y {verb} ·")), "{status}");
+        }
+    }
+
+    #[test]
+    fn another_bots_web_app_in_a_bots_chat_doesnt_sign_you_in_as_if_it_were_its_own() {
+        let mut app = test_app("web-app-via");
+        let (bot, other) = (7_700_004, 7_700_005);
+        open_with_bot(&mut app, bot, "Shop Bot");
+        let mut asks = |via: i64, outgoing: bool| {
+            app.confirm = None;
+            let open = app.open.as_mut().unwrap();
+            let messages = open.messages.values_mut();
+            messages.for_each(|m| (m.via_bot, m.outgoing) = (via, outgoing));
+            press_a_button(&mut app, Press::WebApp("https://shop.example/".into()));
+            app.confirm.is_some()
+        };
+        assert!(
+            !asks(other, true),
+            "signed as the chat's bot, for another's site"
+        );
+        assert!(!asks(0, true), "one you forwarded to it");
+        assert!(asks(bot, true), "its own inline results");
+        assert!(asks(0, false), "its own message");
+    }
+
+    #[test]
+    fn a_bot_telegram_restricts_says_why_instead_of_opening_its_web_app() {
+        let mut app = test_app("web-app-restricted");
+        let bot = 7_700_003;
+        open_with_bot(&mut app, bot, "Shop Bot");
+        let restrict = |reason: &str| tdlib_rs::types::RestrictionInfo {
+            restriction_reason: reason.into(),
+            has_sensitive_content: true,
+        };
+        let shop = || Press::WebApp("https://shop.example/".into());
+
+        let why = "This bot isn't available in your country.";
+        app.chats.set_restriction(bot, Some(&restrict(why)));
+        press_a_button(&mut app, shop());
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status.as_deref(), Some(why));
+
+        // Without a reason, only its media is covered.
+        app.chats.set_restriction(bot, Some(&restrict("")));
+        press_a_button(&mut app, shop());
+        assert!(app.confirm.is_some());
+
+        // Restricted while it asked.
+        app.chats.set_restriction(bot, Some(&restrict(why)));
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.opening_web_app, None);
+        assert_eq!(app.status.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_web_app_opens_only_where_its_button_was_and_on_the_site_agreed_to() {
+        let mut app = test_app("web-app-answer");
+        let (here, other) = two_chats(&app);
+        app.open_chat(here);
+        app.focus = Focus::Messages;
+        let good = "https://shop.example/app#tgWebAppData=x";
+        let now = SystemTime::now();
+        let answer = |app: &mut App, chat, since, launch, url: &str| {
+            app.opening_web_app = Some(since);
+            app.web_app_to_open((chat, None), "https://shop.example/app", since, launch, url)
+        };
+
+        // Somewhere else by the time Telegram answers: nothing opens, and
+        // the status bar doesn't go on saying it will.
+        assert_eq!(answer(&mut app, other, now, 5, good), None);
+        assert_eq!((app.web_app, app.status.as_deref()), (None, None));
+        assert_eq!(app.opening_web_app, None);
+
+        let evil = "https://evil.example/#tgWebAppData=x";
+        assert_eq!(answer(&mut app, here, now, 5, evil), None);
+        assert_eq!(app.web_app, None);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The web app's address isn't the one you agreed to, so it wasn't opened")
+        );
+
+        // Logging out or quitting by then: not even where its button was.
+        app.status = None;
+        let main = std::mem::replace(&mut app.screen, login_screen(LoginStep::LoggingOut));
+        assert_eq!(answer(&mut app, here, now, 5, good), None);
+        app.screen = main;
+        app.quit_deadline = Some(Instant::now() + CLOSE_TIMEOUT);
+        assert_eq!(answer(&mut app, here, now, 5, good), None);
+        app.quit_deadline = None;
+        assert_eq!((app.web_app, app.status.as_deref()), (None, None));
+
+        // Writing by then, or long after: the browser doesn't come up.
+        let ready = Some("The web app is ready: press its button again to open it");
+        app.focus = Focus::Input;
+        assert_eq!(answer(&mut app, here, now, 5, good), None);
+        assert_eq!((app.web_app, app.status.as_deref()), (None, ready));
+        app.focus = Focus::Messages;
+        app.status = None;
+        let late = now - Duration::from_secs(60);
+        assert_eq!(answer(&mut app, here, late, 5, good), None);
+        assert_eq!((app.web_app, app.status.as_deref()), (None, ready));
+
+        for launch in [5, 6] {
+            let opened = answer(&mut app, here, now, launch, good);
+            assert_eq!(opened.as_deref(), Some(good));
+            assert_eq!(app.opening_web_app, None, "it isn't still opening");
+            assert_eq!(app.web_app, Some(launch), "the newest launch is kept");
+        }
+
+        app.status = Some("Download failed".into());
+        assert!(answer(&mut app, here, now, 7, good).is_some());
+        assert_eq!(app.status.as_deref(), Some("Download failed"));
+    }
+
+    #[test]
+    fn what_just_happened_isnt_cut_off_by_the_key_hints() {
+        let mut app = test_app("status-first");
+        app.focus = Focus::Messages;
+        app.status = Some("Download failed".into());
+        let rows = screen_of(&mut app, 80);
+        let status = rows.last().unwrap();
+        assert!(status.contains("Download failed"), "{status}");
+        assert!(status.contains("j/k"), "before the hints: {status}");
+    }
+
+    #[test]
+    fn a_web_app_that_sent_its_message_isnt_kept_alive() {
+        let mut app = test_app("web-app-sent");
+        app.web_app = Some(5);
+        let sent = |web_app_launch_id| {
+            let sent = tdlib_rs::types::UpdateWebAppMessageSent { web_app_launch_id };
+            TgEvent::Update(Box::new(Update::WebAppMessageSent(sent)))
+        };
+        app.on_tg(sent(4));
+        assert_eq!(app.web_app, Some(5), "another one's");
+        app.on_tg(sent(5));
+        assert_eq!(app.web_app, None);
+    }
+
+    #[test]
+    fn a_confirmation_over_only_the_messages_leaves_the_chat_lists_photos() {
+        use ratatui_image::picker::ProtocolType;
+        let mut app = test_app("confirm-photos");
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Sixel);
+        app.images = Images::new(picker, unbounded_channel().0);
+        let photo = |id: &i64| app.chats.get(*id)?.photo.as_ref().map(|p| p.file_id);
+        let file_id = app.chats.ids().iter().find_map(photo).unwrap();
+        let key = images::Key {
+            file_id,
+            cols: 4,
+            rows: 2,
+            thumbnail: false,
+            avatar: true,
+            round: false,
+        };
+        let red = image::RgbaImage::from_pixel(40, 40, image::Rgba([255, 0, 0, 255]));
+        app.images.insert_ready(key, red.into());
+        let drawn = |app: &mut App| screen(app).iter().any(|row| row.contains('\x1b'));
+        assert!(drawn(&mut app));
+
+        app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
+        assert!(drawn(&mut app), "it isn't over them");
+        let lines = vec!["It ends the session.".into(); 30];
+        app.confirm = Some(Confirm::new("Log out?", lines, Confirmed::Logout));
+        assert!(!drawn(&mut app), "the pane is too small, so it may be");
+    }
+
+    #[test]
+    fn esc_or_another_web_app_stops_one_still_opening() {
+        let mut app = test_app("web-app-esc");
+        open_with_bot(&mut app, 7_700_007, "Shop Bot");
+        let url = "https://shop.example/app";
+        let agree = |app: &mut App| {
+            press_a_button(app, Press::WebApp(url.into()));
+            app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+            press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+            app.opening_web_app.expect("on its way")
+        };
+        let opens = |app: &mut App, since| {
+            let place = app.open.as_ref().unwrap().place();
+            app.web_app_to_open(place, url, since, 5, url).is_some()
+        };
+
+        let first = agree(&mut app);
+        let second = agree(&mut app);
+        assert!(!opens(&mut app, first), "only the last one agreed to");
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        let says_so = |app: &mut App| {
+            let rows = screen_of(app, 80);
+            rows.last()
+                .unwrap()
+                .contains("Opening the web app… (Esc stops)")
+        };
+        assert!(says_so(&mut app), "still, after another key");
+        assert!(opens(&mut app, second));
+        assert!(!opens(&mut app, second), "once");
+        assert!(!says_so(&mut app));
+
+        let since = agree(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!says_so(&mut app));
+        assert!(!opens(&mut app, since), "changed your mind");
+
+        let failed = |since| TgEvent::WebAppFailed {
+            since,
+            why: "BOT_INVALID".into(),
+        };
+        app.on_tg(failed(since));
+        assert_eq!(app.status, None, "nor does it say why it failed");
+        let since = agree(&mut app);
+        app.on_tg(failed(since));
+        assert_eq!(app.status.as_deref(), Some("BOT_INVALID"));
+
+        // Esc did only that: not what it does otherwise, here leave the pane.
+        agree(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.opening_web_app, None);
+        assert_eq!(app.focus, Focus::Messages);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Chats, "nothing left to stop");
+        agree(&mut app);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.opening_web_app, None, "out of Insert mode too");
+        assert_eq!(app.focus, Focus::Messages);
+
+        // Past its time it won't open: nothing says it will, and Esc does
+        // what it always does.
+        let since = agree(&mut app);
+        assert!(says_so(&mut app));
+        app.opening_web_app = Some(since - WEB_APP_PATIENCE);
+        assert!(!says_so(&mut app));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Chats);
+        assert_eq!(app.opening_web_app, None);
+    }
+
+    #[test]
+    fn leaving_a_chat_stops_its_web_app_still_opening() {
+        let mut app = test_app("web-app-left");
+        let (here, other) = two_chats(&app);
+        app.open_chat(here);
+        app.opening_web_app = Some(SystemTime::now());
+        app.open_chat(here);
+        assert!(app.opening_web_app.is_some(), "the chat it's for");
+        app.open_chat(other);
+        assert_eq!(app.opening_web_app, None);
+    }
+
+    #[test]
+    fn a_web_app_goes_only_to_the_site_of_its_button() {
+        let asked = "https://shop.example/app";
+        let given = "https://shop.example/app?x=1#tgWebAppData=user%3D1";
+        assert_eq!(web_app_url(asked, given).as_deref(), Some(given));
+        assert_eq!(
+            web_app_url(asked, "https://SHOP.example:8443/app").as_deref(),
+            Some("https://SHOP.example:8443/app"),
+            "the same site, however written"
+        );
+        for elsewhere in [
+            "http://shop.example/app",
+            "https://evil.example/app",
+            "https://shop.example@evil.example/app",
+            "https://shop.example.evil.example/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert_eq!(web_app_url(asked, elsewhere), None, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn a_games_play_button_asks_the_bot_for_it_by_name() {
+        let mut app = test_app("game");
+        let id = press_a_button(&mut app, Press::Game);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("That message isn't loaded any more"),
+            "a Play button with no game has nothing to ask for"
+        );
+
+        app.open.as_mut().unwrap().set_content(id, &game());
+        app.status = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.button_menu.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.status, None);
+        assert!(app.button_menu.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().title, "Pressed");
     }
 
     #[test]
@@ -10993,7 +11769,15 @@ mod tests {
         press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.notice.is_some(), "only Enter or Esc closes it");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.notice.is_none() && app.confirm.is_none());
+
+        // An alert and a link: the link asks once the alert is read.
+        app.on_tg(answer("You won", true, "https://prize.example/"));
+        assert!(app.notice.is_some() && app.confirm.is_none());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.notice.is_none());
+        let confirm = app.confirm.take().expect("asks about the alert's link");
+        assert!(matches!(confirm.action, Confirmed::OpenLink(u) if u == "https://prize.example/"));
 
         app.on_tg(answer("", false, "https://game.example/play"));
         let confirm = app.confirm.take().expect("asks before opening");
@@ -11006,6 +11790,16 @@ mod tests {
         app.on_tg(answer("Sold out", true, "https://game.example/play"));
         assert!(app.notice.is_none() && app.confirm.is_none());
         assert_eq!(app.toast.as_ref().unwrap().detail, "Sold out");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The bot sent a link: press its button again to open it")
+        );
+        app.on_tg(answer("", false, "file:///etc/passwd"));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The bot's link isn't a web address"),
+            "pressing it again wouldn't open it"
+        );
     }
 
     #[test]
@@ -14552,7 +15346,7 @@ mod tests {
     }
 
     #[test]
-    fn starting_a_secret_chat_asks_in_three_lines_in_each_language() {
+    fn starting_a_secret_chat_asks_with_the_name_on_a_line_of_its_own_in_each_language() {
         let mut app = test_app("secret-start-words");
         let lines = |app: &mut App| {
             chat_with_chardy(app, None);
@@ -14562,7 +15356,8 @@ mod tests {
         assert_eq!(
             lines(&mut app),
             [
-                "With Chardy. It's end-to-end encrypted, and kept only",
+                "With Chardy.",
+                "It's end-to-end encrypted, and kept only",
                 "on this computer and on the device of theirs that",
                 "accepts it: your other devices won't have it.",
             ]
@@ -14571,7 +15366,8 @@ mod tests {
         assert_eq!(
             lines(&mut app),
             [
-                "Собеседник: Chardy. Чат защищён сквозным шифрованием и хранится",
+                "Собеседник: Chardy.",
+                "Чат защищён сквозным шифрованием и хранится",
                 "только на этом компьютере и на том устройстве собеседника,",
                 "которое его примет: на других ваших устройствах его не будет.",
             ]
@@ -14580,7 +15376,8 @@ mod tests {
         assert_eq!(
             lines(&mut app),
             [
-                "Với Chardy. Được mã hóa đầu cuối và chỉ được lưu",
+                "Với Chardy.",
+                "Được mã hóa đầu cuối và chỉ được lưu",
                 "trên máy tính này và trên thiết bị mà người kia",
                 "dùng để chấp nhận: các thiết bị khác của bạn sẽ không có.",
             ]

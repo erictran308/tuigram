@@ -321,6 +321,11 @@ pub struct Msg {
     pub reactions: Vec<Reaction>,
     /// A bot's buttons, which Enter lists to press.
     pub keyboard: Option<Keyboard>,
+    /// The bot whose inline results it was sent through, else 0: the buttons
+    /// are that bot's.
+    pub via_bot: i64,
+    /// A game's short name, which its Play button asks the bot for.
+    pub game: Option<String>,
     /// Pinned in the chat.
     pub pinned: bool,
     /// Its self-destruct timer, in a secret chat with one or a view-once
@@ -461,6 +466,7 @@ impl Msg {
         std::mem::swap(&mut self.link_ranges, &mut body.link_ranges);
         std::mem::swap(&mut self.styles, &mut body.styles);
         std::mem::swap(&mut self.poll, &mut body.poll);
+        std::mem::swap(&mut self.game, &mut body.game);
         std::mem::swap(&mut self.card, &mut body.card);
         std::mem::swap(&mut self.editable, &mut body.editable);
         std::mem::swap(&mut self.formatted, &mut body.formatted);
@@ -788,6 +794,7 @@ struct Body {
     link_ranges: Vec<Range<usize>>,
     styles: Vec<Styled>,
     poll: Option<Poll>,
+    game: Option<String>,
     card: Option<Card>,
     editable: Editable,
     formatted: bool,
@@ -856,6 +863,7 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
         link_ranges: Vec::new(),
         styles: Vec::new(),
         poll: None,
+        game: None,
         card: None,
         editable: Editable::No,
         formatted: false,
@@ -903,6 +911,7 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
             let note = lang::t("Video message");
             body.text = format!("[{note} · {}]", on_phone());
         }
+        C::MessageGame(m) => body.game = Some(m.game.short_name.clone()),
         C::MessageText(m) => {
             source = Some(&m.text);
             body.editable = Editable::Text;
@@ -1201,6 +1210,11 @@ pub fn byte_offset(text: &str, utf16: i32) -> usize {
     text.len()
 }
 
+/// A web address nobody on the way can read or change.
+pub fn https_url(url: &str) -> Option<String> {
+    web_url(url).filter(|url| url.to_ascii_lowercase().starts_with("https:"))
+}
+
 /// `example.com/x` becomes `https://example.com/x`; other schemes are dropped.
 pub fn web_url(url: &str) -> Option<String> {
     let url = text::clean(url);
@@ -1304,6 +1318,8 @@ impl From<Message> for Msg {
             album: message.media_album_id,
             reactions: reactions::from_info(message.interaction_info.as_ref()),
             keyboard: Keyboard::of(message.reply_markup.as_ref()),
+            via_bot: message.via_bot_user_id,
+            game: body.game,
             pinned: message.is_pinned,
             destruct,
             hidden: body.hidden,
@@ -3117,6 +3133,8 @@ pub(crate) mod tests {
                     album: 0,
                     reactions: Vec::new(),
                     keyboard: None,
+                    via_bot: 0,
+                    game: None,
                     pinned: false,
                     destruct: None,
                     hidden: None,

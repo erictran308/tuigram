@@ -6,7 +6,7 @@ use tdlib_rs::enums::{InlineKeyboardButtonType, KeyboardButtonType, ReplyMarkup}
 use tokio::time::Instant;
 
 use crate::lang;
-use crate::messages::{Link, MediaFile, link_host, one_line, web_url};
+use crate::messages::{Link, MediaFile, https_url, link_host, one_line, web_url};
 use crate::text;
 
 /// What pressing a button does.
@@ -28,8 +28,14 @@ pub enum Press {
     Send(String),
     /// The message's file, listed after the buttons.
     File(MediaFile),
-    /// Something only Telegram's own apps do; says what.
-    Unsupported(&'static str),
+    /// Asks the bot for its game, which it answers with the game's page:
+    /// a link, which asks before opening like any other.
+    Game,
+    /// Opens the bot's web app in the browser, asking first. The button's
+    /// address: TDLib adds who you are to it, signed for the bot.
+    WebApp(String),
+    /// Can't be pressed here; says why.
+    Unsupported(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,11 +66,22 @@ impl Button {
                 )
             }
             Press::Telegram(url) => lang::f("Opens {url} in tuigram", &[("url", url)]),
+            Press::Game => {
+                lang::t("Asks the bot for its game, then opens it in your browser, asking first")
+                    .into()
+            }
+            Press::WebApp(url) => {
+                let host = link_host(url).unwrap_or_else(|| url.clone());
+                lang::f(
+                    "Opens {host} in your browser signed in as you, asking first",
+                    &[("host", &one_line(&host))],
+                )
+            }
             Press::User(_) => lang::f("Opens your chat with {name}", &[("name", &self.label)]),
             Press::Copy(text) => format!("{}: {text}", lang::t("Copies")),
             Press::Send(text) => format!("{}: {text}", lang::t("Sends as you")),
             Press::File(file) => format!("{} {}", lang::t("Opens"), file.label),
-            Press::Unsupported(why) => (*why).to_string(),
+            Press::Unsupported(why) => why.clone(),
         }
     }
 }
@@ -79,7 +96,7 @@ pub struct Keyboard {
 }
 
 /// What a button that tuigram can't press says instead.
-fn elsewhere() -> &'static str {
+pub fn elsewhere() -> &'static str {
     lang::t("Only Telegram's own apps can do this")
 }
 
@@ -120,13 +137,17 @@ fn inline_button(label: &str, kind: &InlineKeyboardButtonType) -> Button {
         T::LoginUrl(u) => link(label, &u.url),
         T::User(u) => Press::User(u.user_id),
         T::CopyText(c) => Press::Copy(one_line(&c.text)),
-        T::WebApp(_) => Press::Unsupported(lang::t("Web apps only open in Telegram's own apps")),
-        T::CallbackGame => Press::Unsupported(lang::t("Games only run in Telegram's own apps")),
-        T::Buy => Press::Unsupported(lang::t("Payments only work in Telegram's own apps")),
-        T::CallbackWithPassword(_) => Press::Unsupported(lang::t(
+        // It signs you in, which nobody on the way may see.
+        T::WebApp(w) => match https_url(&w.url) {
+            Some(url) => Press::WebApp(url),
+            None => unsupported(lang::t("This web app's address isn't https")),
+        },
+        T::CallbackGame => Press::Game,
+        T::Buy => unsupported(lang::t("Payments only work in Telegram's own apps")),
+        T::CallbackWithPassword(_) => unsupported(lang::t(
             "This button asks for your password: use Telegram's own apps",
         )),
-        T::SwitchInline(_) => Press::Unsupported(elsewhere()),
+        T::SwitchInline(_) => unsupported(elsewhere()),
     };
     Button {
         label: label.to_string(),
@@ -137,14 +158,18 @@ fn inline_button(label: &str, kind: &InlineKeyboardButtonType) -> Button {
 fn reply_button(label: String, kind: &KeyboardButtonType) -> Button {
     let press = match kind {
         KeyboardButtonType::Text => Press::Send(label.clone()),
-        _ => Press::Unsupported(elsewhere()),
+        // What it's for is the answer it sends back, which only comes
+        // through Telegram's own apps (`sendWebAppData`).
+        KeyboardButtonType::WebApp(_) => unsupported(lang::t(
+            "This web app answers only through Telegram's own apps",
+        )),
+        _ => unsupported(elsewhere()),
     };
     Button { label, press }
 }
 
-/// A button's link: a web link that asks first unless its words spell it
-/// out, or a `tg:` link. Anything else (a local file, an app's scheme)
-/// can't be pressed.
+/// A button's link: a web link, which always asks first, or a `tg:` link.
+/// Anything else (a local file, an app's scheme) can't be pressed.
 fn link(label: &str, url: &str) -> Press {
     let url = text::clean(url);
     let url = url.trim();
@@ -156,8 +181,12 @@ fn link(label: &str, url: &str) -> Press {
             url,
             disguise: Some(label.to_string()),
         }),
-        None => Press::Unsupported(lang::t("This button's link isn't a web address")),
+        None => unsupported(lang::t("This button's link isn't a web address")),
     }
+}
+
+fn unsupported(why: &str) -> Press {
+    Press::Unsupported(why.into())
 }
 
 /// Enter on a message with buttons: them, in their rows, then the message's
@@ -206,6 +235,15 @@ impl ButtonMenu {
             row: 0,
             col: 0,
             shown: Instant::now(),
+        }
+    }
+
+    /// Greys out its web apps, which can't open here.
+    pub fn refuse_web_apps(&mut self, why: &str) {
+        for button in self.rows.iter_mut().flatten() {
+            if let Press::WebApp(_) = button.press {
+                button.press = unsupported(why);
+            }
         }
     }
 
@@ -265,7 +303,8 @@ mod tests {
     use tdlib_rs::enums::ButtonStyle;
     use tdlib_rs::types::{
         InlineKeyboardButton, InlineKeyboardButtonTypeCallback, InlineKeyboardButtonTypeUrl,
-        KeyboardButton, ReplyMarkupInlineKeyboard, ReplyMarkupShowKeyboard,
+        InlineKeyboardButtonTypeWebApp, KeyboardButton, KeyboardButtonTypeWebApp,
+        ReplyMarkupInlineKeyboard, ReplyMarkupShowKeyboard,
     };
 
     use super::*;
@@ -336,7 +375,58 @@ mod tests {
             row(3)[1].press,
             Press::Telegram("tg://resolve?domain=x".into())
         );
-        assert!(!row(4)[0].works());
+        assert_eq!(row(4)[0].press, Press::Game);
+    }
+
+    fn web_app(text: &str, url: &str) -> InlineKeyboardButton {
+        let url = url.into();
+        inline(
+            text,
+            InlineKeyboardButtonType::WebApp(InlineKeyboardButtonTypeWebApp { url }),
+        )
+    }
+
+    #[test]
+    fn a_web_app_opens_in_the_browser_and_says_it_signs_you_in() {
+        let keyboard = keyboard(vec![
+            vec![web_app("Shop", "https://shop.example/app?x=1")],
+            vec![web_app("Run", "file:///bin/sh")],
+            vec![inline("Play", InlineKeyboardButtonType::CallbackGame)],
+            vec![web_app("Bare", "http://shop.example/app")],
+        ]);
+        let shop = &keyboard.rows[0][0];
+        assert_eq!(
+            shop.press,
+            Press::WebApp("https://shop.example/app?x=1".into())
+        );
+        assert_eq!(
+            shop.describe(),
+            "Opens shop.example in your browser signed in as you, asking first"
+        );
+        assert!(!keyboard.rows[1][0].works(), "only web addresses");
+        assert!(!keyboard.rows[3][0].works(), "nor signed in unencrypted");
+        assert_eq!(
+            keyboard.rows[2][0].describe(),
+            "Asks the bot for its game, then opens it in your browser, asking first"
+        );
+
+        // A reply button's web app is there to send its answer back.
+        let markup = ReplyMarkup::ShowKeyboard(ReplyMarkupShowKeyboard {
+            rows: vec![vec![KeyboardButton {
+                text: "Order".into(),
+                icon_custom_emoji_id: 0,
+                style: ButtonStyle::Default,
+                r#type: KeyboardButtonType::WebApp(KeyboardButtonTypeWebApp {
+                    url: "https://shop.example/".into(),
+                }),
+            }]],
+            ..ReplyMarkupShowKeyboard::default()
+        });
+        let reply = Keyboard::of(Some(&markup)).unwrap();
+        assert_eq!(
+            reply.rows[0][0].describe(),
+            "This web app answers only through Telegram's own apps"
+        );
     }
 
     #[test]
@@ -432,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             keyboard.rows[1][0].describe(),
-            "Игры работают только в приложениях Telegram"
+            "Спрашивает у бота его игру и открывает её в браузере, сначала спросив"
         );
         let link = Link::from("https://example.com/a");
         let menu = ButtonMenu::new(9, "Выбор".into(), &keyboard, None, &[link]);
