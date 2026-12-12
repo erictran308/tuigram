@@ -325,6 +325,7 @@ fn encode(
     image: DynamicImage,
     size: Size,
     kitty: Option<(u32, Dropped)>,
+    compress: bool,
 ) -> Result<Encoded> {
     let Some((id, dropped)) = kitty else {
         let image = SlicedProtocol::new_with_resize(picker, image, size, RESIZE)?;
@@ -336,9 +337,6 @@ fn encode(
     let size = RESIZE.size_for(&image, font, size);
     let image = RESIZE.resize(&image, font, size, None);
     let bytes = image.width() as usize * image.height() as usize * 4;
-    let compress = picker
-        .capabilities()
-        .contains(&Capability::KittyCompression);
     let image = Kitty::new(image, size, id, picker.tmux_detected(), compress)?;
     Ok(Encoded {
         image: SlicedProtocol::Kitty(image),
@@ -605,6 +603,10 @@ fn cells_now(queried: FontSize, then: FontSize, now: FontSize) -> FontSize {
 
 pub struct Images {
     picker: Picker,
+    /// The terminal inflates kitty images sent compressed (`o=z`), and was
+    /// asked to: only over SSH, where the link is slower than deflating.
+    /// Kept apart from the picker, which is made again when cells change.
+    compress: bool,
     /// The cell size the terminal answered at startup.
     queried: FontSize,
     /// What its window measured its cells as then: see [`Images::measured`].
@@ -666,6 +668,9 @@ impl Images {
         Self {
             queried: picker.font_size(),
             measured: None,
+            compress: picker
+                .capabilities()
+                .contains(&Capability::KittyCompression),
             picker,
             tx,
             ready: HashMap::new(),
@@ -746,8 +751,8 @@ impl Images {
         }
         // A picker takes its cell size only when it's made, from the
         // terminal's answer, which can't be asked for again while keys are
-        // read. This one keeps the protocol found then, but not kitty's
-        // compression, so kitty is sent its images uncompressed.
+        // read. This one keeps the protocol found then; kitty's compression
+        // is kept in `compress`.
         let protocol = self.picker.protocol_type();
         #[allow(deprecated)]
         let mut picker = Picker::from_fontsize(font);
@@ -1411,6 +1416,7 @@ impl Images {
         self.building
             .insert((generation, key), std::time::Instant::now());
         let picker = self.picker.clone();
+        let compress = self.compress;
         let tx = self.tx.clone();
         let kitty = self.next_kitty();
         tokio::task::spawn_blocking(move || {
@@ -1418,8 +1424,8 @@ impl Images {
                 decode().and_then(|image| {
                     let pixels = (image.width(), image.height());
                     let size = Size::new(key.cols, key.rows);
-                    let image =
-                        encode(&picker, image, size, kitty).map_err(|e| e.context(AtThisSize))?;
+                    let image = encode(&picker, image, size, kitty, compress)
+                        .map_err(|e| e.context(AtThisSize))?;
                     Ok((image, pixels))
                 })
             });
@@ -1445,7 +1451,7 @@ impl Images {
     pub fn insert_ready(&mut self, key: Key, image: image::DynamicImage) {
         let size = Size::new(key.cols, key.rows);
         let kitty = self.next_kitty();
-        let image = encode(&self.picker, image, size, kitty).unwrap();
+        let image = encode(&self.picker, image, size, kitty, self.compress).unwrap();
         if key.avatar {
             self.add_avatar(key, image);
         } else {
@@ -1683,7 +1689,7 @@ mod tests {
         // It finishes after all: it builds, so it may be built again.
         let image = DynamicImage::new_rgba8(8, 8);
         let size = Size::new(key(0).cols, key(0).rows);
-        let encoded = encode(&images.picker, image, size, None).unwrap();
+        let encoded = encode(&images.picker, image, size, None, false).unwrap();
         images.on_built(ImageEvent {
             generation: 0,
             key: key(0),
@@ -1769,6 +1775,24 @@ mod tests {
         let mut images = Images::new(picker, tokio::sync::mpsc::unbounded_channel().0);
         images.kitty_id = 0;
         images
+    }
+
+    #[test]
+    fn kitty_images_stay_compressed_once_cells_change_size() {
+        let mut images = kitty();
+        images.compress = true;
+        let sent = |images: &mut Images, id| {
+            images.insert_ready(key(id), photo());
+            images.pending_transmits().concat()
+        };
+        assert!(sent(&mut images, 1).contains("o=z"), "compressed");
+
+        images.measured(Some(FontSize::new(10, 20)));
+        assert!(images.measured(Some(FontSize::new(20, 40))));
+        assert!(sent(&mut images, 2).contains("o=z"), "still compressed");
+
+        images.compress = false;
+        assert!(!sent(&mut images, 3).contains("o=z"), "unless asked to be");
     }
 
     /// 4 × 2 cells of 10 × 20 px.
@@ -2137,7 +2161,7 @@ mod tests {
         }
         // Shown at last, then gone from disk: from the start again.
         images.on_downloaded(3, Some("/nowhere/3.jpg".into()));
-        let image = encode(&images.picker, photo(), Size::new(4, 2), None).unwrap();
+        let image = encode(&images.picker, photo(), Size::new(4, 2), None, false).unwrap();
         images.on_built(ImageEvent {
             generation: 0,
             key: key(3),
