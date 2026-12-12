@@ -608,8 +608,10 @@ impl SettingsMenu {
     pub const NOTIFICATIONS: usize = Self::LANGUAGE + crate::lang::Lang::ALL.len();
     /// The "gap between chats" row.
     pub const CHAT_GAPS: usize = Self::NOTIFICATIONS + 1;
+    /// The "unread chats first" row.
+    pub const UNREAD_FIRST: usize = Self::CHAT_GAPS + 1;
     /// The "chat list on the right" row.
-    pub const LIST_RIGHT: usize = Self::CHAT_GAPS + 1;
+    pub const LIST_RIGHT: usize = Self::UNREAD_FIRST + 1;
     /// The "gap between messages" row.
     pub const BLOCK_GAPS: usize = Self::LIST_RIGHT + 1;
     /// The "video message size on Space" row.
@@ -1153,6 +1155,7 @@ impl App {
         crate::lang::set(settings.lang());
         let mut chats = Chats::default();
         chats.set_highlighted(&settings.highlighted_chats);
+        chats.set_unread_first(settings.unread_first);
         let notify_with = settings
             .notifications
             .resolve(|name| std::env::var(name).ok());
@@ -5017,6 +5020,7 @@ impl App {
             self.status = Some(format!("{}{e:#}", lang::t("Couldn't save settings: ")));
         }
         self.chats = Chats::default();
+        self.chats.set_unread_first(self.settings.unread_first);
         self.users.clear();
         self.selected = None;
         self.open = None;
@@ -8472,6 +8476,10 @@ impl App {
                 self.set_notifications(next);
             }
             SettingsMenu::CHAT_GAPS => settings.chat_gaps = !settings.chat_gaps,
+            SettingsMenu::UNREAD_FIRST => {
+                settings.unread_first = !settings.unread_first;
+                self.chats.set_unread_first(settings.unread_first);
+            }
             SettingsMenu::LIST_RIGHT => {
                 settings.chat_list_side = match settings.chat_list_side {
                     Side::Left => Side::Right,
@@ -9745,15 +9753,15 @@ mod tests {
 
         // The wheel over it moves as j and k do; elsewhere it does nothing.
         app.on_mouse(mouse_at(MouseEventKind::ScrollDown, row));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
         app.on_mouse(mouse_at(MouseEventKind::ScrollUp, (0, 0)));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
 
         // Nothing while a popup over it has the keys.
         app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
         app.on_mouse(mouse_at(MouseEventKind::ScrollDown, row));
         app.on_mouse(click(settings_tab));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
         app.confirm = None;
 
         let screen = grid(&mut app, 120);
@@ -12774,6 +12782,29 @@ mod tests {
         app
     }
 
+    #[test]
+    fn unread_chats_go_first_only_once_the_setting_says_so() {
+        let (read, unread) = (9101, 9102);
+        let mut app = app_with_chats("unread-first", &[(read, 0), (unread, 3)], read);
+        let row = |app: &App, chat| app.chats.ids().iter().position(|&id| id == chat);
+        assert!(!app.settings.unread_first, "Telegram's order unless asked");
+        assert!(row(&app, read) < row(&app, unread), "newer first");
+
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::UNREAD_FIRST;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            Settings::load(&app.settings_path).unwrap().unread_first,
+            "saved"
+        );
+        app.chats.refresh();
+        assert!(
+            row(&app, unread) < row(&app, read),
+            "the unread one moves up"
+        );
+    }
+
     /// `R`, and `y` once it counts.
     fn read_with_r(app: &mut App) {
         press(app, KeyCode::Char('R'), KeyModifiers::NONE);
@@ -12855,6 +12886,8 @@ mod tests {
     fn r_on_the_last_unread_chat_leaves_the_cursor_on_its_row() {
         let (above, last) = (7134, 7135);
         let mut app = app_with_chats("mark-read-last", &[(above, 2), (last, 2)], last);
+        app.chats.set_unread_first(true);
+        app.chats.refresh();
         let row = |app: &App, chat| app.chats.ids().iter().position(|&id| Some(id) == chat);
         let before = row(&app, Some(last));
         read_with_r(&mut app);
