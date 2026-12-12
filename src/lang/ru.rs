@@ -1217,6 +1217,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Chat list" => " Список чатов",
         "A gap between chats" => "Промежуток между чатами",
+        "Unread chats first" => "Непрочитанные чаты сверху",
         "On the right side of the window" => "Справа в окне",
         " Messages" => " Сообщения",
         "A gap between messages in a row from one person" => {

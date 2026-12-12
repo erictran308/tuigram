@@ -697,6 +697,7 @@ mod tests {
         chats.add_local(1, "First", None);
         chats.add_local(2, "Marked", None);
         chats.set_marked_unread(2, true);
+        chats.set_unread_first(true);
         chats.refresh();
         assert_eq!(chats.ids(), [2, 1], "with the unread chats, on top");
         let colors = Colors::default();

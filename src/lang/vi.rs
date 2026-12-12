@@ -1172,6 +1172,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Chat list" => " Danh sách trò chuyện",
         "A gap between chats" => "Khoảng cách giữa các cuộc trò chuyện",
+        "Unread chats first" => "Cuộc trò chuyện chưa đọc lên đầu",
         "On the right side of the window" => "Ở bên phải cửa sổ",
         " Messages" => " Tin nhắn",
         "A gap between messages in a row from one person" => {

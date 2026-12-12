@@ -252,6 +252,9 @@ pub struct Chats {
     /// it's read, until another chat is opened, so it doesn't jump away while
     /// you read it.
     held: Option<i64>,
+    /// Unread chats are listed before the rest, after the pinned ones.
+    /// Off, the list is in Telegram's order, as in its apps.
+    unread_first: bool,
     /// Chats you highlighted with `H`. Saved in the settings file.
     highlighted: HashSet<i64>,
     /// Only chats whose title contains this, in any case, are listed.
@@ -534,6 +537,14 @@ impl Chats {
         built_in.rem_euclid(7) as usize
     }
 
+    /// Whether unread chats are listed first (`Settings.unread_first`).
+    pub fn set_unread_first(&mut self, on: bool) {
+        if self.unread_first != on {
+            self.unread_first = on;
+            self.dirty = true;
+        }
+    }
+
     /// Call when a chat is opened, before it's marked as read.
     pub fn opened(&mut self, chat_id: i64) {
         self.held = Some(chat_id).filter(|id| self.by_id.get(id).is_some_and(Chat::is_unread));
@@ -571,10 +582,10 @@ impl Chats {
     }
 
     /// A chat's place in the list shown, highest first: pinned chats stay on
-    /// top, as you put them; unread ones come next.
+    /// top, as you put them; unread ones come next if they come first.
     fn rank(&self, id: i64, unread: bool) -> (bool, bool, i64, i64) {
         let chat = &self.by_id[&id];
-        let unread = unread || self.held == Some(id);
+        let unread = self.unread_first && (unread || self.held == Some(id));
         (chat.pinned(self.shown), unread, chat.order(self.shown), id)
     }
 
@@ -1341,8 +1352,28 @@ mod tests {
     }
 
     #[test]
+    fn chats_are_in_telegram_order_unless_unread_ones_come_first() {
+        let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 0), (4, 20, 1)]);
+        assert_eq!(list.ids(), [1, 2, 3, 4], "as in Telegram's apps");
+        // Read, a chat keeps its place.
+        list.set_unread(2, 0);
+        list.refresh();
+        assert_eq!(list.ids(), [1, 2, 3, 4]);
+        assert!(!list.drops_once_read(1));
+
+        list.set_unread_first(true);
+        list.refresh();
+        assert_eq!(list.ids(), [4, 1, 2, 3]);
+        list.set_unread_first(false);
+        list.refresh();
+        assert_eq!(list.ids(), [1, 2, 3, 4], "and back");
+    }
+
+    #[test]
     fn unread_chats_come_first_in_telegram_order() {
         let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 0), (4, 20, 1), (5, 0, 9)]);
+        list.set_unread_first(true);
+        list.refresh();
         // 5 has order 0: not in the main list (e.g. archived).
         assert_eq!(list.ids(), [2, 4, 1, 3]);
 
@@ -1354,6 +1385,7 @@ mod tests {
     #[test]
     fn pinned_chats_stay_on_top_then_unread_ones() {
         let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 0)]);
+        list.set_unread_first(true);
         list.by_id.get_mut(&3).unwrap().set_pinned(List::Main, true);
         list.dirty = true;
         list.refresh();
@@ -1386,6 +1418,7 @@ mod tests {
     #[test]
     fn an_opened_chat_keeps_its_place_until_another_is_opened() {
         let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 1)]);
+        list.set_unread_first(true);
         list.opened(3);
         list.set_unread(3, 0); // read while open
         list.refresh();
@@ -1399,6 +1432,7 @@ mod tests {
     #[test]
     fn the_filter_keeps_matching_titles_in_order() {
         let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 0)]);
+        list.set_unread_first(true);
         list.set_title(1, "Alice".into());
         list.set_title(2, "Bob".into());
         list.set_title(3, "alina".into());
@@ -1465,6 +1499,7 @@ mod tests {
     #[test]
     fn a_folder_lists_its_own_chats_pinned_then_unread_first() {
         let mut list = chats(&[(1, 50, 0), (2, 40, 3), (3, 30, 0), (4, 20, 1)]);
+        list.set_unread_first(true);
         let work = List::Folder(7);
         list.set_position(1, &position(work, 10, false));
         list.set_position(3, &position(work, 30, true));

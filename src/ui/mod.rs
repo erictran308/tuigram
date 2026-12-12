@@ -1607,6 +1607,12 @@ fn draw_settings(
     );
     add(
         &mut lines,
+        SettingsMenu::UNREAD_FIRST,
+        check(settings.unread_first),
+        lang::t("Unread chats first"),
+    );
+    add(
+        &mut lines,
         SettingsMenu::LIST_RIGHT,
         check(settings.chat_list_side == Side::Right),
         lang::t("On the right side of the window"),
