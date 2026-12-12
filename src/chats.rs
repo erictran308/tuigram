@@ -1220,13 +1220,160 @@ fn labeled_text(content: &MessageContent, text: impl Fn(&FormattedText) -> Strin
         MessageContent::MessageExpiredVoiceNote => {
             format!("[{}]", lang::t("Voice message expired"))
         }
+        // An emoji sent on its own.
+        MessageContent::MessageAnimatedEmoji(m) => m.emoji.clone(),
+        // The value is 0 until the throw has landed.
+        MessageContent::MessageDice(m) if m.value > 0 => format!("{} {}", m.emoji, m.value),
+        MessageContent::MessageDice(m) => m.emoji.clone(),
+        MessageContent::MessageStakeDice(m) => format!("🎲 {}", m.value),
+        MessageContent::MessageCall(m) => call_text(m),
+        MessageContent::MessageGroupCall(_) => format!("[{}]", lang::t("Group call")),
+        MessageContent::MessageStory(_) => format!("[{}]", lang::t("Story")),
+        MessageContent::MessageVenue(m) => format!("[{}] {}", lang::t("Location"), m.venue.title),
+        MessageContent::MessageInvoice(m) => {
+            format!("[{}] {}", lang::t("Invoice"), m.product_info.title)
+        }
+        MessageContent::MessagePaidMedia(m) => labeled(lang::t("Paid media"), &m.caption),
+        MessageContent::MessageChecklist(m) => labeled(lang::t("Checklist"), &m.list.title),
+        MessageContent::MessageChecklistTasksAdded(_)
+        | MessageContent::MessageChecklistTasksDone(_) => {
+            format!("[{}]", lang::t("Checklist"))
+        }
+        MessageContent::MessageGift(_)
+        | MessageContent::MessageGiftedPremium(_)
+        | MessageContent::MessageGiftedStars(_)
+        | MessageContent::MessageGiftedTon(_)
+        | MessageContent::MessagePremiumGiftCode(_)
+        | MessageContent::MessageUpgradedGift(_)
+        | MessageContent::MessageRefundedUpgradedGift(_)
+        | MessageContent::MessageUpgradedGiftPurchaseOffer(_)
+        | MessageContent::MessageUpgradedGiftPurchaseOfferRejected(_) => {
+            format!("[{}]", lang::t("Gift"))
+        }
+        MessageContent::MessageGiveaway(_)
+        | MessageContent::MessageGiveawayCreated(_)
+        | MessageContent::MessageGiveawayCompleted(_)
+        | MessageContent::MessageGiveawayWinners(_)
+        | MessageContent::MessageGiveawayPrizeStars(_) => format!("[{}]", lang::t("Giveaway")),
+        MessageContent::MessagePaymentSuccessful(_)
+        | MessageContent::MessagePaymentSuccessfulBot(_)
+        | MessageContent::MessagePaymentRefunded(_)
+        | MessageContent::MessagePaidMessagesRefunded(_) => {
+            format!("[{}]", lang::t("Payment"))
+        }
+        // Newer than TDLib: Telegram's own apps may show it.
+        MessageContent::MessageUnsupported => format!("[{}]", lang::t("Unsupported message")),
         _ => format!("[{}]", lang::t("Message")),
+    }
+}
+
+/// A call, as Telegram's apps name it: missed or declined, else how long
+/// it lasted.
+fn call_text(call: &types::MessageCall) -> String {
+    use tdlib_rs::enums::CallDiscardReason as Why;
+    let kind = match (&call.discard_reason, call.is_video) {
+        (Why::Missed, false) => lang::t("Missed call"),
+        (Why::Missed, true) => lang::t("Missed video call"),
+        (Why::Declined, false) => lang::t("Declined call"),
+        (Why::Declined, true) => lang::t("Declined video call"),
+        (_, false) => lang::t("Call"),
+        (_, true) => lang::t("Video call"),
+    };
+    match call.duration {
+        0 => format!("[{kind}]"),
+        secs => format!("[{kind}] {}", crate::messages::duration(secs)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_say_what_they_hold_rather_than_just_message() {
+        use tdlib_rs::enums::CallDiscardReason;
+        let call = |is_video, discard_reason, duration| {
+            MessageContent::MessageCall(types::MessageCall {
+                is_video,
+                discard_reason,
+                duration,
+            })
+        };
+        let words = |text: &str| FormattedText {
+            text: text.into(),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                MessageContent::MessageAnimatedEmoji(types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker: None,
+                        sticker_width: 0,
+                        sticker_height: 0,
+                        fitzpatrick_type: 0,
+                        sound: None,
+                    },
+                    emoji: "👍".into(),
+                }),
+                "👍",
+            ),
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🎲".into(),
+                    value: 4,
+                    ..Default::default()
+                }),
+                "🎲 4",
+            ),
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🎯".into(),
+                    value: 0,
+                    ..Default::default()
+                }),
+                "🎯",
+            ),
+            (call(false, CallDiscardReason::Missed, 0), "[Missed call]"),
+            (
+                call(true, CallDiscardReason::Declined, 0),
+                "[Declined video call]",
+            ),
+            (call(false, CallDiscardReason::HungUp, 151), "[Call] 2:31"),
+            (
+                MessageContent::MessageStory(types::MessageStory::default()),
+                "[Story]",
+            ),
+            (
+                MessageContent::MessageVenue(types::MessageVenue {
+                    venue: types::Venue {
+                        title: "Cafe Giang".into(),
+                        ..Default::default()
+                    },
+                }),
+                "[Location] Cafe Giang",
+            ),
+            (
+                MessageContent::MessageChecklist(types::MessageChecklist {
+                    list: types::Checklist {
+                        title: words("Trip"),
+                        ..Default::default()
+                    },
+                }),
+                "[Checklist] Trip",
+            ),
+            (
+                MessageContent::MessagePaidMedia(types::MessagePaidMedia {
+                    caption: words("preview"),
+                    ..Default::default()
+                }),
+                "[Paid media] preview",
+            ),
+            (MessageContent::MessageUnsupported, "[Unsupported message]"),
+        ];
+        for (content, shown) in cases {
+            assert_eq!(content_text(&content), shown);
+        }
+    }
 
     /// Chats with the given (id, order, unread), as TDLib would report them.
     fn chats(list: &[(i64, i64, i32)]) -> Chats {
