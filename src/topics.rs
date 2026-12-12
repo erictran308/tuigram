@@ -265,6 +265,22 @@ impl Forum {
         self.next.is_none()
     }
 
+    /// Where every message of the forum is read up to, once that's known:
+    /// every topic loaded, none asked about, none with anything unread.
+    /// The furthest a topic is read to or has a message, since a page's
+    /// topics may not say what their newest message is.
+    pub fn read_through(&self) -> Option<i64> {
+        if !self.all_loaded() || !self.asking.is_empty() || self.topics.iter().any(|t| t.unread > 0)
+        {
+            return None;
+        }
+        self.topics
+            .iter()
+            .map(|t| t.newest.max(t.read_inbox))
+            .max()
+            .filter(|&id| id > 0)
+    }
+
     /// The next page to ask for, if one is wanted: the first, or more once
     /// the cursor nears the end. Marks it as asked, as request `request`.
     pub fn page_to_ask(&mut self, request: u32) -> Option<Offset> {
@@ -513,6 +529,46 @@ mod tests {
         forum.add_page(1, Some(&page(topics, Offset::default(), 3)));
         assert_eq!(names(&forum), ["Rules", "General", "Help"]);
         assert!(forum.all_loaded());
+    }
+
+    #[test]
+    fn a_forum_is_read_through_only_once_every_topic_is_known_and_read() {
+        let read_to = |id, unread, up_to| types::ForumTopic {
+            last_read_inbox_message_id: up_to,
+            ..topic(id, "t", 1, unread)
+        };
+        let next = Offset {
+            date: 5,
+            message_id: 6,
+            topic_id: 2,
+        };
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        forum.add_page(1, Some(&page(vec![read_to(1, 0, 30)], next, 2)));
+        assert_eq!(
+            forum.read_through(),
+            None,
+            "a topic not loaded may be unread"
+        );
+
+        forum.move_cursor(isize::MAX);
+        forum.page_to_ask(2);
+        forum.add_page(
+            2,
+            Some(&page(vec![read_to(2, 1, 10)], Offset::default(), 2)),
+        );
+        assert_eq!(forum.read_through(), None, "one is unread");
+
+        forum.upsert(&read_to(2, 0, 20));
+        assert_eq!(forum.read_through(), Some(30));
+        // A new message in it: unread until read.
+        forum.add_message(&message(40, 2, false));
+        assert_eq!(forum.read_through(), None);
+        forum.upsert(&read_to(2, 0, 40));
+        assert_eq!(forum.read_through(), Some(40));
+        // A topic only TDLib can tell about leaves it unknown.
+        assert!(forum.ask(1));
+        assert_eq!(forum.read_through(), None);
     }
 
     #[test]

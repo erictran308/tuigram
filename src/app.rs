@@ -1727,6 +1727,7 @@ impl App {
                     // may already be near the end of a short one.
                     self.ask_topics();
                     self.topic_known();
+                    self.recount_read_forum();
                 }
             }
             TgEvent::Topic {
@@ -1755,6 +1756,7 @@ impl App {
                         None => forum.not_found(topic_id),
                     }
                     self.topic_known();
+                    self.recount_read_forum();
                 }
             }
             TgEvent::Replied {
@@ -2454,8 +2456,9 @@ impl App {
                     .as_mut()
                     .filter(|f| f.chat_id == u.chat_id)
                     .and_then(|f| f.set_state(&u));
-                if let Some(id) = ask {
-                    self.ask_topic(id);
+                match ask {
+                    Some(id) => self.ask_topic(id),
+                    None => self.recount_read_forum(),
                 }
             }
             Update::MessageSendSucceeded(u) => {
@@ -4811,6 +4814,27 @@ impl App {
         ));
     }
 
+    /// A forum whose topics are all read, while its row still counts
+    /// unread messages: TDLib recounts a forum's row only when the chat
+    /// itself is read, never its topics, so it's read up to where the
+    /// topics are, which reads nothing that wasn't. The row clears at once,
+    /// so topics read later ask no more.
+    fn recount_read_forum(&mut self) {
+        let Some(forum) = self.forum.as_ref() else {
+            return;
+        };
+        let chat_id = forum.chat_id;
+        let Some(up_to) = forum.read_through() else {
+            return;
+        };
+        let counts = self.chats.get(chat_id).is_some_and(|c| c.unread > 0);
+        if !counts || self.chats.read_inbox(chat_id) >= up_to {
+            return;
+        }
+        self.read_up_to(chat_id, None, up_to);
+        self.chats.set_unread(chat_id, 0);
+    }
+
     /// The newest message of this chat, or of this topic in it, which
     /// viewing reads everything up to; 0 if it isn't known. Looked up at
     /// the ask and again at the `y`: what arrives between them reads too.
@@ -4843,7 +4867,8 @@ impl App {
 
     /// `R`'s read receipt, sent only once its `Confirm` was agreed to, and
     /// never for a secret chat (see [`App::cant_read`]): views
-    /// `newest`, which reads everything up to it.
+    /// `newest`, which reads everything up to it. Also a forum's, once its
+    /// topics are all read ([`App::recount_read_forum`]).
     fn read_up_to(&mut self, chat_id: i64, topic: Option<i32>, newest: i64) {
         self.tg.view_messages(chat_id, topic, vec![newest]);
         if let Some(open) = self
@@ -13150,6 +13175,73 @@ mod tests {
         assert_eq!(name(&app, 21).as_deref(), Some("Renamed"));
         assert_eq!(name(&app, 22), None, "left for the pane's pages");
         assert!(app.read_forum.is_none(), "the read is over");
+    }
+
+    #[test]
+    fn a_forum_no_longer_counts_unread_once_its_last_unread_topic_is_read() {
+        let mut app = test_app("forum-recount");
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.chats.set_unread(forum_id, 3);
+        app.enter_forum(forum_id);
+        let asked = app.topics_asked;
+        let read_to = |id, name, unread, up_to| ForumTopic {
+            last_read_inbox_message_id: up_to,
+            ..topic(id, name, 1, unread)
+        };
+
+        // One topic is still unread: the row keeps counting.
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: asked,
+            page: Some(topics_page(
+                vec![read_to(31, "Read", 0, 40), read_to(32, "Unread", 3, 20)],
+                2,
+            )),
+        });
+        let unread = |app: &App| app.chats.get(forum_id).unwrap().unread;
+        assert_eq!(unread(&app), 3);
+
+        // Read in its topic, which is all TDLib says it was.
+        app.on_update(Update::ForumTopic(tdlib_rs::types::UpdateForumTopic {
+            chat_id: forum_id,
+            forum_topic_id: 32,
+            is_pinned: false,
+            last_read_inbox_message_id: 45,
+            last_read_outbox_message_id: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            notification_settings: tdlib_rs::types::ChatNotificationSettings::default(),
+            draft_message: None,
+        }));
+        assert_eq!(unread(&app), 0, "the forum's row is read too");
+    }
+
+    #[test]
+    fn a_forum_opened_with_every_topic_read_stops_counting_unread() {
+        let mut app = test_app("forum-recount-open");
+        let forum_id = app
+            .chats
+            .ids()
+            .iter()
+            .copied()
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.chats.set_unread(forum_id, 2);
+        app.enter_forum(forum_id);
+        let mut read = topic(41, "Read", 1, 0);
+        read.last_read_inbox_message_id = 60;
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read], 1)),
+        });
+        assert_eq!(app.chats.get(forum_id).unwrap().unread, 0);
     }
 
     #[test]
