@@ -534,6 +534,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Video expired" => "Срок действия видео истёк",
         "Video message expired" => "Срок действия видеосообщения истёк",
         "Voice message expired" => "Срок действия голосового сообщения истёк",
+        "Group call" => "Групповой звонок",
+        "Story" => "История",
+        "Invoice" => "Счёт",
+        "Paid media" => "Платный контент",
+        "Checklist" => "Список задач",
+        "Gift" => "Подарок",
+        "Giveaway" => "Розыгрыш",
+        "Payment" => "Платёж",
+        "Unsupported message" => "Сообщение не поддерживается",
+        "Missed call" => "Пропущенный звонок",
+        "Missed video call" => "Пропущенный видеозвонок",
+        "Cancelled call" => "Отменённый звонок",
+        "Cancelled video call" => "Отменённый видеозвонок",
+        "Declined call" => "Отклонённый звонок",
+        "Declined video call" => "Отклонённый видеозвонок",
+        "Call" => "Звонок",
+        "Video call" => "Видеозвонок",
         "Message" => "Сообщение",
         // chime.rs
         "there is no sound called {name}" => "нет звука с именем {name}",
@@ -751,6 +768,89 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "joined the group" => "вступил(а) в группу",
         "added a member" => "добавил(а) участника",
         "left the group" => "покинул(а) группу",
+        "{from} made {user} the new main admin" => {
+            "{from} назначил(а) {user} новым главным администратором"
+        }
+        "you|{from} made {user} the new main admin" => {
+            "{from} назначили {user} новым главным администратором"
+        }
+        "changed the main admin" => "сменил(а) главного администратора",
+        "{from} left, and {user} is next in line to be main admin" => {
+            "{from} покинул(а) чат, следующий главный администратор — {user}"
+        }
+        "you|{from} left, and {user} is next in line to be main admin" => {
+            "{from} покинули чат, следующий главный администратор — {user}"
+        }
+        "the main admin left" => "главный администратор покинул чат",
+        "{from}, the main admin, left" => "{from}, главный администратор, покинул(а) чат",
+        "you|{from}, the main admin, left" => "{from}, главный администратор, покинули чат",
+        "{from} shared {chat} with the bot" => "{from} отправил(а) боту чат {chat}",
+        "you|{from} shared {chat} with the bot" => "{from} отправили боту чат {chat}",
+        "shared a chat with the bot" => "отправил(а) боту чат",
+        "{from} shared {users} with the bot" => "{from} отправил(а) боту пользователей: {users}",
+        "you|{from} shared {users} with the bot" => "{from} отправили боту пользователей: {users}",
+        "{traveler} is now within {distance} of {watcher}" => {
+            "{traveler} теперь в {distance} от {watcher}"
+        }
+        "{traveler} is now within {distance} of you" => "{traveler} теперь в {distance} от вас",
+        "You are now within {distance} of {watcher}" => "Вы теперь в {distance} от {watcher}",
+        "now within {distance}" => "теперь в {distance}",
+        "{km} km" => "{km} км",
+        "You allowed this bot to message you when you logged in on {site}" => {
+            "Вы разрешили этому боту писать вам, когда вошли на сайт {site}"
+        }
+        "You allowed this bot to message you when you opened {app}" => {
+            "Вы разрешили этому боту писать вам, когда открыли {app}"
+        }
+        "You allowed this bot to message you when you added it to your attachment menu" => {
+            "Вы разрешили этому боту писать вам, когда добавили его в меню вложений"
+        }
+        "You allowed this bot to message you in its web app" => {
+            "Вы разрешили этому боту писать вам в его веб-приложении"
+        }
+        "Data from the {button} button was transferred to the bot" => {
+            "Данные с кнопки {button} переданы боту"
+        }
+        "The bot received the following documents: {documents}" => {
+            "Бот получил следующие документы: {documents}"
+        }
+        "personal details" => "личные данные",
+        "proof of identity" => "удостоверение личности",
+        "address" => "адрес",
+        "proof of address" => "подтверждение адреса",
+        "phone number" => "номер телефона",
+        "email address" => "адрес эл. почты",
+        "Messages are now free in this group" => "Сообщения в этой группе теперь бесплатны",
+        "Messages now cost {price} each in this group" => {
+            "Каждое сообщение в этой группе теперь стоит {price}"
+        }
+        "The channel disabled direct messages" => "Канал отключил личные сообщения",
+        "The channel enabled direct messages" => "Канал включил личные сообщения",
+        "The channel enabled direct messages for {price} each" => {
+            "Канал включил личные сообщения, каждое стоит {price}"
+        }
+        "suggested a date of birth: {date}" => "предложил(а) указать дату рождения: {date}",
+        "you|suggested a date of birth: {date}" => "предложили указать дату рождения: {date}",
+        "suggested a date of birth" => "предложил(а) указать дату рождения",
+        "you|suggested a date of birth" => "предложили указать дату рождения",
+        "suggested a profile photo" => "предложил(а) фото профиля",
+        "you|suggested a profile photo" => "предложили фото профиля",
+        "The suggested post was approved" => "Предложенный пост одобрен",
+        "The suggested post was approved for {price}" => "Предложенный пост одобрен за {price}",
+        "The suggested post was approved, but the payment failed" => {
+            "Предложенный пост одобрен, но оплата не прошла"
+        }
+        "The suggested post was declined" => "Предложенный пост отклонён",
+        "The suggested post was declined: {comment}" => "Предложенный пост отклонён: {comment}",
+        "received {amount} for publishing the post" => "получил(а) {amount} за публикацию поста",
+        "you|received {amount} for publishing the post" => "получили {amount} за публикацию поста",
+        "The post was deleted early, so the payment was refunded" => {
+            "Пост удалён досрочно, поэтому оплата возвращена"
+        }
+        "The payment was refunded, so the post was deleted" => {
+            "Оплата возвращена, поэтому пост удалён"
+        }
+        "{amount} TON" => "{amount} TON",
         "removed a member" => "удалил(а) участника",
         "nobody" => "никого",
         " and " => " и ",
@@ -1217,6 +1317,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Chat list" => " Список чатов",
         "A gap between chats" => "Промежуток между чатами",
+        "Unread chats first" => "Непрочитанные чаты сверху",
         "On the right side of the window" => "Справа в окне",
         " Messages" => " Сообщения",
         "A gap between messages in a row from one person" => {
@@ -1601,6 +1702,15 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
         "{n} others" => &["ещё {n}", "ещё {n}", "ещё {n}"],
         "{n} times" => &["{n} раз", "{n} раза", "{n} раз"],
         "{n} in a game" => &["{n} очко в игре", "{n} очка в игре", "{n} очков в игре"],
+        "shared {n} users with the bot" => &[
+            "отправил(а) боту пользователей: {n}",
+            "отправил(а) боту пользователей: {n}",
+            "отправил(а) боту пользователей: {n}",
+        ],
+        // Accusative: only ever after «за», «стоит» or «получил(а)».
+        "{n} Stars" => &["{n} звезду", "{n} звезды", "{n} звёзд"],
+        // Prepositional: only ever after «в», «в 50 метрах».
+        "{n} meters" => &["{n} метре", "{n} метрах", "{n} метрах"],
         // settings.rs
         // sound.rs
         // stickers.rs

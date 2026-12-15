@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::sync::Arc;
@@ -608,8 +608,10 @@ impl SettingsMenu {
     pub const NOTIFICATIONS: usize = Self::LANGUAGE + crate::lang::Lang::ALL.len();
     /// The "gap between chats" row.
     pub const CHAT_GAPS: usize = Self::NOTIFICATIONS + 1;
+    /// The "unread chats first" row.
+    pub const UNREAD_FIRST: usize = Self::CHAT_GAPS + 1;
     /// The "chat list on the right" row.
-    pub const LIST_RIGHT: usize = Self::CHAT_GAPS + 1;
+    pub const LIST_RIGHT: usize = Self::UNREAD_FIRST + 1;
     /// The "gap between messages" row.
     pub const BLOCK_GAPS: usize = Self::LIST_RIGHT + 1;
     /// The "video message size on Space" row.
@@ -1085,7 +1087,10 @@ pub struct App {
     in_tmux: bool,
     /// Inside tmux with kitty's protocol, the clients showing the session
     /// (`tmux::clients`): images go again once one comes that wasn't there.
-    tmux_clients: Option<BTreeSet<String>>,
+    tmux_clients: Option<tmux::Clients>,
+    /// The one kind of terminal they were when tuigram started, which the
+    /// terminal query reached (`tmux::Clients::kind`).
+    tmux_asked: Option<String>,
     /// When to ask tmux for those clients again, after a resize.
     tmux_check_at: Option<Instant>,
     /// Counts notifications sent, to tell them apart.
@@ -1133,6 +1138,7 @@ impl App {
         crate::lang::set(settings.lang());
         let mut chats = Chats::default();
         chats.set_highlighted(&settings.highlighted_chats);
+        chats.set_unread_first(settings.unread_first);
         let notify_with = settings
             .notifications
             .resolve(|name| std::env::var(name).ok());
@@ -1226,6 +1232,7 @@ impl App {
             notify_with,
             in_tmux: std::env::var_os("TMUX").is_some(),
             tmux_clients: None,
+            tmux_asked: None,
             tmux_check_at: None,
             notifications_sent: 0,
             notify_since: i32::MAX,
@@ -1279,9 +1286,13 @@ impl App {
         }
     }
 
+    /// `tmux_asked`: inside tmux, the one kind of terminal the startup
+    /// query reached (`tmux::asked`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         mut self,
         terminal: &mut Terminal,
+        tmux_asked: Option<String>,
         mut events: UnboundedReceiver<Tagged>,
         mut image_events: UnboundedReceiver<ImageEvent>,
         mut clipboard: UnboundedReceiver<ClipboardEvent>,
@@ -1298,6 +1309,13 @@ impl App {
         let mut failed: Option<anyhow::Error> = None;
         if self.in_tmux && self.images.kitty() {
             self.tmux_clients = tmux::clients();
+        }
+        self.tmux_asked = tmux_asked;
+        // Every terminal showing the pane gets the images: one may have come
+        // since the query, or tmux can't say, as when it's another computer's.
+        let asked = self.tmux_asked.as_deref();
+        if self.images.through_tmux() && !tmux::all_asked(asked, self.tmux_clients.as_ref()) {
+            self.images.stop_compressing();
         }
         // Asked off this thread, before a video sticker asks for it.
         std::thread::spawn(|| crate::video::ffmpeg().is_some());
@@ -1538,11 +1556,17 @@ impl App {
 
     /// A resize inside tmux may be another client coming to the session,
     /// another terminal, which lacks the images kitty's placeholders name.
+    /// One of another kind than was asked at startup may not inflate them
+    /// compressed either.
     fn tmux_client_came(&mut self) -> bool {
         if !self.in_tmux || !self.images.kitty() {
             return false;
         }
-        let Some(now) = tmux::clients() else {
+        let now = tmux::clients();
+        if !tmux::all_asked(self.tmux_asked.as_deref(), now.as_ref()) {
+            self.images.stop_compressing();
+        }
+        let Some(now) = now else {
             return false;
         };
         let came = tmux::newcomer(self.tmux_clients.as_ref(), &now);
@@ -4425,24 +4449,17 @@ impl App {
         // "Alice joined the group", whatever the chat.
         if let Some(service) = crate::service::Service::of(&message.content) {
             let sender = Sender::from(&message.sender_id);
-            let name = |id| {
-                self.users
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| lang::t("Someone").into())
+            let name = |who| match who {
+                Sender::User(id) => {
+                    (self.users.get(&id).cloned()).unwrap_or_else(|| lang::t("Someone").into())
+                }
+                Sender::Chat(id) => self.chats.title(id).unwrap_or(lang::t("Someone")).into(),
             };
-            let actor = match sender {
-                Sender::User(id) => name(id),
-                Sender::Chat(id) => self
-                    .chats
-                    .title(id)
-                    .unwrap_or(lang::t("Someone"))
-                    .to_string(),
-            };
-            let parts = service.sentence(sender, crate::service::Part::Name(actor), name);
+            let actor = crate::service::Part::Name(name(sender));
+            let parts = service.sentence(sender, actor, self.chats.my_id(), name);
             return crate::service::text(&parts);
         }
-        let text = crate::chats::content_text(&message.content);
+        let text = crate::chats::content_text(&message.content, message.is_outgoing);
         match &message.sender_id {
             MessageSender::User(sender) if sender.user_id != message.chat_id => {
                 match self.users.get(&sender.user_id) {
@@ -5043,6 +5060,7 @@ impl App {
             self.status = Some(format!("{}{e:#}", lang::t("Couldn't save settings: ")));
         }
         self.chats = Chats::default();
+        self.chats.set_unread_first(self.settings.unread_first);
         self.users.clear();
         self.selected = None;
         self.open = None;
@@ -8498,6 +8516,10 @@ impl App {
                 self.set_notifications(next);
             }
             SettingsMenu::CHAT_GAPS => settings.chat_gaps = !settings.chat_gaps,
+            SettingsMenu::UNREAD_FIRST => {
+                settings.unread_first = !settings.unread_first;
+                self.chats.set_unread_first(settings.unread_first);
+            }
             SettingsMenu::LIST_RIGHT => {
                 settings.chat_list_side = match settings.chat_list_side {
                     Side::Left => Side::Right,
@@ -9771,15 +9793,15 @@ mod tests {
 
         // The wheel over it moves as j and k do; elsewhere it does nothing.
         app.on_mouse(mouse_at(MouseEventKind::ScrollDown, row));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
         app.on_mouse(mouse_at(MouseEventKind::ScrollUp, (0, 0)));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
 
         // Nothing while a popup over it has the keys.
         app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
         app.on_mouse(mouse_at(MouseEventKind::ScrollDown, row));
         app.on_mouse(click(settings_tab));
-        assert_eq!(menu(&app).1, SettingsMenu::LIST_RIGHT);
+        assert_eq!(menu(&app).1, SettingsMenu::UNREAD_FIRST);
         app.confirm = None;
 
         let screen = grid(&mut app, 120);
@@ -11095,7 +11117,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         };
@@ -11186,7 +11208,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         };
@@ -12800,6 +12822,29 @@ mod tests {
         app
     }
 
+    #[test]
+    fn unread_chats_go_first_only_once_the_setting_says_so() {
+        let (read, unread) = (9101, 9102);
+        let mut app = app_with_chats("unread-first", &[(read, 0), (unread, 3)], read);
+        let row = |app: &App, chat| app.chats.ids().iter().position(|&id| id == chat);
+        assert!(!app.settings.unread_first, "Telegram's order unless asked");
+        assert!(row(&app, read) < row(&app, unread), "newer first");
+
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::UNREAD_FIRST;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            Settings::load(&app.settings_path).unwrap().unread_first,
+            "saved"
+        );
+        app.chats.refresh();
+        assert!(
+            row(&app, unread) < row(&app, read),
+            "the unread one moves up"
+        );
+    }
+
     /// `R`, and `y` once it counts.
     fn read_with_r(app: &mut App) {
         press(app, KeyCode::Char('R'), KeyModifiers::NONE);
@@ -12881,6 +12926,8 @@ mod tests {
     fn r_on_the_last_unread_chat_leaves_the_cursor_on_its_row() {
         let (above, last) = (7134, 7135);
         let mut app = app_with_chats("mark-read-last", &[(above, 2), (last, 2)], last);
+        app.chats.set_unread_first(true);
+        app.chats.refresh();
         let row = |app: &App, chat| app.chats.ids().iter().position(|&id| Some(id) == chat);
         let before = row(&app, Some(last));
         read_with_r(&mut app);
@@ -14410,7 +14457,7 @@ mod tests {
             width: 240,
             height: 240,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         });
         msg.file = Some(MediaFile {
             id: 50,
@@ -14432,7 +14479,7 @@ mod tests {
         let (chat_id, id) = video_message(app);
         let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
         msg.video = None;
-        msg.preview.as_mut().unwrap().sticker = true;
+        msg.preview.as_mut().unwrap().look = crate::messages::Look::Sticker;
         msg.video_sticker = Some(50);
         (chat_id, id)
     }
@@ -14611,7 +14658,7 @@ mod tests {
             width: 512,
             height: 512,
             thumbnail: None,
-            sticker: true,
+            look: crate::messages::Look::Sticker,
         });
         msg.video_sticker = Some(50);
         app.update_sticker_focus();
@@ -15234,7 +15281,7 @@ mod tests {
             width,
             height,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         };
         msg.preview = Some(preview(file_id, 800, 600));
         msg.photo = Some(preview(file_id + 1, 2560, 1920));

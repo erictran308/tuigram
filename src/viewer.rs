@@ -105,7 +105,7 @@ mod tests {
             width: 300,
             height: 200,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         };
         PhotoView {
             chat_id: 1,

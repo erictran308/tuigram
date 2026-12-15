@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::lang;
-use crate::messages::Preview;
+use crate::messages::{Look, Preview};
 use crate::text;
 use crate::tg::Upload;
 
@@ -140,7 +140,7 @@ impl Attachment {
             width,
             height,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         })
     }
 

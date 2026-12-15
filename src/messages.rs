@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime};
 use base64::Engine;
 use tdlib_rs::enums::{
     LinkPreviewType, MessageContent, MessageOrigin, MessageReplyTo, MessageSender,
-    MessageSendingState, ReplyMarkup, StickerFormat, TextEntityType, ThumbnailFormat,
+    MessageSendingState, ReplyMarkup, StickerFormat, StickerFullType, TextEntityType,
+    ThumbnailFormat,
 };
 use tdlib_rs::types::{self, Message};
 use unicode_width::UnicodeWidthStr;
@@ -76,8 +77,24 @@ pub struct Preview {
     pub height: u32,
     /// Tiny blurred JPEG sent inside the message, shown until the download finishes.
     pub thumbnail: Option<Thumbnail>,
-    /// Stickers are drawn smaller and without a bubble, like in Telegram.
-    pub sticker: bool,
+    pub look: Look,
+}
+
+/// How an inline image is drawn, as in Telegram.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Look {
+    Photo,
+    /// Smaller, without a bubble.
+    Sticker,
+    /// An emoji sent on its own: its sticker, smaller still.
+    Emoji,
+}
+
+impl Preview {
+    /// Drawn without a bubble, and decoded as a sticker.
+    pub fn is_sticker(&self) -> bool {
+        self.look != Look::Photo
+    }
 }
 
 /// There's an ffmpeg to take a video sticker's frame with. A message
@@ -117,7 +134,7 @@ impl Preview {
             width: size.width.max(1) as u32,
             height: size.height.max(1) as u32,
             thumbnail: decode_minithumbnail(photo.minithumbnail.as_ref()),
-            sticker: false,
+            look: Look::Photo,
         })
     }
 
@@ -130,7 +147,7 @@ impl Preview {
             width: size.width.max(1) as u32,
             height: size.height.max(1) as u32,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         })
     }
 
@@ -151,7 +168,7 @@ impl Preview {
             width: sticker.width.max(1) as u32,
             height: sticker.height.max(1) as u32,
             thumbnail: None,
-            sticker: true,
+            look: Look::Sticker,
         })
     }
 
@@ -175,7 +192,7 @@ impl Preview {
             width: sticker.width.max(1) as u32,
             height: sticker.height.max(1) as u32,
             thumbnail: None,
-            sticker: true,
+            look: Look::Sticker,
         })
     }
     /// A video's still thumbnail, if it's in a format we can decode
@@ -192,7 +209,7 @@ impl Preview {
             width: width.max(1) as u32,
             height: height.max(1) as u32,
             thumbnail: decode_minithumbnail(video.minithumbnail.as_ref()),
-            sticker: false,
+            look: Look::Photo,
         })
     }
 
@@ -206,7 +223,7 @@ impl Preview {
             width: side,
             height: side,
             thumbnail: decode_minithumbnail(note.minithumbnail.as_ref()),
-            sticker: false,
+            look: Look::Photo,
         })
     }
 
@@ -222,7 +239,7 @@ impl Preview {
             width: thumbnail.width.max(1) as u32,
             height: thumbnail.height.max(1) as u32,
             thumbnail: decode_minithumbnail(document.minithumbnail.as_ref()),
-            sticker: false,
+            look: Look::Photo,
         })
     }
 
@@ -412,7 +429,7 @@ impl Msg {
     /// It's drawn in an album's one bubble: a photo or video. Images sent
     /// as files are drawn one by one, each named, like other files.
     pub fn joins_album(&self) -> bool {
-        self.image_file.is_none() && self.preview.as_ref().is_some_and(|p| !p.sticker)
+        self.image_file.is_none() && self.preview.as_ref().is_some_and(|p| !p.is_sticker())
     }
 
     /// It has spoilers that Enter hasn't shown yet.
@@ -807,13 +824,14 @@ struct Body {
     video_sticker: Option<i32>,
 }
 
-/// The message as the bubble shows it. A photo or video shown only while
-/// open is covered, with how it shows when open kept aside.
-fn body(content: &MessageContent) -> Body {
-    let mut body = body_as(content, true);
+/// The message as the bubble shows it, `outgoing` if you sent it. A photo or
+/// video shown only while open is covered, with how it shows when open kept
+/// aside.
+fn body(content: &MessageContent, outgoing: bool) -> Body {
+    let mut body = body_as(content, outgoing, true);
     if shown_while_open(content) {
         body.hidden = Some(Hidden {
-            other: Box::new(body_as(content, false)),
+            other: Box::new(body_as(content, outgoing, false)),
             open: false,
             gone: false,
         });
@@ -851,10 +869,10 @@ fn expired(content: &MessageContent) -> bool {
 
 /// The message as the bubble shows it; media shown only while it's open is
 /// named instead, if `cover`.
-fn body_as(content: &MessageContent, cover: bool) -> Body {
+fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     use MessageContent as C;
     let mut body = Body {
-        text: content_text_as_sent(content),
+        text: content_text_as_sent(content, outgoing),
         source_text: String::new(),
         preview: None,
         file: None,
@@ -881,8 +899,8 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
             downloaded,
         })
     };
-    // The text or caption whose links count.
-    let mut source = None;
+    // The text or caption whose links count, which ends the text shown.
+    let source = crate::chats::caption(content);
     // What it is and what to do; the caption, if any, under it.
     let labeled = |label: String, caption: &types::FormattedText| {
         if caption.text.is_empty() {
@@ -895,17 +913,14 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
         C::MessagePhoto(m) if cover && m.is_secret => {
             let label = lang::t("[Photo · Enter to view]");
             body.text = labeled(label.into(), &m.caption);
-            source = Some(&m.caption);
         }
         // Only another app could play these, and it would keep them.
         C::MessageVideo(m) if m.is_secret => {
             let video = lang::t("Video");
             body.text = labeled(format!("[{video} · {}]", on_phone()), &m.caption);
-            source = Some(&m.caption);
         }
         C::MessageAnimation(m) if m.is_secret => {
             body.text = labeled(format!("[GIF · {}]", on_phone()), &m.caption);
-            source = Some(&m.caption);
         }
         C::MessageVideoNote(m) if m.is_secret => {
             let note = lang::t("Video message");
@@ -913,7 +928,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
         }
         C::MessageGame(m) => body.game = Some(m.game.short_name.clone()),
         C::MessageText(m) => {
-            source = Some(&m.text);
             body.editable = Editable::Text;
             body.card = m.link_preview.as_ref().and_then(Card::new);
         }
@@ -935,7 +949,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 downloaded: largest(&m.photo)
                     .is_some_and(|s| s.photo.local.is_downloading_completed),
             });
-            source = Some(&m.caption);
         }
         C::MessageVideo(m) => {
             body.editable = Editable::Caption {
@@ -955,7 +968,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 label,
                 m.video.video.local.is_downloading_completed,
             );
-            source = Some(&m.caption);
         }
         C::MessageAnimation(m) => {
             body.editable = Editable::Caption {
@@ -966,7 +978,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 "GIF".into(),
                 m.animation.animation.local.is_downloading_completed,
             );
-            source = Some(&m.caption);
         }
         C::MessageDocument(m) => {
             body.editable = Editable::Caption { above: false };
@@ -991,7 +1002,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                     size: size.max(0) as u64,
                 });
             }
-            source = Some(&m.caption);
         }
         C::MessageAudio(m) => {
             let a = &m.audio;
@@ -1006,7 +1016,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 a.audio.local.is_downloading_completed,
             );
             body.editable = Editable::Caption { above: false };
-            source = Some(&m.caption);
         }
         C::MessageVoiceNote(m) => {
             body.file = file(
@@ -1015,7 +1024,6 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 m.voice_note.voice.local.is_downloading_completed,
             );
             body.editable = Editable::Caption { above: false };
-            source = Some(&m.caption);
             let voice = Voice::new(&m.voice_note, m.is_listened);
             // One tuigram plays shows its waveform, with the caption under it.
             if voice.ogg {
@@ -1052,6 +1060,29 @@ fn body_as(content: &MessageContent, cover: bool) -> Body {
                 lang::t("Sticker").into(),
                 m.sticker.sticker.local.is_downloading_completed,
             );
+        }
+        // Underneath it's a text message, copied and edited as one. Telegram's
+        // apps draw it as its sticker, recolored for a skin tone or tinted
+        // to the text, which a still can't be.
+        C::MessageAnimatedEmoji(m) => {
+            let sticker = m.animated_emoji.sticker.as_ref();
+            // Its sticker is unknown only for a custom emoji not loaded yet.
+            let custom =
+                sticker.is_none_or(|s| matches!(s.full_type, StickerFullType::CustomEmoji(_)));
+            let tinted = sticker.is_some_and(
+                |s| matches!(&s.full_type, StickerFullType::CustomEmoji(c) if c.needs_repainting),
+            );
+            body.source_text = text::clean(&m.emoji);
+            body.editable = Editable::Text;
+            // An edit writes it as plain text, without the custom emoji.
+            body.formatted = custom;
+            body.preview = sticker
+                .filter(|_| m.animated_emoji.fitzpatrick_type == 0 && !tinted)
+                .and_then(|sticker| Preview::from_sticker(sticker, ffmpeg_takes_frames))
+                .map(|preview| Preview {
+                    look: Look::Emoji,
+                    ..preview
+                });
         }
         _ => {}
     }
@@ -1292,7 +1323,7 @@ impl From<Message> for Msg {
             }),
             _ => None,
         };
-        let body = body(&message.content);
+        let body = body(&message.content, message.is_outgoing);
         let service = Service::of(&message.content);
         Self {
             sender,
@@ -1883,7 +1914,7 @@ impl OpenChat {
         let Some(msg) = self.messages.get_mut(&message_id) else {
             return;
         };
-        let body = body(content);
+        let body = body(content, msg.outgoing);
         let once = msg.destruct.is_some_and(|d| d.after == 0);
         // A view-once photo expires as soon as it's opened: it stays on
         // screen until the cursor leaves it, as Telegram shows it until it's
@@ -2258,7 +2289,7 @@ fn secret_photo(caption: &str) -> MessageContent {
 #[cfg(test)]
 pub fn test_secret_photo(after: i32) -> Msg {
     let mut msg = tests::page([1]).remove(0).1;
-    msg.set_body(body(&secret_photo("for you")));
+    msg.set_body(body(&secret_photo("for you"), false));
     msg.saveable = false;
     msg.destruct = Some(Destruct {
         after,
@@ -2271,6 +2302,11 @@ pub fn test_secret_photo(after: i32) -> Msg {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A received message's bubble.
+    fn body(content: &MessageContent) -> Body {
+        super::body(content, false)
+    }
 
     fn video(format: ThumbnailFormat, caption: &str) -> MessageContent {
         MessageContent::MessageVideo(types::MessageVideo {
@@ -2530,7 +2566,7 @@ pub(crate) mod tests {
                 width: 320,
                 height: 240,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
         }
         open.messages.extend(msgs);
@@ -2745,7 +2781,7 @@ pub(crate) mod tests {
     fn stickers_show_the_image_or_a_still_thumbnail() {
         let still = body(&sticker(StickerFormat::Webp, None));
         let preview = still.preview.expect("WebP stickers are images");
-        assert_eq!((preview.file_id, preview.sticker), (8, true));
+        assert_eq!((preview.file_id, preview.look), (8, Look::Sticker));
         assert_eq!(still.text, "", "no caption under a sticker");
 
         let animated = body(&sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Webp)));
@@ -2764,8 +2800,66 @@ pub(crate) mod tests {
         };
         let preview = Preview::from_sticker(&video.sticker, || true).expect("a frame");
         assert_eq!(preview.file_id, 8, "the sticker's video file");
-        assert!(preview.sticker);
+        assert!(preview.is_sticker());
         assert!(Preview::from_sticker(&video.sticker, || false).is_none());
+    }
+
+    #[test]
+    fn a_lone_emoji_shows_its_sticker_unless_a_still_would_lose_its_color() {
+        let MessageContent::MessageSticker(thumbs_up) =
+            sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Webp))
+        else {
+            unreachable!();
+        };
+        let emoji = |fitzpatrick_type, sticker| {
+            body(&MessageContent::MessageAnimatedEmoji(
+                types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker,
+                        sticker_width: 512,
+                        sticker_height: 512,
+                        fitzpatrick_type,
+                        sound: None,
+                    },
+                    emoji: "👍".into(),
+                },
+            ))
+        };
+        let shown = emoji(0, Some(thumbs_up.sticker.clone()));
+        let preview = shown.preview.expect("its sticker");
+        assert_eq!((preview.file_id, preview.look), (7, Look::Emoji));
+        assert_eq!(shown.text, "👍", "what quotes and searches see");
+        assert!(shown.file.is_none(), "nothing for Enter to open");
+        // Underneath it's a text message, copied and edited as one.
+        assert_eq!(shown.source_text, "👍");
+        assert!(shown.editable == Editable::Text && !shown.formatted);
+
+        // Telegram's apps recolor the sticker for the tone; a still can't be.
+        let toned = emoji(2, Some(thumbs_up.sticker.clone()));
+        assert!(toned.preview.is_none());
+        assert_eq!(toned.text, "👍");
+        let unknown = emoji(0, None);
+        assert!(unknown.preview.is_none(), "no sticker known yet");
+        assert!(unknown.formatted, "only a custom emoji's can be unknown");
+
+        // Nor tinted to the text's color, as a custom emoji may need to be.
+        let custom = |needs_repainting| {
+            let full_type = StickerFullType::CustomEmoji(types::StickerFullTypeCustomEmoji {
+                custom_emoji_id: 9,
+                needs_repainting,
+            });
+            emoji(
+                0,
+                Some(types::Sticker {
+                    full_type,
+                    ..thumbs_up.sticker.clone()
+                }),
+            )
+        };
+        assert!(custom(true).preview.is_none());
+        let drawn = custom(false);
+        assert!(drawn.preview.is_some());
+        assert!(drawn.formatted, "an edit would lose its picture");
     }
 
     #[test]
@@ -3005,7 +3099,10 @@ pub(crate) mod tests {
             "the butler did it",
             vec![entity(4, 6, TextEntityType::Spoiler)],
         );
-        assert_eq!(crate::chats::content_text(&content), "the ⠿⠿⠿⠿⠿⠿ did it");
+        assert_eq!(
+            crate::chats::content_text(&content, false),
+            "the ⠿⠿⠿⠿⠿⠿ did it"
+        );
         let body = body(&content);
         assert_eq!(
             body.text, "the butler did it",
@@ -3022,7 +3119,42 @@ pub(crate) mod tests {
 
         // As wide as what it hides.
         let wide = text_message("答えは東京", vec![entity(3, 2, TextEntityType::Spoiler)]);
-        assert_eq!(crate::chats::content_text(&wide), "答えは⠿⠿⠿⠿");
+        assert_eq!(crate::chats::content_text(&wide, false), "答えは⠿⠿⠿⠿");
+    }
+
+    #[test]
+    fn a_caption_or_title_shown_after_its_label_keeps_its_spoilers_and_links() {
+        let words = types::FormattedText {
+            text: "the butler did it at x.dev".into(),
+            entities: vec![
+                entity(4, 6, TextEntityType::Spoiler),
+                entity(21, 5, TextEntityType::Url),
+            ],
+        };
+        let contents = [
+            MessageContent::MessagePaidMedia(types::MessagePaidMedia {
+                caption: words.clone(),
+                ..Default::default()
+            }),
+            MessageContent::MessageChecklist(types::MessageChecklist {
+                list: types::Checklist {
+                    title: words.clone(),
+                    ..Default::default()
+                },
+            }),
+        ];
+        for content in contents {
+            let body = body(&content);
+            let mut msg = page([1]).remove(0).1;
+            (msg.text, msg.styles) = (body.text, body.styles);
+            assert!(
+                msg.snippet().ends_with("the ⠿⠿⠿⠿⠿⠿ did it at x.dev"),
+                "{}",
+                msg.snippet()
+            );
+            assert!(msg.hides_spoilers());
+            assert_eq!(body.links.len(), 1, "{content:?}");
+        }
     }
 
     #[test]
@@ -3036,7 +3168,7 @@ pub(crate) mod tests {
                 width: 10,
                 height: 10,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
         }
         // The caption, with its spoiler, is on the first photo.
@@ -3310,7 +3442,7 @@ pub(crate) mod tests {
                 width: 10,
                 height: 10,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
         }
         open.messages.get_mut(&4).unwrap().source_text = "after".into();
@@ -3343,7 +3475,7 @@ pub(crate) mod tests {
                 width: 10,
                 height: 10,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
         }
         open.selected = Some(3);

@@ -52,6 +52,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use ratatui_image::picker::Picker;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -117,7 +118,16 @@ async fn main() -> Result<()> {
     // Ask the terminal which image protocol it speaks (Kitty on Ghostty) and its
     // cell size in pixels. Must happen before key reading starts.
     tmux::save();
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let showing = tmux::clients();
+    // Over SSH, kitty images go compressed: deflating costs less than the
+    // link, which carries every photo's pixels.
+    let options = QueryStdioOptions {
+        kitty_compression: chime::over_ssh(|name| std::env::var(name).ok()),
+        ..QueryStdioOptions::default()
+    };
+    let picker =
+        Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks());
+    let tmux_asked = tmux::asked(showing, tmux::clients());
     // The protocol found, for the tmux client-attached hook that re-runs
     // tuigram when it started detached and no terminal answered the query.
     let _ = config::write_whole(
@@ -166,6 +176,7 @@ async fn main() -> Result<()> {
     let result = app
         .run(
             &mut terminal,
+            tmux_asked,
             rx,
             image_rx,
             clipboard_rx,

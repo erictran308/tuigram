@@ -1607,6 +1607,12 @@ fn draw_settings(
     );
     add(
         &mut lines,
+        SettingsMenu::UNREAD_FIRST,
+        check(settings.unread_first),
+        lang::t("Unread chats first"),
+    );
+    add(
+        &mut lines,
         SettingsMenu::LIST_RIGHT,
         check(settings.chat_list_side == Side::Right),
         lang::t("On the right side of the window"),
@@ -2809,6 +2815,7 @@ fn draw_previews(
             photo,
             id: 0,
             round: false,
+            stand_in: None,
         });
         x += cols + 1;
     }
@@ -3638,7 +3645,7 @@ mod tests {
                 width: 100,
                 height: 100,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         }];

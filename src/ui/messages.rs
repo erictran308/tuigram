@@ -20,8 +20,8 @@ use crate::chats::{Chats, Presence, Seen};
 use crate::images::Images;
 use crate::lang;
 use crate::messages::{
-    Card, Fetched, Format, ImageFile, LineLayout, Msg, OpenChat, Origin, Preview, Replied, ReplyTo,
-    SPOILER, ScrollAnchor, SendState, Sender, Styled,
+    Card, Fetched, Format, ImageFile, LineLayout, Look, Msg, OpenChat, Origin, Preview, Replied,
+    ReplyTo, SPOILER, ScrollAnchor, SendState, Sender, Styled,
 };
 use crate::reactions::{self, Reaction};
 use crate::search;
@@ -45,9 +45,12 @@ fn topic_marks() -> usize {
 /// Largest inline photo, in terminal cells.
 const MAX_PHOTO_COLS: usize = 40;
 const MAX_PHOTO_ROWS: usize = 16;
-/// Stickers are smaller, as in Telegram.
+/// Stickers are smaller, as in Telegram, and an emoji sent on its own
+/// smaller still.
 const MAX_STICKER_COLS: usize = 20;
 const MAX_STICKER_ROWS: usize = 10;
+const MAX_EMOJI_COLS: usize = 10;
+const MAX_EMOJI_ROWS: usize = 5;
 /// Least space between a message's last line and the time beside it.
 const META_GAP: usize = 3;
 /// Space between two reactions under a bubble, and two of a bot's buttons.
@@ -152,6 +155,9 @@ pub(super) struct PhotoSlot {
     pub id: i64,
     /// Cut to a circle: a video message's still.
     pub round: bool,
+    /// What shows in its place until the picture is drawn: a lone emoji
+    /// itself.
+    pub stand_in: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,10 +598,12 @@ pub(super) fn draw_photos(
         }) {
             continue;
         }
-        let label = if images.unavailable(&slot.photo, slot.cols, slot.rows, slot.round) {
-            lang::t("Preview unavailable")
-        } else {
-            lang::t("Loading…")
+        let label = match &slot.stand_in {
+            Some(text) => text.as_str(),
+            None if images.unavailable(&slot.photo, slot.cols, slot.rows, slot.round) => {
+                lang::t("Preview unavailable")
+            }
+            None => lang::t("Loading…"),
         };
         // A link preview's picture is too small to say so.
         let middle = y + i64::from(slot.rows / 2);
@@ -641,10 +649,10 @@ fn picture_cells(cols: u16, rows: u16, shown: u16) -> (u16, u16) {
 fn photo_cells(photo: &Preview, max_cols: usize, font: FontSize) -> (u16, u16) {
     let (fw, fh) = (f64::from(font.width.max(1)), f64::from(font.height.max(1)));
     let (pw, ph) = (f64::from(photo.width), f64::from(photo.height));
-    let (limit_cols, limit_rows) = if photo.sticker {
-        (MAX_STICKER_COLS, MAX_STICKER_ROWS)
-    } else {
-        (MAX_PHOTO_COLS, MAX_PHOTO_ROWS)
+    let (limit_cols, limit_rows) = match photo.look {
+        Look::Photo => (MAX_PHOTO_COLS, MAX_PHOTO_ROWS),
+        Look::Sticker => (MAX_STICKER_COLS, MAX_STICKER_ROWS),
+        Look::Emoji => (MAX_EMOJI_COLS, MAX_EMOJI_ROWS),
     };
     let mut cols = (max_cols.min(limit_cols) as f64).min(pw / fw);
     let mut rows = cols * fw * ph / pw / fh;
@@ -834,6 +842,10 @@ fn measure<'a>(
             }
             _ => Some(msg),
         };
+        // A lone emoji's sticker takes the place of its text, unless the
+        // terminal only draws half blocks, too coarse for a few cells.
+        let preview = (msg.preview.as_ref()).filter(|p| p.look != Look::Emoji || thumbnails);
+        let caption = caption.filter(|_| preview.is_none_or(|p| p.look != Look::Emoji));
         let edited = msg.edited || caption.is_some_and(|c| c.edited);
         let pinned = msg.pinned || caption.is_some_and(|c| c.pinned);
         // An album has one time, at the bottom; a photo still on its way, or
@@ -868,7 +880,7 @@ fn measure<'a>(
             }),
             SendState::Failed { .. } => Some(lang::t("not sent").into()),
         };
-        let photo = msg.preview.as_ref().map(|p| {
+        let photo = preview.map(|p| {
             let (cols, rows) = photo_cells(p, max_text, font);
             // The inline player's bigger size, capped to fit the pane.
             if medium == Some(id) && msg.video.is_some() {
@@ -910,7 +922,8 @@ fn measure<'a>(
                 true => Part::You,
                 false => Part::Name(names.get(msg.sender)),
             };
-            let parts = service.sentence(msg.sender, actor, |id| names.get(Sender::User(id)));
+            let me = names.chats.my_id();
+            let parts = service.sentence(msg.sender, actor, me, |who| names.get(who));
             service_lines(&parts, max_text, colors)
         });
         // Messages in a row from one sender form a block, with no gap between
@@ -982,6 +995,7 @@ fn measure<'a>(
                 photo: photo.clone(),
                 id: m.id,
                 round: msg.video.is_some(),
+                stand_in: (photo.look == Look::Emoji).then(|| msg.text.clone()),
             });
         }
         // A link preview's picture sits after its bar, under the text.
@@ -999,6 +1013,7 @@ fn measure<'a>(
                 photo: photo.clone(),
                 id: 0,
                 round: false,
+                stand_in: None,
             });
         }
         let end = bubble_start + m.service.as_ref().map_or(m.bubble.height(), Vec::len);
@@ -1723,7 +1738,7 @@ impl<'a> Bubble<'a> {
 
     /// Stickers float on the pane, without a bubble behind them.
     fn sticker(&self) -> bool {
-        self.msg.preview.as_ref().is_some_and(|p| p.sticker)
+        self.photo.is_some() && self.msg.preview.as_ref().is_some_and(|p| p.is_sticker())
     }
 
     /// A blank row in the bubble's background, `inner` columns wide inside
@@ -2157,7 +2172,7 @@ mod tests {
             width: 240,
             height: 240,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         };
         msg.preview = Some(photo.clone());
         msg.video = Some(crate::video::Note {
@@ -2185,6 +2200,7 @@ mod tests {
             photo,
             id: 1,
             round: true,
+            stand_in: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal
@@ -2711,7 +2727,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             }),
             album: 5,
             ..msg(true, 1_790_000_000, caption)
@@ -2780,7 +2796,7 @@ mod tests {
                 width: 320,
                 height: 240,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             }),
             image_file: Some(ImageFile {
                 name: name.into(),
@@ -2841,7 +2857,7 @@ mod tests {
             width: 800,
             height: 600,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         };
         open.messages.insert(
             5,
@@ -2908,7 +2924,7 @@ mod tests {
             width: 800,
             height: 600,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         };
         open.messages.insert(
             5,
@@ -2959,7 +2975,7 @@ mod tests {
                     width: 240,
                     height: 240,
                     thumbnail: None,
-                    sticker: false,
+                    look: Look::Photo,
                 }),
                 video: Some(crate::video::Note {
                     file_id: 7,
@@ -3009,7 +3025,7 @@ mod tests {
             width: 800,
             height: 600,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         };
         let mut open = OpenChat::new(42);
         open.messages.insert(
@@ -3167,7 +3183,7 @@ mod tests {
             width: 300,
             height: 300,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         };
         m.card = Some(Card {
             host: "example.com".into(),
@@ -3481,7 +3497,7 @@ mod tests {
                 width: 100,
                 height: 100,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
             album.messages.insert(id, photo);
         }
@@ -3599,7 +3615,7 @@ mod tests {
             width: 512,
             height: 512,
             thumbnail: None,
-            sticker: true,
+            look: Look::Sticker,
         };
         open.messages.insert(
             1,
@@ -3616,6 +3632,101 @@ mod tests {
         assert!(
             buf.content().iter().all(|c| c.bg != own),
             "no bubble color anywhere"
+        );
+    }
+
+    #[test]
+    fn a_lone_emoji_is_half_a_sticker_drawn_in_place_of_its_text() {
+        let mut open = OpenChat::new(42);
+        open.messages.insert(
+            1,
+            Msg {
+                preview: Some(Preview {
+                    file_id: 3,
+                    width: 512,
+                    height: 512,
+                    thumbnail: None,
+                    look: Look::Emoji,
+                }),
+                ..msg(true, 1_790_000_000, "😂")
+            },
+        );
+        let users = HashMap::new();
+        let chats = Chats::default();
+        let names = Names {
+            users: &users,
+            chats: &chats,
+        };
+        let colors = Colors::default();
+        // 10x20 px cells, where a sticker takes 20 columns by 10 rows.
+        let font = images().font_size();
+        let laid = |pictures| {
+            measure(
+                &open, &names, true, false, 80, 1000, font, pictures, &colors, None, None,
+            )
+        };
+        let text = |laid: &Laid| -> String {
+            let bubble = &laid.messages[0].0.bubble;
+            bubble.text.iter().map(|(line, _)| line.as_str()).collect()
+        };
+
+        let drawn = laid(true);
+        let slot = &drawn.photos[0];
+        assert_eq!((slot.cols, slot.rows), (10, 5));
+        assert_eq!(text(&drawn), "", "the picture, not the emoji too");
+        assert!(drawn.messages[0].0.bubble.sticker(), "no bubble");
+
+        // Half blocks would make it a blur of a few cells.
+        let blocks = laid(false);
+        assert!(blocks.photos.is_empty());
+        assert_eq!(text(&blocks), "😂");
+        assert!(
+            !blocks.messages[0].0.bubble.sticker(),
+            "a bubble, as for text"
+        );
+    }
+
+    #[test]
+    fn a_lone_emoji_stays_itself_until_its_sticker_is_drawn() {
+        let emoji = Preview {
+            file_id: 3,
+            width: 512,
+            height: 512,
+            thumbnail: None,
+            look: Look::Emoji,
+        };
+        let mut open = OpenChat::new(42);
+        open.messages.insert(
+            1,
+            Msg {
+                preview: Some(emoji.clone()),
+                ..msg(true, 1_790_000_000, "😂")
+            },
+        );
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        let mut images = Images::new(picker, tokio::sync::mpsc::unbounded_channel().0);
+        let mut shown = |images: &mut Images| -> String {
+            let buf = render_buffer(&mut open, false, images);
+            buf.content().iter().map(|c| c.symbol()).collect()
+        };
+        let loading = shown(&mut images);
+        assert!(loading.contains("😂"), "while it downloads");
+        assert!(!loading.contains("Loading"));
+
+        let (cols, rows) = photo_cells(&emoji, 56, images.font_size());
+        let key = Key {
+            file_id: 3,
+            cols,
+            rows,
+            thumbnail: false,
+            avatar: false,
+            round: false,
+        };
+        images.insert_ready(key, image::RgbaImage::new(8, 8).into());
+        assert!(
+            !shown(&mut images).contains("😂"),
+            "the sticker in its place"
         );
     }
 
@@ -3667,7 +3778,7 @@ mod tests {
                     width: 800,
                     height: 600,
                     thumbnail: None,
-                    sticker: false,
+                    look: Look::Photo,
                 }),
                 ..msg(false, at, "")
             },
@@ -3932,7 +4043,7 @@ mod tests {
                 width: 100,
                 height: 100,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
             photo.reactions = vec![reaction("🔥", 1, false)];
             open.messages.insert(id, photo);
@@ -4281,6 +4392,69 @@ mod tests {
     }
 
     #[test]
+    fn a_proximity_alert_names_the_traveler_and_says_you_for_you() {
+        use crate::chats::Peer;
+        use crate::service::Service;
+        use tdlib_rs::enums::{MessageContent, MessageSender};
+        use tdlib_rs::types;
+        let user = |user_id| MessageSender::User(types::MessageSenderUser { user_id });
+        let alert =
+            MessageContent::MessageProximityAlertTriggered(types::MessageProximityAlertTriggered {
+                traveler_id: user(7),
+                watcher_id: user(9),
+                distance: 50,
+            });
+        let mut open = OpenChat::new(42);
+        open.messages.insert(
+            5,
+            Msg {
+                service: Service::of(&alert),
+                ..msg(false, 1_790_086_500, "")
+            },
+        );
+        let mut chats = Chats::default();
+        chats.add_local(42, "Group", None).peer = Some(Peer::Supergroup(1));
+        chats.set_my_id(9);
+        let users = HashMap::from([(7, "Thu 8 Oct 2026".to_string())]);
+        let names = Names {
+            users: &users,
+            chats: &chats,
+        };
+        let colors = Colors::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    &mut open,
+                    None,
+                    &names,
+                    &mut images(),
+                    false,
+                    false,
+                    &colors,
+                    true,
+                    None,
+                    &[],
+                    &mut None,
+                    &mut Default::default(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows = rows_of(buf);
+        let y = rows
+            .iter()
+            .position(|r| r.contains("Thu 8 Oct 2026 is now within 50 meters of you"))
+            .unwrap_or_else(|| panic!("the sentence in {rows:#?}"));
+        let name = rows[y].find("Thu").unwrap() as u16;
+        let words = rows[y].find("is now").unwrap() as u16;
+        assert_eq!(buf[(words, y as u16)].fg, colors.muted, "tuigram's words");
+        assert_ne!(buf[(name, y as u16)].fg, colors.muted, "someone's name");
+    }
+
+    #[test]
     fn a_message_that_just_came_glows_and_the_others_dont() {
         let mut open = OpenChat::new(42);
         let at = 1_790_086_500;
@@ -4336,7 +4510,7 @@ mod tests {
                 width: 100,
                 height: 100,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             });
             open.messages.insert(id, photo);
         }
