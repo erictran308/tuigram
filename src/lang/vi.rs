@@ -519,6 +519,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Unsupported message" => "Tin nhắn không được hỗ trợ",
         "Missed call" => "Cuộc gọi nhỡ",
         "Missed video call" => "Cuộc gọi video nhỡ",
+        "Cancelled call" => "Cuộc gọi đã hủy",
+        "Cancelled video call" => "Cuộc gọi video đã hủy",
         "Declined call" => "Cuộc gọi bị từ chối",
         "Declined video call" => "Cuộc gọi video bị từ chối",
         "Call" => "Cuộc gọi",

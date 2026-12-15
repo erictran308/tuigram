@@ -2809,6 +2809,7 @@ fn draw_previews(
             photo,
             id: 0,
             round: false,
+            stand_in: None,
         });
         x += cols + 1;
     }
@@ -3638,7 +3639,7 @@ mod tests {
                 width: 100,
                 height: 100,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         }];

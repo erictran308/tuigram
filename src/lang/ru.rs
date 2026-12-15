@@ -545,6 +545,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Unsupported message" => "Сообщение не поддерживается",
         "Missed call" => "Пропущенный звонок",
         "Missed video call" => "Пропущенный видеозвонок",
+        "Cancelled call" => "Отменённый звонок",
+        "Cancelled video call" => "Отменённый видеозвонок",
         "Declined call" => "Отклонённый звонок",
         "Declined video call" => "Отклонённый видеозвонок",
         "Call" => "Звонок",

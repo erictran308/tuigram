@@ -565,21 +565,6 @@ pub fn to_markdown(text: &types::FormattedText) -> Option<EditText> {
     })
 }
 
-/// The words of a message that `e` can change: a text, or a caption.
-fn editable_text(content: &enums::MessageContent) -> Option<&types::FormattedText> {
-    use enums::MessageContent as C;
-    match content {
-        C::MessageText(m) => Some(&m.text),
-        C::MessagePhoto(m) => Some(&m.caption),
-        C::MessageVideo(m) => Some(&m.caption),
-        C::MessageAnimation(m) => Some(&m.caption),
-        C::MessageDocument(m) => Some(&m.caption),
-        C::MessageAudio(m) => Some(&m.caption),
-        C::MessageVoiceNote(m) => Some(&m.caption),
-        _ => None,
-    }
-}
-
 /// Events go to the app tagged with the client they came from, so it can
 /// drop late ones from a client it replaced after logging out.
 pub type Tagged = (i32, TgEvent);
@@ -1276,7 +1261,7 @@ impl Tg {
                 && let Ok(enums::Message::Message(message)) =
                     functions::get_message(chat_id, message_id, client_id).await
             {
-                text = editable_text(&message.content).and_then(to_markdown);
+                text = crate::chats::caption(&message.content).and_then(to_markdown);
             }
             let _ = tx.send(TgEvent::Editable {
                 chat_id,

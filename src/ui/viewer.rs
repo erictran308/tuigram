@@ -153,7 +153,7 @@ mod tests {
             width,
             height,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         }
     }
 

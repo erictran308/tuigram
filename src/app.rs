@@ -4447,7 +4447,7 @@ impl App {
             let parts = service.sentence(sender, crate::service::Part::Name(actor), name);
             return crate::service::text(&parts);
         }
-        let text = crate::chats::content_text(&message.content);
+        let text = crate::chats::content_text(&message.content, message.is_outgoing);
         match &message.sender_id {
             MessageSender::User(sender) if sender.user_id != message.chat_id => {
                 match self.users.get(&sender.user_id) {
@@ -11069,7 +11069,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         };
@@ -11160,7 +11160,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 thumbnail: None,
-                sticker: false,
+                look: crate::messages::Look::Photo,
             }),
             round: false,
         };
@@ -13935,7 +13935,7 @@ mod tests {
             width: 240,
             height: 240,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         });
         msg.file = Some(MediaFile {
             id: 50,
@@ -13957,7 +13957,7 @@ mod tests {
         let (chat_id, id) = video_message(app);
         let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
         msg.video = None;
-        msg.preview.as_mut().unwrap().sticker = true;
+        msg.preview.as_mut().unwrap().look = crate::messages::Look::Sticker;
         msg.video_sticker = Some(50);
         (chat_id, id)
     }
@@ -14136,7 +14136,7 @@ mod tests {
             width: 512,
             height: 512,
             thumbnail: None,
-            sticker: true,
+            look: crate::messages::Look::Sticker,
         });
         msg.video_sticker = Some(50);
         app.update_sticker_focus();
@@ -14759,7 +14759,7 @@ mod tests {
             width,
             height,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         };
         msg.preview = Some(preview(file_id, 800, 600));
         msg.photo = Some(preview(file_id + 1, 2560, 1920));

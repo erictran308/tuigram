@@ -637,7 +637,7 @@ mod tests {
             width: 800,
             height: 600,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         });
         let row = MediaRow::of_msg(1, &msg);
         assert_eq!(row.preview.as_ref().map(|p| p.file_id), Some(7));

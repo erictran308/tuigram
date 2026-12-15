@@ -913,7 +913,7 @@ impl Images {
             match self.files.get(&photo.file_id) {
                 Some(FileState::Ready(path)) => {
                     let path = path.clone();
-                    let (sticker, tdlib_dirs) = (photo.sticker, Arc::clone(&self.tdlib_dirs));
+                    let (sticker, tdlib_dirs) = (photo.is_sticker(), Arc::clone(&self.tdlib_dirs));
                     self.build(full, move || match (sticker, round) {
                         (true, _) => Ok(open_sticker(&path)?),
                         (false, true) => {
@@ -1523,7 +1523,7 @@ mod tests {
             width: 8,
             height: 8,
             thumbnail: None,
-            sticker: false,
+            look: crate::messages::Look::Photo,
         }
     }
 
