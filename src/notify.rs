@@ -64,6 +64,8 @@ pub fn detect(env: impl Fn(&str) -> Option<String>) -> Notifications {
         Notifications::Osc99
     } else if is("TERM_PROGRAM", "ghostty")
         || set("GHOSTTY_RESOURCES_DIR")
+        // SSH passes on TERM, but not the variables above.
+        || term == "xterm-ghostty"
         || is("TERM_PROGRAM", "WezTerm")
         || set("WEZTERM_PANE")
         || set("WT_SESSION")
@@ -378,6 +380,11 @@ mod tests {
             detect_with(&[("TERM_PROGRAM", "tmux"), ("GHOSTTY_RESOURCES_DIR", "/x")]),
             Notifications::Osc777,
             "inside tmux"
+        );
+        assert_eq!(
+            detect_with(&[("TERM", "xterm-ghostty")]),
+            Notifications::Osc777,
+            "over SSH, which passes on TERM and not TERM_PROGRAM"
         );
         assert_eq!(
             detect_with(&[("TERM", "xterm-kitty")]),
