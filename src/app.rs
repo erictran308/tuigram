@@ -1702,7 +1702,9 @@ impl App {
                 if read_asked {
                     self.read_forum_page(chat_id, request, page.as_ref());
                 } else if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id) {
-                    forum.add_page(request, page.as_ref());
+                    for id in forum.add_page(request, page.as_ref()) {
+                        self.ask_topic(id);
+                    }
                     // A forum's topics start with its first page; the cursor
                     // may already be near the end of a short one.
                     self.ask_topics();
@@ -1731,9 +1733,12 @@ impl App {
                     .as_mut()
                     .filter(|f| f.chat_id == chat_id && (!read_asked || f.wants(topic_id)))
                 {
-                    forum.answered(topic_id);
+                    let again = forum.answered(topic_id);
                     if let Some(topic) = topic {
                         forum.upsert(&topic);
+                    }
+                    if again {
+                        self.tg.forum_topic(chat_id, topic_id);
                     }
                     self.topic_known();
                     self.recount_read_forum();
@@ -2289,12 +2294,18 @@ impl App {
             Update::ChatAccentColors(u) => self.chats.set_accent(u.chat_id, u.accent_color_id),
             Update::AccentColors(u) => self.chats.set_accent_colors(&u.colors),
             Update::ChatReadInbox(u) => {
+                let before = self.chats.read_inbox(u.chat_id);
                 self.chats.set_unread(u.chat_id, u.unread_count);
                 self.chats
                     .set_read_inbox(u.chat_id, u.last_read_inbox_message_id);
+                if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == u.chat_id) {
+                    forum.chat_read(before, u.last_read_inbox_message_id);
+                    self.recount_read_forum();
+                }
             }
             Update::ChatUnreadMentionCount(u) => {
                 self.chats.set_mentions(u.chat_id, u.unread_mention_count);
+                self.recount_forum_of(u.chat_id);
                 // Read all at once, elsewhere: TDLib may not say so of each.
                 if u.unread_mention_count == 0
                     && let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id)
@@ -2304,6 +2315,7 @@ impl App {
             }
             Update::MessageMentionRead(u) => {
                 self.chats.set_mentions(u.chat_id, u.unread_mention_count);
+                self.recount_forum_of(u.chat_id);
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
                     open.set_mention_read(u.message_id);
                 }
@@ -4814,6 +4826,13 @@ impl App {
         }
         if let Some(up_to) = forum.recount(self.chats.read_inbox(chat_id)) {
             self.read_up_to(chat_id, None, up_to);
+        }
+    }
+
+    /// [`App::recount_read_forum`], if `chat_id` is the forum open.
+    fn recount_forum_of(&mut self, chat_id: i64) {
+        if self.forum.as_ref().is_some_and(|f| f.chat_id == chat_id) {
+            self.recount_read_forum();
         }
     }
 
@@ -13429,13 +13448,183 @@ mod tests {
         });
         let recounted = |app: &App| app.forum.as_ref().unwrap().recounted;
         assert_eq!(recounted(&app), 0, "viewing it could read the mention");
-        app.chats.set_mentions(forum_id, 0);
+        app.on_update(Update::ChatUnreadMentionCount(
+            tdlib_rs::types::UpdateChatUnreadMentionCount {
+                chat_id: forum_id,
+                unread_mention_count: 0,
+            },
+        ));
+        assert_eq!(recounted(&app), 120);
+    }
+
+    #[test]
+    fn a_forum_tdlib_says_little_of_stops_counting_once_whats_after_the_chats_read_is_read() {
+        let mut app = test_app("forum-recount-little-said");
+        let (forum_id, read_to) = open_forum(&mut app);
+        // As a real forum came after a restart: the chat read up to 48 and two
+        // messages after it, every count zero, most topics' read point 0, and
+        // a page counting fewer topics than it brings and naming a next one.
+        app.chats.set_unread(forum_id, 2);
+        app.chats.set_read_inbox(forum_id, 48);
+        let first = app.topics_asked;
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: first,
+            page: Some(ForumTopics {
+                next_offset_date: 5,
+                next_offset_message_id: 20,
+                next_offset_forum_topic_id: 7,
+                ..topics_page(
+                    vec![
+                        read_to(1, 23, 23),
+                        read_to(5, 0, 49),
+                        read_to(16, 0, 51),
+                        read_to(7, 0, 20),
+                    ],
+                    3,
+                )
+            }),
+        });
+        let second = app.topics_asked;
+        assert_ne!(second, first, "whether it's the end is asked at once");
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: second,
+            page: Some(topics_page(Vec::new(), 3)),
+        });
+        let read = |app: &mut App, id, up_to| {
+            app.on_update(Update::ForumTopic(tdlib_rs::types::UpdateForumTopic {
+                chat_id: forum_id,
+                forum_topic_id: id,
+                is_pinned: false,
+                last_read_inbox_message_id: up_to,
+                last_read_outbox_message_id: 0,
+                unread_mention_count: 0,
+                unread_reaction_count: 0,
+                notification_settings: tdlib_rs::types::ChatNotificationSettings::default(),
+                draft_message: None,
+            }));
+        };
+        let recounted = |app: &App| app.forum.as_ref().unwrap().recounted;
+        read(&mut app, 16, 51);
+        assert_eq!(recounted(&app), 0, "message 49 is still unread");
+        read(&mut app, 5, 49);
+        assert_eq!(recounted(&app), 51);
+    }
+
+    #[test]
+    fn a_forum_read_on_another_device_clears_the_counts_of_the_topics_it_covers() {
+        let mut app = test_app("forum-read-elsewhere");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(
+                vec![read_to(5, 40, 40), read_to(16, 40, 40)],
+                2,
+            )),
+        });
+        arrive_in_topic(&mut app, forum_id, 50, 5);
+        arrive_in_topic(&mut app, forum_id, 60, 16);
+        let unread = |app: &App, id| app.forum.as_ref().unwrap().get(id).unwrap().unread;
+        assert_eq!((unread(&app, 5), unread(&app, 16)), (1, 1));
+        // Marked as read on the phone up to 50: TDLib says so of the chat
+        // only, not of its topics.
+        app.on_update(Update::ChatReadInbox(
+            tdlib_rs::types::UpdateChatReadInbox {
+                chat_id: forum_id,
+                last_read_inbox_message_id: 50,
+                unread_count: 1,
+            },
+        ));
+        assert_eq!(unread(&app, 5), 0);
+        assert_eq!(unread(&app, 16), 1, "message 60 is after it");
+    }
+
+    #[test]
+    fn a_forum_is_recounted_once_a_read_of_the_chat_leaves_only_read_topics() {
+        let mut app = test_app("forum-recount-chat-read");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_unread(forum_id, 2);
+        app.chats.set_read_inbox(forum_id, 48);
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(5, 0, 49), read_to(16, 51, 51)], 2)),
+        });
+        let recounted = |app: &App| app.forum.as_ref().unwrap().recounted;
+        assert_eq!(recounted(&app), 0, "message 49 may be unread");
+        // Read on the phone up to 50, past message 49.
+        app.on_update(Update::ChatReadInbox(
+            tdlib_rs::types::UpdateChatReadInbox {
+                chat_id: forum_id,
+                last_read_inbox_message_id: 50,
+                unread_count: 1,
+            },
+        ));
+        assert_eq!(recounted(&app), 51);
+    }
+
+    #[test]
+    fn a_topic_whose_newest_message_a_page_names_was_deleted_is_asked_about() {
+        let mut app = test_app("forum-topic-deleted-before-its-page");
+        let (forum_id, read_to) = open_forum(&mut app);
+        // Deleted while the first page, which names it, was on its way.
+        app.on_update(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id: forum_id,
+                message_ids: vec![100],
+                is_permanent: true,
+                from_cache: false,
+            },
+        ));
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 100, 100)], 1)),
+        });
+        let forum = app.forum.as_mut().unwrap();
+        assert_eq!(forum.get(31).unwrap().newest(), 0);
+        assert!(!forum.ask(31), "TDLib is asked how it is now");
+    }
+
+    #[test]
+    fn a_topic_answer_from_before_a_new_message_is_asked_for_again() {
+        let mut app = test_app("forum-topic-asked-again");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 40, 50)], 1)),
+        });
+        // Read partway, so TDLib is asked how many are left.
+        app.on_update(Update::ForumTopic(tdlib_rs::types::UpdateForumTopic {
+            chat_id: forum_id,
+            forum_topic_id: 31,
+            is_pinned: false,
+            last_read_inbox_message_id: 45,
+            last_read_outbox_message_id: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            notification_settings: tdlib_rs::types::ChatNotificationSettings::default(),
+            draft_message: None,
+        }));
+        arrive_in_topic(&mut app, forum_id, 60, 31);
+        // Made before message 60, the answer can't say how many are unread.
         app.on_tg(TgEvent::Topic {
             chat_id: forum_id,
             topic_id: 31,
-            topic: Some(Box::new(read_to(31, 120, 120))),
+            topic: Some(Box::new(read_to(31, 45, 50))),
         });
-        assert_eq!(recounted(&app), 120);
+        let asking = |app: &App| app.forum.as_ref().unwrap().asking(31);
+        assert!(asking(&app), "asked again");
+        arrive_in_topic(&mut app, forum_id, 70, 31);
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: 31,
+            topic: Some(Box::new(read_to(31, 45, 60))),
+        });
+        assert!(!asking(&app), "more messages don't ask a third time");
     }
 
     #[test]
