@@ -183,6 +183,26 @@ pub struct Offset {
     pub topic_id: i32,
 }
 
+/// Whether a topic is read, from what TDLib said of it.
+#[derive(Debug, PartialEq)]
+pub enum TopicRead {
+    /// Unread, and its newest message is named: read up to it.
+    Now(i64),
+    /// Read up to its newest message already.
+    Done,
+    /// Can't tell: no newest message, or the unread count of a forum never
+    /// opened, which comes as zero. `getForumTopic` does say.
+    Ask,
+}
+
+pub fn topic_read(unread: i32, newest: Option<i64>, read_up_to: i64) -> TopicRead {
+    match newest {
+        Some(newest) if unread > 0 => TopicRead::Now(newest),
+        Some(newest) if read_up_to >= newest => TopicRead::Done,
+        _ => TopicRead::Ask,
+    }
+}
+
 /// The topics of the forum open, for the pane.
 pub struct Forum {
     pub chat_id: i64,
@@ -194,10 +214,18 @@ pub struct Forum {
     /// opened so an answer from an earlier visit can't pass for one of this
     /// visit's, and where it starts. Answers to anything else are dropped.
     pub loading: Option<(u32, Offset)>,
-    /// Where the next page starts; `None` once every topic is in.
+    /// Where the next page starts; `None` once no more are asked for.
     next: Option<Offset>,
+    /// TDLib said the last page was the last, not just that asking stopped
+    /// (a page it couldn't send, or one going in circles).
+    whole: bool,
     /// Topics asked for one by one, not to ask again before the answer.
     asking: HashSet<i32>,
+    /// Where the chat was last read up to for its row ([`Forum::recount`]).
+    pub recounted: i64,
+    /// Messages deleted for good, which a page or answer TDLib made before
+    /// can still name as a topic's newest.
+    gone: HashSet<i64>,
 }
 
 impl Forum {
@@ -208,7 +236,10 @@ impl Forum {
             selected: None,
             loading: None,
             next: Some(Offset::default()),
+            whole: false,
             asking: HashSet::new(),
+            recounted: 0,
+            gone: HashSet::new(),
         }
     }
 
@@ -260,25 +291,43 @@ impl Forum {
             .map_or(GENERAL, |t| t.id)
     }
 
-    /// Every topic is loaded.
+    /// No more pages are asked for.
     pub fn all_loaded(&self) -> bool {
         self.next.is_none()
     }
 
     /// Where every message of the forum is read up to, once that's known:
-    /// every topic loaded, none asked about, none with anything unread.
-    /// The furthest a topic is read to or has a message, since a page's
-    /// topics may not say what their newest message is.
+    /// TDLib said every topic, none is asked about, and each is read up to
+    /// a newest message it names, as `R` decides ([`topic_read`]).
     pub fn read_through(&self) -> Option<i64> {
-        if !self.all_loaded() || !self.asking.is_empty() || self.topics.iter().any(|t| t.unread > 0)
-        {
+        if !self.whole || !self.asking.is_empty() {
             return None;
         }
-        self.topics
-            .iter()
-            .map(|t| t.newest.max(t.read_inbox))
-            .max()
-            .filter(|&id| id > 0)
+        let mut up_to = 0;
+        for t in &self.topics {
+            let newest = (t.newest != 0).then_some(t.newest);
+            if topic_read(t.unread, newest, t.read_inbox) != TopicRead::Done {
+                return None;
+            }
+            up_to = up_to.max(t.read_inbox);
+        }
+        (up_to > 0).then_some(up_to)
+    }
+
+    /// Where to read the whole chat up to, which TDLib needs to recount its
+    /// row: [`Forum::read_through`], past where the chat is read
+    /// (`chat_read_to`). Each place once, so a read TDLib doesn't take
+    /// isn't sent again on every change in the forum. Not while a topic has
+    /// an unread mention: viewing that message would read it, unseen.
+    pub fn recount(&mut self, chat_read_to: i64) -> Option<i64> {
+        if self.topics.iter().any(|t| t.mentions > 0) {
+            return None;
+        }
+        let up_to = self
+            .read_through()
+            .filter(|&up_to| up_to > chat_read_to.max(self.recounted))?;
+        self.recounted = up_to;
+        Some(up_to)
     }
 
     /// The next page to ask for, if one is wanted: the first, or more once
@@ -317,19 +366,25 @@ impl Forum {
             topic_id: page.next_offset_forum_topic_id,
         };
         // A page that adds nothing new ends it too, so paging that goes in
-        // circles can't ask forever.
-        let done = self.topics.len() == before
-            || next == Offset::default()
-            || next == from
-            || self.topics.len() >= page.total_count.max(0) as usize;
+        // circles can't ask forever. TDLib's count is only approximate.
+        self.whole = next == Offset::default() || page.topics.is_empty();
+        let done = self.whole
+            || self.topics.len() >= page.total_count.max(0) as usize
+            || self.topics.len() == before
+            || next == from;
         self.next = (!done).then_some(next);
     }
 
-    /// Puts in a topic as TDLib has it now, new or not.
+    /// Puts in a topic as TDLib has it now, new or not, unless what's known
+    /// of it is newer: a page or an answer TDLib sent before a message came
+    /// can reach here after the message, and would count it read.
     pub fn upsert(&mut self, topic: &types::ForumTopic) {
-        self.asking.remove(&topic.info.forum_topic_id);
         let mut new = Topic::of(topic);
+        if self.gone.contains(&new.newest) {
+            new.newest = 0;
+        }
         match self.topics.iter_mut().find(|t| t.id == new.id) {
+            Some(old) if old.newest > new.newest => return,
             Some(old) => {
                 // A draft saved from here keeps its text as typed.
                 new.draft = Draft::of(topic.draft_message.as_ref(), old.draft.as_ref());
@@ -345,9 +400,10 @@ impl Forum {
         self.asking.contains(&id) || self.topics.iter().any(|t| t.id == id)
     }
 
-    /// TDLib couldn't say how a topic is: it's not asked again until
-    /// something else changes in it.
-    pub fn not_found(&mut self, id: i32) {
+    /// TDLib answered about topic `id` (`getForumTopic`): it's not asked
+    /// again until something else changes in it. A page bringing it doesn't
+    /// count, as TDLib may have made the page before what was asked about.
+    pub fn answered(&mut self, id: i32) {
         self.asking.remove(&id);
     }
 
@@ -382,7 +438,7 @@ impl Forum {
         topic.read_inbox = update.last_read_inbox_message_id;
         let pinned = topic.pinned != update.is_pinned;
         topic.pinned = update.is_pinned;
-        let ask = if topic.read_inbox >= topic.newest {
+        let ask = if topic.newest != 0 && topic.read_inbox >= topic.newest {
             topic.unread = 0;
             None
         } else {
@@ -411,13 +467,21 @@ impl Forum {
         None
     }
 
-    /// Topics with their newest message gone ask TDLib how they are now.
-    pub fn deleted(&self, message_ids: &[i64]) -> Vec<i32> {
-        self.topics
-            .iter()
-            .filter(|t| message_ids.contains(&t.newest))
-            .map(|t| t.id)
-            .collect()
+    /// Topics with their newest message gone ask TDLib how they are now,
+    /// their newest unknown until it says. `permanent`: deleted, not just
+    /// dropped from TDLib's memory.
+    pub fn deleted(&mut self, message_ids: &[i64], permanent: bool) -> Vec<i32> {
+        if permanent {
+            self.gone.extend(message_ids);
+        }
+        let mut ask = Vec::new();
+        for topic in &mut self.topics {
+            if message_ids.contains(&topic.newest) {
+                topic.newest = 0;
+                ask.push(topic.id);
+            }
+        }
+        ask
     }
 
     /// `j`/`k` and the like: moves the cursor `delta` topics, stopping at
@@ -515,6 +579,21 @@ mod tests {
         }
     }
 
+    /// `updateForumTopic` for topic `id`, read up to `up_to`.
+    fn state(id: i32, up_to: i64, reactions: i32) -> types::UpdateForumTopic {
+        types::UpdateForumTopic {
+            chat_id: -100,
+            forum_topic_id: id,
+            is_pinned: false,
+            last_read_inbox_message_id: up_to,
+            last_read_outbox_message_id: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: reactions,
+            notification_settings: ChatNotificationSettings::default(),
+            draft_message: None,
+        }
+    }
+
     fn names(forum: &Forum) -> Vec<&str> {
         forum.topics().iter().map(|t| t.name.as_str()).collect()
     }
@@ -533,10 +612,6 @@ mod tests {
 
     #[test]
     fn a_forum_is_read_through_only_once_every_topic_is_known_and_read() {
-        let read_to = |id, unread, up_to| types::ForumTopic {
-            last_read_inbox_message_id: up_to,
-            ..topic(id, "t", 1, unread)
-        };
         let next = Offset {
             date: 5,
             message_id: 6,
@@ -544,7 +619,9 @@ mod tests {
         };
         let mut forum = Forum::new(-100);
         forum.page_to_ask(1);
-        forum.add_page(1, Some(&page(vec![read_to(1, 0, 30)], next, 2)));
+        forum.add_page(1, Some(&page(vec![topic(1, "t", 2, 0)], next, 2)));
+        forum.add_message(&message(30, 1, false));
+        forum.set_state(&state(1, 30, 0));
         assert_eq!(
             forum.read_through(),
             None,
@@ -555,20 +632,119 @@ mod tests {
         forum.page_to_ask(2);
         forum.add_page(
             2,
-            Some(&page(vec![read_to(2, 1, 10)], Offset::default(), 2)),
+            Some(&page(vec![topic(2, "t", 1, 0)], Offset::default(), 2)),
         );
+        assert_eq!(
+            forum.read_through(),
+            None,
+            "a page's zero unread says nothing without the topic's newest message"
+        );
+        forum.add_message(&message(20, 2, false));
         assert_eq!(forum.read_through(), None, "one is unread");
-
-        forum.upsert(&read_to(2, 0, 20));
+        forum.set_state(&state(2, 20, 0));
         assert_eq!(forum.read_through(), Some(30));
         // A new message in it: unread until read.
         forum.add_message(&message(40, 2, false));
         assert_eq!(forum.read_through(), None);
-        forum.upsert(&read_to(2, 0, 40));
+        forum.set_state(&state(2, 40, 0));
         assert_eq!(forum.read_through(), Some(40));
         // A topic only TDLib can tell about leaves it unknown.
         assert!(forum.ask(1));
         assert_eq!(forum.read_through(), None);
+    }
+
+    #[test]
+    fn a_forum_whose_paging_stopped_short_of_the_end_is_never_read_through() {
+        let next = Offset {
+            date: 5,
+            message_id: 6,
+            topic_id: 1,
+        };
+        let after = |second: Option<&types::ForumTopics>| {
+            let mut forum = Forum::new(-100);
+            forum.page_to_ask(1);
+            forum.add_page(1, Some(&page(vec![topic(1, "t", 2, 0)], next, 40)));
+            forum.move_cursor(isize::MAX);
+            assert!(forum.page_to_ask(2).is_some());
+            forum.add_page(2, second);
+            assert!(forum.page_to_ask(3).is_none(), "nothing more is asked");
+            // Every topic loaded is read up to a newest message it names.
+            let ids: Vec<i32> = forum.topics().iter().map(|t| t.id).collect();
+            for id in ids {
+                let newest = 10 * i64::from(id);
+                forum.add_message(&message(newest, id, false));
+                forum.set_state(&state(id, newest, 0));
+            }
+            forum.read_through()
+        };
+        assert_eq!(after(None), None, "a page TDLib couldn't send");
+        let nothing_new = page(vec![topic(1, "t", 2, 0)], Offset { date: 9, ..next }, 40);
+        assert_eq!(after(Some(&nothing_new)), None, "a page with nothing new");
+        let same_place = page(vec![topic(2, "t", 1, 0)], next, 40);
+        assert_eq!(after(Some(&same_place)), None, "paging in circles");
+        let last = page(vec![topic(2, "t", 1, 0)], Offset::default(), 40);
+        assert_eq!(after(Some(&last)), Some(20), "TDLib says it's the last");
+        // TDLib's count of topics is only approximate.
+        let counted = page(vec![topic(2, "t", 1, 0)], Offset { date: 9, ..next }, 2);
+        assert_eq!(after(Some(&counted)), None, "as many as TDLib counted");
+        let empty = page(Vec::new(), Offset { date: 9, ..next }, 40);
+        assert_eq!(after(Some(&empty)), Some(10), "none after the last");
+    }
+
+    #[test]
+    fn the_chat_is_read_up_to_each_place_once() {
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        forum.add_page(
+            1,
+            Some(&page(vec![topic(1, "t", 1, 0)], Offset::default(), 1)),
+        );
+        forum.add_message(&message(30, 1, false));
+        forum.set_state(&state(1, 30, 0));
+        assert_eq!(forum.recount(30), None, "the chat is read that far");
+        assert_eq!(forum.recount(10), Some(30));
+        assert_eq!(forum.recount(10), None, "TDLib didn't take it: not again");
+        forum.add_message(&message(40, 1, false));
+        forum.set_state(&state(1, 40, 0));
+        assert_eq!(forum.recount(10), Some(40), "read further");
+    }
+
+    #[test]
+    fn the_chat_isnt_read_for_its_row_while_a_topic_has_an_unread_mention() {
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        forum.add_page(
+            1,
+            Some(&page(vec![topic(1, "t", 1, 0)], Offset::default(), 1)),
+        );
+        forum.add_message(&message(30, 1, false));
+        // Read on another device past a message that mentions you, which
+        // Telegram reads only when that message is viewed.
+        let mentioned = types::UpdateForumTopic {
+            unread_mention_count: 1,
+            ..state(1, 30, 0)
+        };
+        forum.set_state(&mentioned);
+        assert_eq!(forum.recount(10), None, "viewing it would read the mention");
+        forum.set_state(&state(1, 30, 0));
+        assert_eq!(forum.recount(10), Some(30));
+    }
+
+    #[test]
+    fn a_topic_whose_newest_message_isnt_known_keeps_its_count_until_tdlib_says() {
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        let help = types::ForumTopic {
+            last_read_inbox_message_id: 10,
+            ..topic(2, "Help", 50, 4)
+        };
+        forum.add_page(1, Some(&page(vec![help], Offset::default(), 1)));
+        // Someone reacting in it says nothing about what's read.
+        assert_eq!(forum.set_state(&state(2, 10, 1)), None);
+        assert_eq!(forum.get(2).unwrap().unread, 4);
+        // Reading further: only TDLib knows how far that is.
+        assert_eq!(forum.set_state(&state(2, 15, 1)), Some(2));
+        assert_eq!(forum.get(2).unwrap().unread, 4);
     }
 
     #[test]
@@ -637,17 +813,7 @@ mod tests {
         );
         forum.add_message(&message(10, 2, false));
         forum.add_message(&message(11, 2, false));
-        let read = |up_to, reactions| types::UpdateForumTopic {
-            chat_id: -100,
-            forum_topic_id: 2,
-            is_pinned: false,
-            last_read_inbox_message_id: up_to,
-            last_read_outbox_message_id: 0,
-            unread_mention_count: 0,
-            unread_reaction_count: reactions,
-            notification_settings: ChatNotificationSettings::default(),
-            draft_message: None,
-        };
+        let read = |up_to, reactions| state(2, up_to, reactions);
         assert_eq!(forum.set_state(&read(10, 0)), Some(2));
         // Someone reacting changes nothing that needs asking.
         assert_eq!(forum.set_state(&read(10, 1)), None);
