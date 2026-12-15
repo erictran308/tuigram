@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::sync::Arc;
@@ -1105,7 +1105,10 @@ pub struct App {
     in_tmux: bool,
     /// Inside tmux with kitty's protocol, the clients showing the session
     /// (`tmux::clients`): images go again once one comes that wasn't there.
-    tmux_clients: Option<BTreeSet<String>>,
+    tmux_clients: Option<tmux::Clients>,
+    /// The one kind of terminal they were when tuigram started, which the
+    /// terminal query reached (`tmux::Clients::kind`).
+    tmux_asked: Option<String>,
     /// When to ask tmux for those clients again, after a resize.
     tmux_check_at: Option<Instant>,
     /// Counts notifications sent, to tell them apart.
@@ -1246,6 +1249,7 @@ impl App {
             notify_with,
             in_tmux: std::env::var_os("TMUX").is_some(),
             tmux_clients: None,
+            tmux_asked: None,
             tmux_check_at: None,
             notifications_sent: 0,
             notify_since: i32::MAX,
@@ -1299,9 +1303,13 @@ impl App {
         }
     }
 
+    /// `tmux_asked`: inside tmux, the one kind of terminal the startup
+    /// query reached (`tmux::asked`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         mut self,
         terminal: &mut Terminal,
+        tmux_asked: Option<String>,
         mut events: UnboundedReceiver<Tagged>,
         mut image_events: UnboundedReceiver<ImageEvent>,
         mut clipboard: UnboundedReceiver<ClipboardEvent>,
@@ -1318,6 +1326,13 @@ impl App {
         let mut failed: Option<anyhow::Error> = None;
         if self.in_tmux && self.images.kitty() {
             self.tmux_clients = tmux::clients();
+        }
+        self.tmux_asked = tmux_asked;
+        // Every terminal showing the pane gets the images: one may have come
+        // since the query, or tmux can't say, as when it's another computer's.
+        let asked = self.tmux_asked.as_deref();
+        if self.images.through_tmux() && !tmux::all_asked(asked, self.tmux_clients.as_ref()) {
+            self.images.stop_compressing();
         }
         // Asked off this thread, before a video sticker asks for it.
         std::thread::spawn(|| crate::video::ffmpeg().is_some());
@@ -1558,11 +1573,17 @@ impl App {
 
     /// A resize inside tmux may be another client coming to the session,
     /// another terminal, which lacks the images kitty's placeholders name.
+    /// One of another kind than was asked at startup may not inflate them
+    /// compressed either.
     fn tmux_client_came(&mut self) -> bool {
         if !self.in_tmux || !self.images.kitty() {
             return false;
         }
-        let Some(now) = tmux::clients() else {
+        let now = tmux::clients();
+        if !tmux::all_asked(self.tmux_asked.as_deref(), now.as_ref()) {
+            self.images.stop_compressing();
+        }
+        let Some(now) = now else {
             return false;
         };
         let came = tmux::newcomer(self.tmux_clients.as_ref(), &now);

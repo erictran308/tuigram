@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
     // Ask the terminal which image protocol it speaks (Kitty on Ghostty) and its
     // cell size in pixels. Must happen before key reading starts.
     tmux::save();
+    let showing = tmux::clients();
     // Over SSH, kitty images go compressed: deflating costs less than the
     // link, which carries every photo's pixels.
     let options = QueryStdioOptions {
@@ -126,6 +127,7 @@ async fn main() -> Result<()> {
     };
     let picker =
         Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks());
+    let tmux_asked = tmux::asked(showing, tmux::clients());
     // The protocol found, for the tmux client-attached hook that re-runs
     // tuigram when it started detached and no terminal answered the query.
     let _ = config::write_whole(
@@ -174,6 +176,7 @@ async fn main() -> Result<()> {
     let result = app
         .run(
             &mut terminal,
+            tmux_asked,
             rx,
             image_rx,
             clipboard_rx,

@@ -90,13 +90,16 @@ pub fn any_client_attached() -> bool {
 }
 
 /// The tmux clients showing tuigram's pane's window, in any session (a
-/// grouped one shares it), by process: a terminal attaching again is a
-/// new one, though its tty is the same. `None` when tmux can't say.
-pub fn clients() -> Option<BTreeSet<String>> {
+/// grouped one shares it). `None` when tmux can't say.
+pub fn clients() -> Option<Clients> {
     let pane = std::env::var("TMUX_PANE").ok()?;
     let out = Command::new("tmux")
         .args(["display-message", "-p", "-t", &pane, "#{window_id}", ";"])
-        .args(["list-clients", "-F", "#{client_pid} #{window_id}"])
+        .args([
+            "list-clients",
+            "-F",
+            "#{client_pid} #{window_id} #{client_termtype}",
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -104,23 +107,69 @@ pub fn clients() -> Option<BTreeSet<String>> {
     out.status.success().then(|| showing(&out.stdout)).flatten()
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Clients {
+    /// By process: a terminal attaching again is a new one, though its tty
+    /// is the same.
+    pids: BTreeSet<String>,
+    /// What terminals they are, by the name each told tmux
+    /// (`client_termtype`, its version left out); `None` for one that
+    /// told none, which may be anything.
+    kinds: BTreeSet<Option<String>>,
+}
+
+impl Clients {
+    /// The one kind of terminal they all are, if tmux knows it.
+    pub fn kind(&self) -> Option<&str> {
+        let mut kinds = self.kinds.iter();
+        match (kinds.next(), kinds.next()) {
+            (Some(Some(kind)), None) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
 /// The clients in `output` whose window is the pane's, on its first line.
-fn showing(output: &[u8]) -> Option<BTreeSet<String>> {
+fn showing(output: &[u8]) -> Option<Clients> {
     let output = String::from_utf8_lossy(output);
     let mut lines = output.lines();
     let window = lines.next().filter(|w| w.starts_with('@'))?;
-    let showing = lines
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, shown)| *shown == window)
-        .map(|(pid, _)| pid.to_string());
-    Some(showing.collect())
+    let mut clients = Clients::default();
+    for line in lines {
+        let mut fields = line.splitn(3, ' ');
+        if let (Some(pid), Some(shown)) = (fields.next(), fields.next())
+            && shown == window
+        {
+            clients.pids.insert(pid.to_string());
+            let name = fields.next().unwrap_or_default().split([' ', '(']).next();
+            clients
+                .kinds
+                .insert(name.filter(|n| !n.is_empty()).map(String::from));
+        }
+    }
+    Some(clients)
 }
 
 /// A client among `now` that wasn't among those `before` is a terminal
 /// that has none of the pictures sent: tmux's passthrough reaches only the
 /// clients showing the pane, so one sent while none did reached nobody.
-pub fn newcomer(before: Option<&BTreeSet<String>>, now: &BTreeSet<String>) -> bool {
-    before.is_some_and(|before| !now.is_subset(before))
+pub fn newcomer(before: Option<&Clients>, now: &Clients) -> bool {
+    before.is_some_and(|before| !now.pids.is_subset(&before.pids))
+}
+
+/// Whether kitty images may go compressed to the terminals `now` showing
+/// the pane: only if all are of the one kind `asked` at startup whether
+/// they inflate them. `now` is `None` when tmux can't say who's there.
+pub fn all_asked(asked: Option<&str>, now: Option<&Clients>) -> bool {
+    asked.is_some() && now.is_some_and(|now| now.kinds.iter().all(|kind| kind.as_deref() == asked))
+}
+
+/// The one kind of terminal a terminal query reached: those showing the
+/// pane `before` it, if no other came or went by `after` it, when tmux may
+/// have learned more of what they are.
+pub fn asked(before: Option<Clients>, after: Option<Clients>) -> Option<String> {
+    let after = after.filter(|after| before.is_some_and(|before| before.pids == after.pids))?;
+    after.kind().map(String::from)
 }
 
 /// `#{session_attached}` is tmux's count of clients on the session: the
@@ -168,11 +217,14 @@ mod tests {
 
     #[test]
     fn only_a_client_that_wasnt_showing_the_pane_lacks_its_pictures() {
-        let set = |pids: &[&str]| pids.iter().map(|n| n.to_string()).collect();
+        let set = |pids: &[&str]| Clients {
+            pids: pids.iter().map(|n| n.to_string()).collect(),
+            kinds: BTreeSet::new(),
+        };
         // The pane's window, then each client's, in any session.
         assert_eq!(
-            showing(b"@3\n4012 @3\n977 @5\n5120 @3\n"),
-            Some(set(&["4012", "5120"]))
+            showing(b"@3\n4012 @3\n977 @5\n5120 @3\n").map(|c| c.pids),
+            Some(set(&["4012", "5120"]).pids)
         );
         assert_eq!(showing(b"@3\n977 @5\n"), Some(set(&[])), "hidden from all");
         assert_eq!(showing(b"@3\n"), Some(set(&[])), "none attached");
@@ -192,6 +244,64 @@ mod tests {
             "its window shown again: what was sent meanwhile reached nobody"
         );
         assert!(!newcomer(None, &both), "nothing known before");
+    }
+
+    #[test]
+    fn images_go_compressed_only_to_the_one_kind_of_terminal_asked() {
+        let clients = |output: &str| showing(output.as_bytes()).unwrap();
+        // Only those showing the pane were asked, at startup.
+        let asked = clients("@3\n4012 @3 ghostty 1.2.0\n977 @5 kitty(0.39.1)\n");
+        assert_eq!(asked.kind(), Some("ghostty"));
+        let asked = asked.kind();
+
+        let upgraded = clients("@3\n5120 @3 ghostty 1.3.0\n");
+        assert!(
+            all_asked(asked, Some(&upgraded)),
+            "the same kind, attached again"
+        );
+        let kitty = clients("@3\n5120 @3 ghostty 1.2.0\n977 @3 kitty(0.39.1)\n");
+        assert!(!all_asked(asked, Some(&kitty)), "another kind came");
+        let untold = clients("@3\n5120 @3 \n");
+        assert!(
+            !all_asked(asked, Some(&untold)),
+            "one that told tmux nothing"
+        );
+        assert!(
+            !all_asked(None, Some(&upgraded)),
+            "none known to have been asked"
+        );
+        let hidden = clients("@3\n977 @5 kitty(0.39.1)\n");
+        assert!(all_asked(asked, Some(&hidden)), "nobody sees what's sent");
+        assert!(!all_asked(asked, None), "tmux can't say who's there");
+
+        let both = clients("@3\n4012 @3 ghostty 1.2.0\n977 @3 kitty(0.39.1)\n");
+        assert_eq!(
+            both.kind(),
+            None,
+            "asked together: either may have answered"
+        );
+        assert_eq!(clients("@3\n4012 @3 \n").kind(), None, "tmux doesn't know");
+        assert_eq!(clients("@3\n4012 @3\n").kind(), None, "nor knows to ask");
+        assert_eq!(clients("@3\n").kind(), None, "nobody asked");
+    }
+
+    #[test]
+    fn the_query_reached_only_the_terminals_there_all_through_it() {
+        let clients = |output: &str| showing(output.as_bytes());
+        let ghostty = || clients("@3\n4012 @3 ghostty 1.2.0\n");
+        assert_eq!(asked(ghostty(), ghostty()).as_deref(), Some("ghostty"));
+        let other = clients("@3\n5120 @3 ghostty 1.2.0\n");
+        assert_eq!(asked(ghostty(), other), None, "one left and another came");
+        let more = clients("@3\n4012 @3 ghostty 1.2.0\n5120 @3 ghostty 1.2.0\n");
+        assert_eq!(asked(ghostty(), more), None, "one came during it");
+        assert_eq!(asked(None, ghostty()), None, "tmux said nothing before");
+        assert_eq!(asked(ghostty(), None), None, "nor after");
+        let unnamed = clients("@3\n4012 @3 \n");
+        assert_eq!(
+            asked(unnamed, ghostty()).as_deref(),
+            Some("ghostty"),
+            "tmux learned its name during the query"
+        );
     }
 
     #[test]

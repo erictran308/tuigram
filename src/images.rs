@@ -605,7 +605,8 @@ pub struct Images {
     picker: Picker,
     /// The terminal inflates kitty images sent compressed (`o=z`), and was
     /// asked to: only over SSH, where the link is slower than deflating.
-    /// Kept apart from the picker, which is made again when cells change.
+    /// Off for good once one of another kind takes the pane over, which
+    /// nobody asked. Kept apart from the picker, made again when cells change.
     compress: bool,
     /// The cell size the terminal answered at startup.
     queried: FontSize,
@@ -1165,6 +1166,21 @@ impl Images {
         }
         self.drop_all();
         true
+    }
+
+    /// A terminal that wasn't asked whether it inflates kitty images sent
+    /// compressed may see them: none are from now on.
+    pub fn stop_compressing(&mut self) {
+        if self.compress {
+            self.compress = false;
+            // Those still being built compressed are dropped once done.
+            self.generation += 1;
+        }
+    }
+
+    /// Images go to the terminal through tmux, to every one showing the pane.
+    pub fn through_tmux(&self) -> bool {
+        self.picker.tmux_detected()
     }
 
     /// Drops every encoded image, chat photos too, as tuigram quits: a
@@ -1793,6 +1809,32 @@ mod tests {
 
         images.compress = false;
         assert!(!sent(&mut images, 3).contains("o=z"), "unless asked to be");
+    }
+
+    #[test]
+    fn once_compressing_stops_nothing_goes_compressed_again() {
+        let mut images = kitty();
+        images.compress = true;
+        let sent = |images: &mut Images, id| {
+            images.insert_ready(key(id), photo());
+            images.pending_transmits().concat()
+        };
+        assert!(sent(&mut images, 1).contains("o=z"), "compressed");
+
+        // One made compressed before is dropped once done.
+        let kitty = images.next_kitty();
+        let late = encode(&images.picker, photo(), Size::new(4, 2), kitty, true).unwrap();
+        let generation = images.generation;
+        images.stop_compressing();
+        images.on_built(ImageEvent {
+            generation,
+            key: key(3),
+            result: Ok((late, (40, 40))),
+        });
+        assert!(images.pending_transmits().is_empty(), "dropped");
+        assert!(!sent(&mut images, 4).contains("o=z"), "uncompressed");
+        assert!(images.terminal_changed());
+        assert!(!sent(&mut images, 5).contains("o=z"), "for good");
     }
 
     /// 4 × 2 cells of 10 × 20 px.
