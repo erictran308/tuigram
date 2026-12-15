@@ -718,6 +718,82 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "joined the group" => "đã tham gia nhóm",
         "added a member" => "đã thêm một thành viên",
         "left the group" => "đã rời nhóm",
+        "{from} made {user} the new main admin" => {
+            "{from} đã chỉ định {user} làm quản trị viên chính mới"
+        }
+        "changed the main admin" => "đã đổi quản trị viên chính",
+        "{from} left, and {user} is next in line to be main admin" => {
+            "{from} đã rời đi, {user} sẽ là quản trị viên chính tiếp theo"
+        }
+        "the main admin left" => "quản trị viên chính đã rời đi",
+        "{from}, the main admin, left" => "{from}, quản trị viên chính, đã rời đi",
+        "{from} shared {chat} with the bot" => "{from} đã chia sẻ {chat} với bot",
+        "shared a chat with the bot" => "đã chia sẻ một cuộc trò chuyện với bot",
+        "{from} shared {users} with the bot" => "{from} đã chia sẻ {users} với bot",
+        "{traveler} is now within {distance} of {watcher}" => {
+            "{traveler} đang ở cách {watcher} trong vòng {distance}"
+        }
+        "{traveler} is now within {distance} of you" => {
+            "{traveler} đang ở cách bạn trong vòng {distance}"
+        }
+        "You are now within {distance} of {watcher}" => {
+            "Bạn đang ở cách {watcher} trong vòng {distance}"
+        }
+        "now within {distance}" => "đang ở trong vòng {distance}",
+        "{km} km" => "{km} km",
+        "You allowed this bot to message you when you logged in on {site}" => {
+            "Bạn đã cho phép bot này nhắn tin cho bạn khi đăng nhập vào {site}"
+        }
+        "You allowed this bot to message you when you opened {app}" => {
+            "Bạn đã cho phép bot này nhắn tin cho bạn khi mở {app}"
+        }
+        "You allowed this bot to message you when you added it to your attachment menu" => {
+            "Bạn đã cho phép bot này nhắn tin cho bạn khi thêm nó vào menu đính kèm"
+        }
+        "You allowed this bot to message you in its web app" => {
+            "Bạn đã cho phép bot này nhắn tin cho bạn trong ứng dụng web của nó"
+        }
+        "Data from the {button} button was transferred to the bot" => {
+            "Dữ liệu từ nút {button} đã được chuyển cho bot"
+        }
+        "The bot received the following documents: {documents}" => {
+            "Bot đã nhận các giấy tờ sau: {documents}"
+        }
+        "personal details" => "thông tin cá nhân",
+        "proof of identity" => "giấy tờ tùy thân",
+        "address" => "địa chỉ",
+        "proof of address" => "giấy tờ chứng minh địa chỉ",
+        "phone number" => "số điện thoại",
+        "email address" => "địa chỉ email",
+        "Messages are now free in this group" => "Tin nhắn trong nhóm này giờ đã miễn phí",
+        "Messages now cost {price} each in this group" => {
+            "Mỗi tin nhắn trong nhóm này giờ có giá {price}"
+        }
+        "The channel disabled direct messages" => "Kênh đã tắt tin nhắn trực tiếp",
+        "The channel enabled direct messages" => "Kênh đã bật tin nhắn trực tiếp",
+        "The channel enabled direct messages for {price} each" => {
+            "Kênh đã bật tin nhắn trực tiếp, mỗi tin có giá {price}"
+        }
+        "suggested a date of birth: {date}" => "đã gợi ý ngày sinh: {date}",
+        "suggested a date of birth" => "đã gợi ý ngày sinh",
+        "suggested a profile photo" => "đã gợi ý một ảnh đại diện",
+        "The suggested post was approved" => "Bài đăng đề xuất đã được duyệt",
+        "The suggested post was approved for {price}" => {
+            "Bài đăng đề xuất đã được duyệt với giá {price}"
+        }
+        "The suggested post was approved, but the payment failed" => {
+            "Bài đăng đề xuất đã được duyệt, nhưng thanh toán thất bại"
+        }
+        "The suggested post was declined" => "Bài đăng đề xuất đã bị từ chối",
+        "The suggested post was declined: {comment}" => "Bài đăng đề xuất đã bị từ chối: {comment}",
+        "received {amount} for publishing the post" => "đã nhận {amount} để đăng bài",
+        "The post was deleted early, so the payment was refunded" => {
+            "Bài đăng đã bị xóa sớm nên khoản thanh toán đã được hoàn lại"
+        }
+        "The payment was refunded, so the post was deleted" => {
+            "Khoản thanh toán đã được hoàn lại nên bài đăng đã bị xóa"
+        }
+        "{amount} TON" => "{amount} TON",
         "removed a member" => "đã xóa một thành viên",
         "nobody" => "không ai",
         " and " => " và ",
@@ -1556,6 +1632,9 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
         "{n} others" => &["{n} người khác"],
         "{n} times" => &["{n} lần"],
         "{n} in a game" => &["{n} điểm trong trò chơi"],
+        "shared {n} users with the bot" => &["đã chia sẻ {n} người dùng với bot"],
+        "{n} Stars" => &["{n} Sao"],
+        "{n} meters" => &["{n} mét"],
         // settings.rs
         // sound.rs
         // stickers.rs

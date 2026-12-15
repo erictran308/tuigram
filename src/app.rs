@@ -4451,21 +4451,14 @@ impl App {
         // "Alice joined the group", whatever the chat.
         if let Some(service) = crate::service::Service::of(&message.content) {
             let sender = Sender::from(&message.sender_id);
-            let name = |id| {
-                self.users
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| lang::t("Someone").into())
+            let name = |who| match who {
+                Sender::User(id) => {
+                    (self.users.get(&id).cloned()).unwrap_or_else(|| lang::t("Someone").into())
+                }
+                Sender::Chat(id) => self.chats.title(id).unwrap_or(lang::t("Someone")).into(),
             };
-            let actor = match sender {
-                Sender::User(id) => name(id),
-                Sender::Chat(id) => self
-                    .chats
-                    .title(id)
-                    .unwrap_or(lang::t("Someone"))
-                    .to_string(),
-            };
-            let parts = service.sentence(sender, crate::service::Part::Name(actor), name);
+            let actor = crate::service::Part::Name(name(sender));
+            let parts = service.sentence(sender, actor, self.chats.my_id(), name);
             return crate::service::text(&parts);
         }
         let text = crate::chats::content_text(&message.content, message.is_outgoing);

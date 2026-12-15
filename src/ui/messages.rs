@@ -922,7 +922,8 @@ fn measure<'a>(
                 true => Part::You,
                 false => Part::Name(names.get(msg.sender)),
             };
-            let parts = service.sentence(msg.sender, actor, |id| names.get(Sender::User(id)));
+            let me = names.chats.my_id();
+            let parts = service.sentence(msg.sender, actor, me, |who| names.get(who));
             service_lines(&parts, max_text, colors)
         });
         // Messages in a row from one sender form a block, with no gap between
@@ -4388,6 +4389,69 @@ mod tests {
         let words = rows[y].find("added").unwrap() as u16;
         assert_eq!(buf[(words, y as u16)].fg, colors.muted, "tuigram's words");
         assert_ne!(buf[(date, y as u16)].fg, colors.muted, "someone's name");
+    }
+
+    #[test]
+    fn a_proximity_alert_names_the_traveler_and_says_you_for_you() {
+        use crate::chats::Peer;
+        use crate::service::Service;
+        use tdlib_rs::enums::{MessageContent, MessageSender};
+        use tdlib_rs::types;
+        let user = |user_id| MessageSender::User(types::MessageSenderUser { user_id });
+        let alert =
+            MessageContent::MessageProximityAlertTriggered(types::MessageProximityAlertTriggered {
+                traveler_id: user(7),
+                watcher_id: user(9),
+                distance: 50,
+            });
+        let mut open = OpenChat::new(42);
+        open.messages.insert(
+            5,
+            Msg {
+                service: Service::of(&alert),
+                ..msg(false, 1_790_086_500, "")
+            },
+        );
+        let mut chats = Chats::default();
+        chats.add_local(42, "Group", None).peer = Some(Peer::Supergroup(1));
+        chats.set_my_id(9);
+        let users = HashMap::from([(7, "Thu 8 Oct 2026".to_string())]);
+        let names = Names {
+            users: &users,
+            chats: &chats,
+        };
+        let colors = Colors::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    &mut open,
+                    None,
+                    &names,
+                    &mut images(),
+                    false,
+                    false,
+                    &colors,
+                    true,
+                    None,
+                    &[],
+                    &mut None,
+                    &mut Default::default(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows = rows_of(buf);
+        let y = rows
+            .iter()
+            .position(|r| r.contains("Thu 8 Oct 2026 is now within 50 meters of you"))
+            .unwrap_or_else(|| panic!("the sentence in {rows:#?}"));
+        let name = rows[y].find("Thu").unwrap() as u16;
+        let words = rows[y].find("is now").unwrap() as u16;
+        assert_eq!(buf[(words, y as u16)].fg, colors.muted, "tuigram's words");
+        assert_ne!(buf[(name, y as u16)].fg, colors.muted, "someone's name");
     }
 
     #[test]
