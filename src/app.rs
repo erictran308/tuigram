@@ -7277,6 +7277,7 @@ impl App {
     /// Shows message `message_id`'s photo in the viewer; one that's no
     /// longer loaded opens in its app, as `o` in the viewer would.
     fn view_photo(&mut self, message_id: i64, file: MediaFile) {
+        let over_ssh = self.over_ssh;
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -7287,7 +7288,7 @@ impl App {
                 return;
             }
         };
-        let Some(view) = view else {
+        let Some(view) = view.map(|v| v.at_first_size(over_ssh)) else {
             self.status = Some(lang::t("This photo can't be shown here").into());
             return;
         };
@@ -7361,7 +7362,7 @@ impl App {
             false => open.messages.range(..id).rev().find_map(photo),
         };
         if next.is_some() {
-            self.photo_view = next;
+            self.photo_view = next.map(|v| v.at_first_size(self.over_ssh));
             return;
         }
         match (newer, open.all_loaded, open.at_newest) {
@@ -15330,6 +15331,42 @@ mod tests {
         press(&mut app, KeyCode::Char('l'), none);
         assert_eq!(shown(&app), Some(newer));
         assert_eq!(app.status.as_deref(), Some("No newer photos in this chat"));
+    }
+
+    #[test]
+    fn over_ssh_the_viewer_opens_at_half_the_window_and_j_still_fills_it() {
+        let mut app = test_app("viewer-ssh");
+        let none = KeyModifiers::NONE;
+        let open = app.open.as_mut().unwrap();
+        open.all_loaded = true;
+        open.at_newest = true;
+        let ids = open.messages.keys().copied().collect::<Vec<_>>();
+        let (older, newer) = (ids[1], ids[ids.len() - 1]);
+        make_photo(&mut app, older, 50);
+        make_photo(&mut app, newer, 60);
+        let file = |app: &App, id| {
+            app.open.as_ref().unwrap().messages[&id]
+                .file
+                .clone()
+                .unwrap()
+        };
+        let share = |app: &App| app.photo_view.as_ref().map(PhotoView::share);
+
+        // Here, it fills the window as before.
+        app.view_photo(newer, file(&app, newer));
+        assert_eq!(share(&app), Some(1.0));
+        app.photo_view = None;
+
+        // Over SSH, every pixel crosses the connection: a quarter of them.
+        app.over_ssh = true;
+        app.view_photo(newer, file(&app, newer));
+        assert_eq!(share(&app), Some(0.5));
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.photo_view.as_ref().map(|v| v.message_id), Some(older));
+        assert_eq!(share(&app), Some(0.5), "the next photo too");
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(share(&app), Some(1.0), "j still fills the window");
     }
 
     #[test]
