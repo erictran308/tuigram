@@ -121,8 +121,9 @@ async fn main() -> Result<()> {
     let showing = tmux::clients();
     // Over SSH, kitty images go compressed: deflating costs less than the
     // link, which carries every photo's pixels.
+    let over_ssh = chime::over_ssh(|name| std::env::var(name).ok());
     let options = QueryStdioOptions {
-        kitty_compression: chime::over_ssh(|name| std::env::var(name).ok()),
+        kitty_compression: over_ssh,
         ..QueryStdioOptions::default()
     };
     let picker =
@@ -156,6 +157,8 @@ async fn main() -> Result<()> {
     let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut images = images::Images::new(picker, image_tx);
     images.tdlib_keeps_files_in(std::sync::Arc::clone(&tdlib_dirs));
+    // And with half the pixels, which the terminal scales up.
+    images.send_fewer_pixels(over_ssh);
     // Measured against the answer, to tell later when cells change size.
     images.measured(images::measure_cells());
     let (clipboard_tx, clipboard_rx) = tokio::sync::mpsc::unbounded_channel();

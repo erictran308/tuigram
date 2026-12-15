@@ -326,6 +326,7 @@ fn encode(
     size: Size,
     kitty: Option<(u32, Dropped)>,
     compress: bool,
+    fewer_pixels: bool,
 ) -> Result<Encoded> {
     let Some((id, dropped)) = kitty else {
         let image = SlicedProtocol::new_with_resize(picker, image, size, RESIZE)?;
@@ -335,9 +336,15 @@ fn encode(
     // always resizes.
     let font = picker.font_size();
     let size = RESIZE.size_for(&image, font, size);
-    let image = RESIZE.resize(&image, font, size, None);
+    // Kitty is told the cells to fill (`c`, `r`), so fewer pixels still fill them.
+    let cell = match fewer_pixels {
+        true => FontSize::new((font.width / 2).max(1), (font.height / 2).max(1)),
+        false => font,
+    };
+    let image = RESIZE.resize(&image, cell, size, None);
     let bytes = image.width() as usize * image.height() as usize * 4;
-    let image = Kitty::new(image, size, id, picker.tmux_detected(), compress)?;
+    // Shared memory isn't asked about: it needs the terminal on this computer.
+    let image = Kitty::new(image, size, id, picker.tmux_detected(), compress, false)?;
     Ok(Encoded {
         image: SlicedProtocol::Kitty(image),
         kitty: Some(KittyImage { id, bytes, dropped }),
@@ -608,6 +615,10 @@ pub struct Images {
     /// Off for good once one of another kind takes the pane over, which
     /// nobody asked. Kept apart from the picker, made again when cells change.
     compress: bool,
+    /// Kitty images are made with half the pixels a cell has across and
+    /// down, which the terminal scales up to fill their cells: over SSH,
+    /// where every pixel crosses the connection.
+    fewer_pixels: bool,
     /// The cell size the terminal answered at startup.
     queried: FontSize,
     /// What its window measured its cells as then: see [`Images::measured`].
@@ -672,6 +683,7 @@ impl Images {
             compress: picker
                 .capabilities()
                 .contains(&Capability::KittyCompression),
+            fewer_pixels: false,
             picker,
             tx,
             ready: HashMap::new(),
@@ -1168,6 +1180,13 @@ impl Images {
         true
     }
 
+    /// Over SSH: kitty images get half the pixels (see `fewer_pixels`). Only
+    /// kitty's protocol scales an image to its cells; sixel and iTerm2 draw
+    /// the pixels they get, so they keep them all.
+    pub fn send_fewer_pixels(&mut self, on: bool) {
+        self.fewer_pixels = on;
+    }
+
     /// A terminal that wasn't asked whether it inflates kitty images sent
     /// compressed may see them: none are from now on.
     pub fn stop_compressing(&mut self) {
@@ -1432,7 +1451,7 @@ impl Images {
         self.building
             .insert((generation, key), std::time::Instant::now());
         let picker = self.picker.clone();
-        let compress = self.compress;
+        let (compress, fewer_pixels) = (self.compress, self.fewer_pixels);
         let tx = self.tx.clone();
         let kitty = self.next_kitty();
         tokio::task::spawn_blocking(move || {
@@ -1440,7 +1459,7 @@ impl Images {
                 decode().and_then(|image| {
                     let pixels = (image.width(), image.height());
                     let size = Size::new(key.cols, key.rows);
-                    let image = encode(&picker, image, size, kitty, compress)
+                    let image = encode(&picker, image, size, kitty, compress, fewer_pixels)
                         .map_err(|e| e.context(AtThisSize))?;
                     Ok((image, pixels))
                 })
@@ -1467,7 +1486,15 @@ impl Images {
     pub fn insert_ready(&mut self, key: Key, image: image::DynamicImage) {
         let size = Size::new(key.cols, key.rows);
         let kitty = self.next_kitty();
-        let image = encode(&self.picker, image, size, kitty, self.compress).unwrap();
+        let image = encode(
+            &self.picker,
+            image,
+            size,
+            kitty,
+            self.compress,
+            self.fewer_pixels,
+        )
+        .unwrap();
         if key.avatar {
             self.add_avatar(key, image);
         } else {
@@ -1705,7 +1732,7 @@ mod tests {
         // It finishes after all: it builds, so it may be built again.
         let image = DynamicImage::new_rgba8(8, 8);
         let size = Size::new(key(0).cols, key(0).rows);
-        let encoded = encode(&images.picker, image, size, None, false).unwrap();
+        let encoded = encode(&images.picker, image, size, None, false, false).unwrap();
         images.on_built(ImageEvent {
             generation: 0,
             key: key(0),
@@ -1823,7 +1850,7 @@ mod tests {
 
         // One made compressed before is dropped once done.
         let kitty = images.next_kitty();
-        let late = encode(&images.picker, photo(), Size::new(4, 2), kitty, true).unwrap();
+        let late = encode(&images.picker, photo(), Size::new(4, 2), kitty, true, false).unwrap();
         let generation = images.generation;
         images.stop_compressing();
         images.on_built(ImageEvent {
@@ -1835,6 +1862,30 @@ mod tests {
         assert!(!sent(&mut images, 4).contains("o=z"), "uncompressed");
         assert!(images.terminal_changed());
         assert!(!sent(&mut images, 5).contains("o=z"), "for good");
+    }
+
+    #[test]
+    fn over_ssh_kitty_gets_half_the_pixels_for_the_same_cells() {
+        let mut images = kitty();
+        let sent = |images: &mut Images, id| {
+            images.insert_ready(key(id), photo());
+            images.pending_transmits().concat()
+        };
+        // Every picture names its cells, so the terminal fills them whatever
+        // its pixels.
+        let full = sent(&mut images, 1);
+        assert!(
+            full.contains("s=40,v=40,") && full.contains("c=4,r=2"),
+            "{full:.80}"
+        );
+
+        images.send_fewer_pixels(true);
+        let half = sent(&mut images, 2);
+        assert!(
+            half.contains("s=20,v=20,") && half.contains("c=4,r=2"),
+            "{half:.80}"
+        );
+        assert!(half.len() < full.len() / 2, "a quarter of the pixels");
     }
 
     /// 4 × 2 cells of 10 × 20 px.
@@ -2203,7 +2254,7 @@ mod tests {
         }
         // Shown at last, then gone from disk: from the start again.
         images.on_downloaded(3, Some("/nowhere/3.jpg".into()));
-        let image = encode(&images.picker, photo(), Size::new(4, 2), None, false).unwrap();
+        let image = encode(&images.picker, photo(), Size::new(4, 2), None, false, false).unwrap();
         images.on_built(ImageEvent {
             generation: 0,
             key: key(3),
