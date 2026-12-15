@@ -55,6 +55,20 @@ pub enum TgEvent {
         page: Page,
         messages: Option<Vec<types::Message>>,
     },
+    /// Where a channel post's comments are: the discussion group's chat and
+    /// the thread's id there, or why Telegram has none.
+    CommentThread {
+        chat_id: i64,
+        message_id: i64,
+        thread: Result<(i64, i64), String>,
+    },
+    /// A page of a comment thread; `None` if TDLib couldn't give it.
+    ThreadHistory {
+        chat_id: i64,
+        thread_id: i64,
+        page: Page,
+        messages: Option<Vec<types::Message>>,
+    },
     /// A page of message search results. `Err` is why the request failed.
     Found {
         chat_id: i64,
@@ -1382,6 +1396,80 @@ impl Tg {
             forum_topic(topic),
             reply_to,
             options,
+            content,
+            self.client_id,
+        ));
+    }
+
+    /// Asks where channel post `message_id`'s comments are: they're a
+    /// thread in the channel's discussion group.
+    pub fn comment_thread(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let thread = functions::get_message_thread(chat_id, message_id, client_id)
+                .await
+                .map(|enums::MessageThreadInfo::MessageThreadInfo(t)| {
+                    (t.chat_id, t.message_thread_id)
+                })
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::CommentThread {
+                chat_id,
+                message_id,
+                thread,
+            });
+        });
+    }
+
+    /// A page of comment thread `thread_id` in discussion group `chat_id`.
+    pub fn thread_history(&self, chat_id: i64, thread_id: i64, page: Page, limit: i32) {
+        let (from, offset) = match page {
+            Page::Latest => (0, 0),
+            Page::Older(id) => (id, 0),
+            Page::Newer(id) => (id, 1 - limit),
+            Page::Around(id) => (id, -limit / 2),
+        };
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let messages = match functions::get_message_thread_history(
+                chat_id, thread_id, from, offset, limit, client_id,
+            )
+            .await
+            {
+                Ok(enums::Messages::Messages(page)) => {
+                    Some(page.messages.into_iter().flatten().collect())
+                }
+                Err(e) => {
+                    let _ = tx.send(TgEvent::Error(e.message));
+                    None
+                }
+            };
+            let _ = tx.send(TgEvent::ThreadHistory {
+                chat_id,
+                thread_id,
+                page,
+                messages,
+            });
+        });
+    }
+
+    /// Sends a comment into thread `thread_id` of discussion group
+    /// `chat_id`, its Markdown made formatting as a message's is.
+    pub fn send_comment(&self, chat_id: i64, thread_id: i64, text: String) {
+        let content = enums::InputMessageContent::InputMessageText(types::InputMessageText {
+            text: markdown(text),
+            link_preview_options: None,
+            clear_draft: false,
+        });
+        let topic = enums::MessageTopic::Thread(types::MessageTopicThread {
+            message_thread_id: thread_id,
+        });
+        self.spawn(functions::send_message(
+            chat_id,
+            Some(topic),
+            None,
+            None,
             content,
             self.client_id,
         ));

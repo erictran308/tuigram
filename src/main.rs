@@ -4,6 +4,7 @@ mod buttons;
 mod chats;
 mod chime;
 mod clipboard;
+mod comments;
 mod complete;
 mod config;
 mod demo;

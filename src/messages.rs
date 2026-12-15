@@ -336,6 +336,9 @@ pub struct Msg {
     pub album: i64,
     /// Reactions people added, most added first.
     pub reactions: Vec<Reaction>,
+    /// How many comments a channel post has, `c` lists them; `None` where
+    /// it takes none.
+    pub comments: Option<i32>,
     /// A bot's buttons, which Enter lists to press.
     pub keyboard: Option<Keyboard>,
     /// The bot whose inline results it was sent through, else 0: the buttons
@@ -1304,6 +1307,13 @@ impl From<&MessageSender> for Sender {
     }
 }
 
+/// How many comments a channel post has, if its channel takes them: it has
+/// a discussion group, which TDLib says by giving the post `reply_info`.
+fn comments(channel_post: bool, info: Option<&types::MessageInteractionInfo>) -> Option<i32> {
+    let replies = info?.reply_info.as_ref()?;
+    channel_post.then_some(replies.reply_count)
+}
+
 impl From<Message> for Msg {
     fn from(message: Message) -> Self {
         let destruct = Destruct::of(&message, SystemTime::now());
@@ -1348,6 +1358,7 @@ impl From<Message> for Msg {
             edited: message.edit_date != 0,
             album: message.media_album_id,
             reactions: reactions::from_info(message.interaction_info.as_ref()),
+            comments: comments(message.is_channel_post, message.interaction_info.as_ref()),
             keyboard: Keyboard::of(message.reply_markup.as_ref()),
             via_bot: message.via_bot_user_id,
             game: body.game,
@@ -1720,6 +1731,7 @@ impl OpenChat {
     pub fn set_reactions(&mut self, message_id: i64, info: Option<&types::MessageInteractionInfo>) {
         if let Some(msg) = self.messages.get_mut(&message_id) {
             msg.reactions = reactions::from_info(info);
+            msg.comments = comments(msg.comments.is_some(), info).or(msg.comments);
         }
     }
 
@@ -3264,6 +3276,7 @@ pub(crate) mod tests {
                     edited: false,
                     album: 0,
                     reactions: Vec::new(),
+                    comments: None,
                     keyboard: None,
                     via_bot: 0,
                     game: None,

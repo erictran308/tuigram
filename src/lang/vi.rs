@@ -927,6 +927,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Gửi lại tin nhắn chưa gửi được, hiện nội dung ẩn, xem ảnh chỉ hiện khi mở, phát hoặc tạm dừng tin nhắn thoại, bỏ phiếu trong bình chọn, liệt kê các nút của bot, hiện ảnh, hoặc mở tệp hay liên kết"
         }
         "Copy the text, a link, or the photo or file" => "Sao chép văn bản, liên kết, ảnh hoặc tệp",
+        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes" => "Xem bình luận của bài đăng kênh (💬 cạnh giờ): `j`/`k` di chuyển, `i` viết, `y` sao chép, `Esc` đóng",
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
         "Show the text to select part of it and copy that" => {
             "Hiện văn bản để chọn một phần và sao chép"
@@ -1367,6 +1368,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` điền tiếp · `Enter` đính kèm · `Esc` hủy "
         }
         " PROXY " => " PROXY ",
+        "  `Enter` send it · `Esc` cancel " => "  `Enter` gửi · `Esc` hủy ",
+        " COMMENT " => " BÌNH LUẬN ",
+        "No comments: " => "Không có bình luận: ",
+        "Only channel posts that take comments have them" => "Chỉ bài đăng của kênh có bật bình luận mới có bình luận",
         " SCHEDULE " => " HẸN GIỜ ",
         "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
             "  HH:MM, YYYY-MM-DD HH:MM hoặc +N phút · `Enter` hẹn giờ · `Esc` hủy "

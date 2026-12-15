@@ -179,6 +179,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `Tab` | While writing: stickers. `h/j/k/l` pick one, `H` / `L` switch between Recent, Favorites and your sets, `/` finds stickers by emoji or word, `Enter` sends |
 | `V` | Record a voice message: the status bar counts up while it records, `V` again stops, then `y` sends it (`n` or `Esc` drops it); `Esc` while recording cancels |
 | `y` | Copy the selected message: its text, a link, or the photo or file |
+| `c` | Show a channel post's comments, over the chat: a post that takes them shows 💬 and their count by its time. `j` / `k` move, `i` writes a comment, `y` copies one, `Esc` closes. Reading them doesn't mark them as read |
 | `v` | Copy part of the selected message's text: it shows in a popup, where `h/j/k/l`, `w/b/e`, `0/$` and `g/G` move as in vim, `v` starts selecting and `y` copies what's selected. `Esc` stops selecting, then closes |
 | `r` | Reply to the selected message (`Esc` twice cancels the reply) |
 | `f` | Forward the selected message, or its whole album: type part of a chat's name, `Enter` sends it there |

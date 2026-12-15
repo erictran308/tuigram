@@ -132,6 +132,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Copy the text, a link, or the photo or file"),
             ),
             ("O", lang::key("Show the file in the file manager")),
+            ("c", lang::key("Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes")),
             (
                 "v",
                 lang::key("Show the text to select part of it and copy that"),

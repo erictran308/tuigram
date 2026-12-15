@@ -59,6 +59,7 @@ const CHIP_GAP: usize = 1;
 const REPLY_BUTTONS: &str = "⌨ ";
 /// Before the time of a pinned message, and the bar of pinned messages.
 const PIN: &str = "📌";
+const COMMENTS: &str = "💬";
 
 /// Resolves message senders to display names.
 pub struct Names<'a> {
@@ -861,6 +862,12 @@ fn measure<'a>(
                 };
                 if pinned {
                     meta = format!("{PIN} {meta}");
+                }
+                // A channel post that takes comments: `c` lists them.
+                match msg.comments {
+                    Some(0) => meta = format!("{COMMENTS} {meta}"),
+                    Some(n) => meta = format!("{COMMENTS} {n} {meta}"),
+                    None => {}
                 }
                 // How long it lasts, or has left.
                 if let Some(destruct) = msg.destruct {
@@ -2260,6 +2267,7 @@ mod tests {
             edited: false,
             album: 0,
             reactions: Vec::new(),
+            comments: None,
             keyboard: None,
             via_bot: 0,
             game: None,
@@ -3975,6 +3983,29 @@ mod tests {
         assert_eq!(buf[(bracket, y)].fg, colors.other_meta, "faded brackets");
         assert_eq!(buf[(small, y)].fg, colors.fg);
         assert_eq!(buf[(small, y)].bg, colors.other_bubble, "on the bubble");
+    }
+
+    #[test]
+    fn a_channel_post_counts_its_comments_by_its_time() {
+        let mut open = sample();
+        let row = |open: &mut OpenChat| {
+            let rows = render(open, false);
+            rows.iter()
+                .rfind(|r| r.contains("hi there"))
+                .cloned()
+                .unwrap()
+        };
+        assert!(
+            !row(&mut open).contains('💬'),
+            "none where there are no comments"
+        );
+        open.messages.get_mut(&1).unwrap().comments = Some(12);
+        let shown = row(&mut open);
+        // A wide character's second cell is blank.
+        assert!(shown.contains("💬  12 "), "{shown}");
+        open.messages.get_mut(&1).unwrap().comments = Some(0);
+        let shown = row(&mut open);
+        assert!(shown.contains('💬') && !shown.contains(" 0 "), "{shown}");
     }
 
     #[test]
