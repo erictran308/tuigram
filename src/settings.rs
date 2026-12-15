@@ -52,6 +52,9 @@ pub struct Settings {
     pub block_gaps: bool,
     /// A blank row between chats in the chat list.
     pub chat_gaps: bool,
+    /// Unread chats are listed first, after the pinned ones. Off, the list
+    /// is in Telegram's order, as in its apps: a chat read keeps its place.
+    pub unread_first: bool,
     /// Which side of the window the chat list is on.
     pub chat_list_side: Side,
     /// The interface's language: "en", "ru" or "vi" (`crate::lang::Lang`).
@@ -94,6 +97,7 @@ impl Default for Settings {
             wrap_composer: true,
             block_gaps: true,
             chat_gaps: true,
+            unread_first: false,
             chat_list_side: Side::Left,
             language: "en".into(),
             video_note_size: VideoNoteSize::Small,
@@ -243,6 +247,7 @@ mod tests {
             wrap_composer: false,
             block_gaps: false,
             chat_gaps: false,
+            unread_first: true,
             chat_list_side: Side::Right,
             chat_list_width: 40,
             topics_width: 26,
@@ -253,7 +258,7 @@ mod tests {
         settings.save(&file).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap().trim(),
-            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
+            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nunread_first = true\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
         );
         assert_eq!(Settings::load(&file).unwrap(), settings);
 
