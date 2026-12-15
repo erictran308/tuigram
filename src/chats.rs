@@ -1160,51 +1160,55 @@ fn preview(message: &Message) -> String {
 pub fn snippet(message: &Message) -> String {
     let text = match Service::of(&message.content) {
         Some(service) => format!("[{}]", service.label(Sender::from(&message.sender_id))),
-        None => text::clean(&content_text(&message.content)),
+        None => text::clean(&content_text(&message.content, message.is_outgoing)),
     };
     // Only the start fits in a list row, and it's drawn every frame.
     text::first_chars(&text, PREVIEW_CHARS).replace(['\n', '\t'], " ")
 }
 
-/// Plain-text rendering of a message body; media becomes a `[Label]`.
-/// Spoilers are blotted out, as in Telegram's chat list.
-pub fn content_text(content: &MessageContent) -> String {
-    labeled_text(content, without_spoilers)
+/// Plain-text rendering of a message body, `outgoing` if you sent it; media
+/// becomes a `[Label]`. Spoilers are blotted out, as in Telegram's chat list.
+pub fn content_text(content: &MessageContent, outgoing: bool) -> String {
+    labeled_text(content, outgoing, without_spoilers)
 }
 
 /// [`content_text`] with spoilers as they were sent, for the message's own
 /// bubble, which hides them itself.
-pub fn content_text_as_sent(content: &MessageContent) -> String {
-    labeled_text(content, |text| text.text.clone())
+pub fn content_text_as_sent(content: &MessageContent, outgoing: bool) -> String {
+    labeled_text(content, outgoing, |text| text.text.clone())
 }
 
-fn labeled_text(content: &MessageContent, text: impl Fn(&FormattedText) -> String) -> String {
-    let labeled = |label: &str, caption: &FormattedText| {
-        let caption = text(caption);
-        if caption.is_empty() {
+fn labeled_text(
+    content: &MessageContent,
+    outgoing: bool,
+    text: impl Fn(&FormattedText) -> String,
+) -> String {
+    let labeled = |label: &str, words: &str| {
+        if words.is_empty() {
             format!("[{label}]")
         } else {
-            format!("[{label}] {caption}")
+            format!("[{label}] {words}")
         }
     };
+    let words = caption(content).map(&text).unwrap_or_default();
     match content {
-        MessageContent::MessageText(m) => text(&m.text),
-        MessageContent::MessagePhoto(m) => labeled(lang::t("Photo"), &m.caption),
-        MessageContent::MessageVideo(m) => labeled(lang::t("Video"), &m.caption),
-        MessageContent::MessageAnimation(m) => labeled("GIF", &m.caption),
+        MessageContent::MessageText(_) => words,
+        MessageContent::MessagePhoto(_) => labeled(lang::t("Photo"), &words),
+        MessageContent::MessageVideo(_) => labeled(lang::t("Video"), &words),
+        MessageContent::MessageAnimation(_) => labeled("GIF", &words),
         MessageContent::MessageDocument(m) => labeled(
             &format!("{}: {}", lang::t("File"), m.document.file_name),
-            &m.caption,
+            &words,
         ),
-        MessageContent::MessageAudio(m) => labeled(lang::t("Audio"), &m.caption),
-        MessageContent::MessageVoiceNote(m) => labeled(lang::t("Voice message"), &m.caption),
+        MessageContent::MessageAudio(_) => labeled(lang::t("Audio"), &words),
+        MessageContent::MessageVoiceNote(_) => labeled(lang::t("Voice message"), &words),
         MessageContent::MessageVideoNote(_) => {
             format!("[{}]", lang::t("Video message"))
         }
         MessageContent::MessageSticker(m) => {
             format!("[{} {}]", lang::t("Sticker"), m.sticker.emoji)
         }
-        MessageContent::MessagePoll(m) => labeled(lang::t("Poll"), &m.poll.question),
+        MessageContent::MessagePoll(m) => labeled(lang::t("Poll"), &text(&m.poll.question)),
         MessageContent::MessageGame(m) => format!("[{}] {}", lang::t("Game"), m.game.title),
         MessageContent::MessageLocation(_) => format!("[{}]", lang::t("Location")),
         MessageContent::MessageContact(_) => format!("[{}]", lang::t("Contact")),
@@ -1220,13 +1224,242 @@ fn labeled_text(content: &MessageContent, text: impl Fn(&FormattedText) -> Strin
         MessageContent::MessageExpiredVoiceNote => {
             format!("[{}]", lang::t("Voice message expired"))
         }
+        // An emoji sent on its own.
+        MessageContent::MessageAnimatedEmoji(m) => m.emoji.clone(),
+        MessageContent::MessageDice(m) => dice(&m.emoji, m.value),
+        MessageContent::MessageStakeDice(m) => dice("🎲", m.value),
+        MessageContent::MessageCall(m) => call_text(m, outgoing),
+        MessageContent::MessageGroupCall(_) => format!("[{}]", lang::t("Group call")),
+        MessageContent::MessageStory(_) => format!("[{}]", lang::t("Story")),
+        MessageContent::MessageVenue(m) => labeled(lang::t("Location"), &m.venue.title),
+        MessageContent::MessageInvoice(m) => labeled(lang::t("Invoice"), &m.product_info.title),
+        MessageContent::MessagePaidMedia(_) => labeled(lang::t("Paid media"), &words),
+        MessageContent::MessageChecklist(_) => labeled(lang::t("Checklist"), &words),
+        MessageContent::MessageChecklistTasksAdded(_)
+        | MessageContent::MessageChecklistTasksDone(_) => {
+            format!("[{}]", lang::t("Checklist"))
+        }
+        MessageContent::MessageGift(_)
+        | MessageContent::MessageGiftedPremium(_)
+        | MessageContent::MessageGiftedStars(_)
+        | MessageContent::MessageGiftedTon(_)
+        | MessageContent::MessagePremiumGiftCode(_)
+        | MessageContent::MessageUpgradedGift(_)
+        | MessageContent::MessageRefundedUpgradedGift(_)
+        | MessageContent::MessageUpgradedGiftPurchaseOffer(_)
+        | MessageContent::MessageUpgradedGiftPurchaseOfferRejected(_) => {
+            format!("[{}]", lang::t("Gift"))
+        }
+        MessageContent::MessageGiveaway(_)
+        | MessageContent::MessageGiveawayCreated(_)
+        | MessageContent::MessageGiveawayCompleted(_)
+        | MessageContent::MessageGiveawayWinners(_)
+        | MessageContent::MessageGiveawayPrizeStars(_) => format!("[{}]", lang::t("Giveaway")),
+        MessageContent::MessagePaymentSuccessful(_)
+        | MessageContent::MessagePaymentSuccessfulBot(_)
+        | MessageContent::MessagePaymentRefunded(_)
+        | MessageContent::MessagePaidMessagesRefunded(_) => {
+            format!("[{}]", lang::t("Payment"))
+        }
+        // Newer than TDLib: Telegram's own apps may show it.
+        MessageContent::MessageUnsupported => format!("[{}]", lang::t("Unsupported message")),
         _ => format!("[{}]", lang::t("Message")),
+    }
+}
+
+/// What the sender wrote in a message, with its formatting: the text, a
+/// caption or a checklist's title, shown last in its bubble, which formats
+/// it, and what `e` edits.
+pub fn caption(content: &MessageContent) -> Option<&FormattedText> {
+    use MessageContent as C;
+    match content {
+        C::MessageText(m) => Some(&m.text),
+        C::MessagePhoto(m) => Some(&m.caption),
+        C::MessageVideo(m) => Some(&m.caption),
+        C::MessageAnimation(m) => Some(&m.caption),
+        C::MessageDocument(m) => Some(&m.caption),
+        C::MessageAudio(m) => Some(&m.caption),
+        C::MessageVoiceNote(m) => Some(&m.caption),
+        C::MessagePaidMedia(m) => Some(&m.caption),
+        C::MessageChecklist(m) => Some(&m.list.title),
+        _ => None,
+    }
+}
+
+/// A die's emoji, with what it rolled once that's known (0 until then).
+/// Other games' values are codes for how they landed, not scores.
+fn dice(emoji: &str, value: i32) -> String {
+    match value {
+        0 => emoji.to_string(),
+        value if emoji == "🎲" => format!("{emoji} {value}"),
+        _ => emoji.to_string(),
+    }
+}
+
+/// A call, as Telegram's apps name it: one you got missed or declined, one
+/// you made cancelled, else how long it lasted.
+fn call_text(call: &types::MessageCall, outgoing: bool) -> String {
+    use tdlib_rs::enums::CallDiscardReason as Why;
+    let kind = match (outgoing, &call.discard_reason, call.is_video) {
+        (true, Why::Missed, false) => lang::t("Cancelled call"),
+        (true, Why::Missed, true) => lang::t("Cancelled video call"),
+        (false, Why::Missed, false) => lang::t("Missed call"),
+        (false, Why::Missed, true) => lang::t("Missed video call"),
+        (false, Why::Declined, false) => lang::t("Declined call"),
+        (false, Why::Declined, true) => lang::t("Declined video call"),
+        (_, _, false) => lang::t("Call"),
+        (_, _, true) => lang::t("Video call"),
+    };
+    match call.duration {
+        0 => format!("[{kind}]"),
+        secs => format!("[{kind}] {}", crate::messages::duration(secs)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_say_what_they_hold_rather_than_just_message() {
+        use tdlib_rs::enums::CallDiscardReason;
+        let call = |is_video, discard_reason, duration| {
+            MessageContent::MessageCall(types::MessageCall {
+                is_video,
+                discard_reason,
+                duration,
+            })
+        };
+        let words = |text: &str| FormattedText {
+            text: text.into(),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                MessageContent::MessageAnimatedEmoji(types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker: None,
+                        sticker_width: 0,
+                        sticker_height: 0,
+                        fitzpatrick_type: 0,
+                        sound: None,
+                    },
+                    emoji: "👍".into(),
+                }),
+                "👍",
+            ),
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🎲".into(),
+                    value: 4,
+                    ..Default::default()
+                }),
+                "🎲 4",
+            ),
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🎯".into(),
+                    value: 0,
+                    ..Default::default()
+                }),
+                "🎯",
+            ),
+            // Only a die's value is a score: others' are codes for how they
+            // landed, 🎰's 1 to 64 for its reels.
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🎰".into(),
+                    value: 43,
+                    ..Default::default()
+                }),
+                "🎰",
+            ),
+            (
+                MessageContent::MessageDice(types::MessageDice {
+                    emoji: "🏀".into(),
+                    value: 2,
+                    ..Default::default()
+                }),
+                "🏀",
+            ),
+            (
+                MessageContent::MessageStakeDice(types::MessageStakeDice {
+                    value: 5,
+                    ..Default::default()
+                }),
+                "🎲 5",
+            ),
+            (
+                MessageContent::MessageStakeDice(types::MessageStakeDice {
+                    value: 0,
+                    prize_toncoin_amount: -1,
+                    ..Default::default()
+                }),
+                "🎲",
+            ),
+            (call(false, CallDiscardReason::Missed, 0), "[Missed call]"),
+            (
+                call(true, CallDiscardReason::Declined, 0),
+                "[Declined video call]",
+            ),
+            (call(false, CallDiscardReason::HungUp, 151), "[Call] 2:31"),
+            (
+                MessageContent::MessageStory(types::MessageStory::default()),
+                "[Story]",
+            ),
+            (
+                MessageContent::MessageVenue(types::MessageVenue {
+                    venue: types::Venue {
+                        title: "Cafe Giang".into(),
+                        ..Default::default()
+                    },
+                }),
+                "[Location] Cafe Giang",
+            ),
+            (
+                MessageContent::MessageChecklist(types::MessageChecklist {
+                    list: types::Checklist {
+                        title: words("Trip"),
+                        ..Default::default()
+                    },
+                }),
+                "[Checklist] Trip",
+            ),
+            (
+                MessageContent::MessagePaidMedia(types::MessagePaidMedia {
+                    caption: words("preview"),
+                    ..Default::default()
+                }),
+                "[Paid media] preview",
+            ),
+            (MessageContent::MessageUnsupported, "[Unsupported message]"),
+        ];
+        for (content, shown) in cases {
+            assert_eq!(content_text(&content, false), shown);
+        }
+        // Missed is also a call its caller gave up on: on yours, Telegram's
+        // apps say you cancelled it.
+        let yours = |call| content_text(&call, true);
+        assert_eq!(
+            yours(call(false, CallDiscardReason::Missed, 0)),
+            "[Cancelled call]"
+        );
+        assert_eq!(
+            yours(call(true, CallDiscardReason::Missed, 0)),
+            "[Cancelled video call]"
+        );
+        assert_eq!(
+            yours(call(false, CallDiscardReason::HungUp, 151)),
+            "[Call] 2:31"
+        );
+        // Declined by whoever you called: only a call you got is yours to
+        // decline.
+        assert_eq!(yours(call(false, CallDiscardReason::Declined, 0)), "[Call]");
+        assert_eq!(
+            yours(call(true, CallDiscardReason::Declined, 0)),
+            "[Video call]"
+        );
+    }
 
     /// Chats with the given (id, order, unread), as TDLib would report them.
     fn chats(list: &[(i64, i64, i32)]) -> Chats {
@@ -1265,9 +1498,9 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(content_text(&photo), "[Фото] закат");
+        assert_eq!(content_text(&photo, false), "[Фото] закат");
         assert_eq!(
-            content_text(&MessageContent::MessageExpiredVoiceNote),
+            content_text(&MessageContent::MessageExpiredVoiceNote, false),
             "[Срок действия голосового сообщения истёк]"
         );
         list.set_my_id(1);
@@ -1295,9 +1528,9 @@ mod tests {
             },
             ..Default::default()
         });
-        assert_eq!(content_text(&photo), "[Ảnh] hoàng hôn");
+        assert_eq!(content_text(&photo, false), "[Ảnh] hoàng hôn");
         assert_eq!(
-            content_text(&MessageContent::MessageExpiredVoiceNote),
+            content_text(&MessageContent::MessageExpiredVoiceNote, false),
             "[Tin nhắn thoại đã hết hạn]"
         );
         list.set_my_id(1);

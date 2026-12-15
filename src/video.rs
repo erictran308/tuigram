@@ -2058,7 +2058,7 @@ mod tests {
             width: 512,
             height: 512,
             thumbnail: None,
-            sticker: true,
+            look: crate::messages::Look::Sticker,
         });
         msg.video_sticker = Some(9);
         let inline = Inline::of_sticker(1, 1, &msg, tx, false).unwrap();

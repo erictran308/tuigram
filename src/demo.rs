@@ -26,8 +26,8 @@ use crate::chats::{Chat, ChatPhoto, Chats, List, Peer, Presence};
 use crate::clipboard::Clipboard;
 use crate::images::{self, Images};
 use crate::messages::{
-    Card, Editable, Format, Link, Msg, OpenChat, Origin, Preview, Replied, ReplyTo, SendState,
-    Sender, Styled,
+    Card, Editable, Format, Link, Look, Msg, OpenChat, Origin, Preview, Replied, ReplyTo,
+    SendState, Sender, Styled,
 };
 use crate::pins::Pinned;
 use crate::poll::{Answer, Poll};
@@ -742,7 +742,7 @@ fn hike() -> OpenChat {
             width: SUNRISE_SIZE.0,
             height: SUNRISE_SIZE.1,
             thumbnail: None,
-            sticker: false,
+            look: Look::Photo,
         }),
         reactions: reactions(&[("❤", 3, true), ("😍", 1, false)]),
         ..msg(PRIYA, at(3, 7, 48), "Sunrise at the trailhead last year")
@@ -806,7 +806,7 @@ fn tokyo() -> OpenChat {
                 width: 320,
                 height: 320,
                 thumbnail: None,
-                sticker: false,
+                look: Look::Photo,
             }),
         }),
         reactions: reactions(&[("😍", 3, true)]),
