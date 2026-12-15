@@ -1061,6 +1061,8 @@ pub struct App {
     proxy_changes: BTreeMap<u64, ProxyChange>,
     /// First `g` of `gg` was pressed.
     pending_g: bool,
+    /// The message whose link `Y` asked for, by chat and id, until it comes.
+    linking: Option<(i64, i64)>,
     /// Set once quitting started; we exit at this time even if TDLib never answers.
     pub quit_deadline: Option<Instant>,
     /// The terminal window has focus. Terminals that don't report focus
@@ -1221,6 +1223,7 @@ impl App {
                 .then(|| lang::t("./.env is ignored: only development builds read it").into()),
             connection: None,
             pending_g: false,
+            linking: None,
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1810,6 +1813,11 @@ impl App {
                 message_id,
                 available,
             } => self.on_available_reactions(chat_id, message_id, available),
+            TgEvent::MessageLink {
+                chat_id,
+                message_id,
+                link,
+            } => self.on_message_link(chat_id, message_id, link),
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -3232,6 +3240,7 @@ impl App {
             (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
+            (Focus::Messages, KeyCode::Char('Y')) => self.copy_message_link(),
             (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
@@ -5532,6 +5541,8 @@ impl App {
         self.recording = None;
         // A web app on its way opens only where its button is.
         self.opening_web_app = None;
+        // A link coming after the chat was left would replace what was copied since.
+        self.linking = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -7997,6 +8008,47 @@ impl App {
         }
     }
 
+    /// `Y`: asks Telegram for a link to the message under the cursor, to
+    /// copy once it comes. A public chat's opens in any browser; others'
+    /// open in Telegram's apps, for people in the chat.
+    fn copy_message_link(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(id) = open.cursor_id() else {
+            return;
+        };
+        if self.chats.is_secret(open.chat_id) {
+            self.status = Some(lang::t("Messages in secret chats have no links").into());
+            return;
+        }
+        let unsent = match open.messages.get(&id).map(|m| &m.state) {
+            Some(SendState::Pending) => Some(lang::t("Wait until it's sent")),
+            Some(SendState::Failed { .. }) => Some(lang::t("This message wasn't sent")),
+            _ => None,
+        };
+        if let Some(why) = unsent {
+            self.status = Some(why.into());
+            return;
+        }
+        self.linking = Some((open.chat_id, id));
+        self.tg.message_link(open.chat_id, id);
+    }
+
+    /// The link `Y` asked for: copied if it's still the one wanted.
+    fn on_message_link(&mut self, chat_id: i64, message_id: i64, link: Result<String, String>) {
+        if self.linking != Some((chat_id, message_id)) {
+            return;
+        }
+        self.linking = None;
+        match link {
+            Ok(link) => self.copy_target(Target::Text(link)),
+            Err(why) => {
+                self.status = Some(format!("{}{why}", lang::t("No link to this message: ")));
+            }
+        }
+    }
+
     /// A message's id changed, as it does once it's sent: what's open about
     /// it stays about it, so an edit or a deletion still closes it.
     fn renumber(&mut self, chat_id: i64, old_id: i64, id: i64) {
@@ -10195,6 +10247,51 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir)
+    }
+
+    #[test]
+    fn shift_y_copies_the_link_to_the_message_under_the_cursor() {
+        let mut app = test_app("message-link");
+        app.focus = Focus::Messages;
+        app.toast = None;
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let id = *open.messages.keys().next().unwrap();
+        open.selected = Some(id);
+        let answer = |message_id, link: &str| TgEvent::MessageLink {
+            chat_id,
+            message_id,
+            link: Ok(link.into()),
+        };
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(answer(id + 1000, "https://t.me/c/1/999"));
+        assert_eq!(copied(&app), None, "another message's link");
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+
+        // Once only, and never after leaving the chat.
+        app.toast = None;
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "a second answer");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.leave_messages();
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "the chat was left");
+
+        // Telegram's refusal is said.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Err("Public message links are available only for messages in supergroups and channel chats".into()),
+        });
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("supergroups"))
+        );
     }
 
     #[test]

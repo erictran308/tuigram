@@ -979,6 +979,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send a message that wasn't sent again, show spoilers, view a photo shown only while open, play or pause a voice message, vote in a poll, list a bot's buttons, show the photo, or open the file or link" => {
             "Отправить неотправленное заново, показать спойлеры, открыть фото «на один раз», играть/пауза голосового, голосовать в опросе, кнопки бота, показать фото, открыть файл или ссылку"
         }
+        "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
+            "Скопировать ссылку на сообщение: она открывает его в приложениях Telegram, даже то, что tuigram не может показать"
+        }
+        "Messages in secret chats have no links" => "У сообщений в секретных чатах нет ссылок",
+        "No link to this message: " => "Нет ссылки на это сообщение: ",
         "Copy the text, a link, or the photo or file" => "Скопировать текст, ссылку, фото или файл",
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
         "Show the text to select part of it and copy that" => {

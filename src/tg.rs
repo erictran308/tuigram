@@ -117,6 +117,12 @@ pub enum TgEvent {
         editable: Option<bool>,
         text: Option<EditText>,
     },
+    /// A link to a message, or why Telegram has none for it.
+    MessageLink {
+        chat_id: i64,
+        message_id: i64,
+        link: Result<String, String>,
+    },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
         chat_id: i64,
@@ -1268,6 +1274,24 @@ impl Tg {
                 message_id,
                 editable,
                 text,
+            });
+        });
+    }
+
+    /// A link to a message: `t.me/<username>/<id>` in a public chat, which
+    /// opens in a browser, else one that opens in Telegram's apps.
+    pub fn message_link(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let link = functions::get_message_link(chat_id, message_id, 0, false, false, client_id)
+                .await
+                .map(|enums::MessageLink::MessageLink(l)| l.link)
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::MessageLink {
+                chat_id,
+                message_id,
+                link,
             });
         });
     }
