@@ -1,5 +1,6 @@
 mod app;
 mod attach;
+mod big_emoji;
 mod buttons;
 mod chats;
 mod chime;
@@ -7,6 +8,7 @@ mod clipboard;
 mod complete;
 mod config;
 mod demo;
+mod dice;
 mod draft;
 mod images;
 mod info;

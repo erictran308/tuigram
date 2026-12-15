@@ -8,7 +8,7 @@ repository = "https://github.com/erictran308/tuigram"
 readme = "README.md"
 keywords = ["telegram", "tui", "terminal", "tdlib", "vim"]
 categories = ["command-line-utilities"]
-exclude = ["CLAUDE.md", ".env.example", ".github", "docs"]
+exclude = ["CLAUDE.md", "THREAT-MODEL.md", ".env.example", ".github", "docs"]
 
 # The command is `tuigram`; the crate name `tuigram` was taken on crates.io.
 [[bin]]
@@ -54,6 +54,8 @@ qrcode = { version = "0.14.1", default-features = false }
 ratatui = "0.30.2"
 ratatui-image = { version = "11.1", default-features = false, features = ["image-defaults", "crossterm"] }
 ratatui-textarea = "0.9.3"
+# Finds the emoji font's picture of a lone emoji, sequences included.
+rustybuzz = "0.20.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tdlib-rs = { version = "1.4.0", features = ["static"] }
@@ -68,6 +70,10 @@ libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 cpal = "0.18.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Maps Apple's emoji font (192 MB) rather than reading it.
+memmap2 = "0.9.12"
 
 [features]
 default = ["download-tdlib"]
