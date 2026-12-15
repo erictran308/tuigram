@@ -646,6 +646,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "The link isn't valid text" => "В ссылке недопустимый текст",
         // reactions.rs
+        " Reactions " => " Реакции ",
+        " `Tab` reaction · `Enter` write to · `Esc` close " => {
+            " `Tab` реакция · `Enter` написать · `Esc` закрыть "
+        }
+        "No reactions on this message" => "На это сообщение нет реакций",
+        "Telegram doesn't show who reacted here" => {
+            "Здесь Telegram не показывает, кто отреагировал"
+        }
         "You post anonymously here, so you can't react" => {
             "Вы пишете здесь анонимно, поэтому не можете ставить реакции"
         }
@@ -1002,6 +1010,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Закреплённые: Enter — перейти, P — открепить"
+        }
+        "List who reacted to the message, a tab per reaction (`Enter` writes to them)" => {
+            "Показать, кто отреагировал на сообщение, по вкладке на реакцию (`Enter` написать им)"
         }
         "Go to the message a reply answers" => "К сообщению, на которое отвечает этот ответ",
         "Go to the first unread message, under the \"Unread messages\" line" => {

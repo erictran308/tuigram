@@ -631,6 +631,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "The link isn't valid text" => "Liên kết không phải văn bản hợp lệ",
         // reactions.rs
+        " Reactions " => " Biểu cảm ",
+        " `Tab` reaction · `Enter` write to · `Esc` close " => {
+            " `Tab` biểu cảm · `Enter` nhắn tin · `Esc` đóng "
+        }
+        "No reactions on this message" => "Tin nhắn này chưa có biểu cảm",
+        "Telegram doesn't show who reacted here" => {
+            "Telegram không cho xem ai đã bày tỏ cảm xúc ở đây"
+        }
         "You post anonymously here, so you can't react" => {
             "Bạn đang đăng ẩn danh ở đây nên không thể thả cảm xúc"
         }
@@ -949,6 +957,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Tin nhắn đã ghim: Enter để đi đến, P để bỏ ghim"
+        }
+        "List who reacted to the message, a tab per reaction (`Enter` writes to them)" => {
+            "Xem ai đã bày tỏ cảm xúc với tin nhắn, mỗi biểu cảm một thẻ (`Enter` nhắn tin cho họ)"
         }
         "Go to the message a reply answers" => "Đến tin nhắn được trả lời",
         "Go to the first unread message, under the \"Unread messages\" line" => {

@@ -984,6 +984,11 @@ pub struct App {
     reveal_tx: Option<UnboundedSender<std::io::Result<()>>>,
     /// `I`: what a chat is, and who's in it.
     pub chat_info: Option<ChatInfo>,
+    /// Who reacted to a message (`gr`).
+    pub who_reacted: Option<crate::who_reacted::WhoReacted>,
+    /// Pages of who reacted asked for, counted so an answer to an earlier
+    /// one, or for another tab, is dropped.
+    who_reacted_asked: u32,
     /// `v`: a message's text, to select part of it and copy that.
     pub text_select: Option<TextSelect>,
     /// `f` to forward a message, or `s` to find a chat to open.
@@ -1221,6 +1226,8 @@ impl App {
                 .then(|| lang::t("./.env is ignored: only development builds read it").into()),
             connection: None,
             pending_g: false,
+            who_reacted: None,
+            who_reacted_asked: 0,
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1810,6 +1817,22 @@ impl App {
                 message_id,
                 available,
             } => self.on_available_reactions(chat_id, message_id, available),
+            TgEvent::AddedReactions {
+                chat_id,
+                message_id,
+                request,
+                page,
+            } => {
+                if let Some(list) = self
+                    .who_reacted
+                    .as_mut()
+                    .filter(|r| (r.chat_id, r.message_id) == (chat_id, message_id))
+                {
+                    list.add_page(request, page);
+                    // A short page leaves the cursor near its end.
+                    self.ask_reacted();
+                }
+            }
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -2803,6 +2826,7 @@ impl App {
             Screen::Main if self.pinned_menu.is_some() => self.on_pinned_key(key),
             Screen::Main if self.timer_menu.is_some() => self.on_timer_key(key),
             Screen::Main if self.chat_info.is_some() => self.on_info_key(key, ctrl),
+            Screen::Main if self.who_reacted.is_some() => self.on_reacted_key(key),
             Screen::Main if self.text_select.is_some() => self.on_select_key(key, ctrl),
             Screen::Main if self.menu.is_some() => self.on_menu_key(key),
             Screen::Main if self.picker.is_some() => self.on_picker_key(key, ctrl),
@@ -3229,6 +3253,7 @@ impl App {
                     open.draft_reply = None;
                 }
             }
+            (Focus::Messages, KeyCode::Char('r')) if pending_g => self.open_reacted(),
             (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
@@ -5494,6 +5519,7 @@ impl App {
         self.video_view = None;
         self.chat_info = None;
         self.text_select = None;
+        self.who_reacted = None;
     }
 
     /// Leaves the chat open, or the forum shown, telling TDLib.
@@ -7230,6 +7256,76 @@ impl App {
             return;
         };
         self.chat_info = None;
+        self.write_to(who);
+    }
+
+    /// `gr`: who reacted to the message under the cursor, where Telegram
+    /// shows it; in an album, the photo `R` would react to.
+    fn open_reacted(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(msg) = open
+            .react_target()
+            .and_then(|id| open.messages.get(&id).map(|m| (id, m)))
+        else {
+            return;
+        };
+        let (id, msg) = msg;
+        if msg.reactions.is_empty() {
+            self.status = Some(lang::t("No reactions on this message").into());
+            return;
+        }
+        if !msg.can_list_reactions {
+            self.status = Some(lang::t("Telegram doesn't show who reacted here").into());
+            return;
+        }
+        self.who_reacted = Some(crate::who_reacted::WhoReacted::new(
+            open.chat_id,
+            id,
+            &msg.reactions,
+        ));
+        self.ask_reacted();
+    }
+
+    /// Asks for the next page of who reacted, when one is wanted.
+    fn ask_reacted(&mut self) {
+        let request = self.who_reacted_asked.wrapping_add(1);
+        if let Some(list) = self.who_reacted.as_mut()
+            && let Some((kind, offset)) = list.page_to_ask(request)
+        {
+            self.who_reacted_asked = request;
+            self.tg
+                .added_reactions(list.chat_id, list.message_id, kind, offset, request);
+        }
+    }
+
+    fn on_reacted_key(&mut self, key: KeyEvent) {
+        let Some(list) = self.who_reacted.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.who_reacted = None,
+            KeyCode::Char('j') | KeyCode::Down => list.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => list.move_cursor(-1),
+            KeyCode::Char('g') | KeyCode::Home => list.move_cursor(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => list.move_cursor(isize::MAX),
+            KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => list.switch(1),
+            KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => list.switch(-1),
+            KeyCode::Enter => {
+                if let Some(who) = list.current().map(|a| a.who) {
+                    self.who_reacted = None;
+                    self.write_to(who);
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.ask_reacted();
+    }
+
+    /// Opens your chat with someone, or a chat itself; nothing is sent.
+    fn write_to(&mut self, who: Sender) {
         match who {
             Sender::User(user_id) => {
                 let name = self
@@ -7864,6 +7960,7 @@ impl App {
             || self.video_view.is_some()
             || self.chat_info.is_some()
             || self.text_select.is_some()
+            || self.who_reacted.is_some()
     }
 
     /// `false` if nothing could be started to open it, which is then said.
@@ -10195,6 +10292,98 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir)
+    }
+
+    #[test]
+    fn g_r_lists_who_reacted_where_telegram_shows_it() {
+        use crate::reactions::{Reaction, ReactionKind};
+        use crate::who_reacted::Added;
+        let mut app = test_app("who-reacted");
+        app.focus = Focus::Messages;
+        let heart = ReactionKind::Emoji("❤️".into());
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let id = *open.messages.keys().next().unwrap();
+        open.selected = Some(id);
+        open.messages.get_mut(&id).unwrap().reactions.clear();
+        let g_r = |app: &mut App| {
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char('r'), KeyModifiers::NONE);
+        };
+        g_r(&mut app);
+        assert!(app.who_reacted.is_none());
+        assert_eq!(
+            app.status.take().as_deref(),
+            Some("No reactions on this message")
+        );
+
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        msg.reactions = vec![Reaction {
+            kind: heart.clone(),
+            count: 2,
+            chosen: false,
+        }];
+        g_r(&mut app);
+        assert!(app.who_reacted.is_none(), "where Telegram doesn't show it");
+        assert!(
+            app.status
+                .take()
+                .is_some_and(|s| s.contains("doesn't show who reacted"))
+        );
+
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&id)
+            .unwrap()
+            .can_list_reactions = true;
+        g_r(&mut app);
+        let asked = app
+            .who_reacted
+            .as_ref()
+            .and_then(|r| r.asking)
+            .expect("the first page");
+        let (user, name) = app
+            .users
+            .iter()
+            .next()
+            .map(|(&id, n)| (id, n.clone()))
+            .unwrap();
+        let page = |request| TgEvent::AddedReactions {
+            chat_id,
+            message_id: id,
+            request,
+            page: Some((
+                vec![Added {
+                    who: Sender::User(user),
+                    kind: heart.clone(),
+                    date: 0,
+                }],
+                String::new(),
+            )),
+        };
+        app.on_tg(page(asked + 7));
+        assert!(
+            app.who_reacted.as_ref().unwrap().rows.is_empty(),
+            "another request's page"
+        );
+        app.on_tg(page(asked));
+        let screen: Vec<String> = grid(&mut app, 120)
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        assert!(screen.iter().any(|r| r.contains(&name)), "{screen:#?}");
+
+        // A tab per reaction asks for its own people.
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let list = app.who_reacted.as_ref().unwrap();
+        assert_eq!(list.tab, 1);
+        assert!(list.asking.is_some_and(|a| a != asked));
+        app.on_tg(page(list.asking.unwrap()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.who_reacted.is_none());
+        assert!(app.finding.is_some(), "their chat is looked up");
     }
 
     #[test]

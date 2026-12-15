@@ -117,6 +117,14 @@ pub enum TgEvent {
         editable: Option<bool>,
         text: Option<EditText>,
     },
+    /// A page of who reacted to a message, for request `request`, and
+    /// where the next starts; `None` if TDLib couldn't give it.
+    AddedReactions {
+        chat_id: i64,
+        message_id: i64,
+        request: u32,
+        page: Option<(Vec<crate::who_reacted::Added>, String)>,
+    },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
         chat_id: i64,
@@ -1385,6 +1393,58 @@ impl Tg {
             content,
             self.client_id,
         ));
+    }
+
+    /// A page of who added reaction `kind` to a message, or any reaction,
+    /// from `offset` (empty for the first).
+    pub fn added_reactions(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        kind: Option<ReactionKind>,
+        offset: String,
+        request: u32,
+    ) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        let reaction = kind.as_ref().and_then(ReactionKind::to_tdlib);
+        self.task(async move {
+            let result = functions::get_message_added_reactions(
+                chat_id,
+                message_id,
+                reaction,
+                offset,
+                crate::who_reacted::PAGE,
+                client_id,
+            )
+            .await;
+            let page = match result {
+                Ok(enums::AddedReactions::AddedReactions(page)) => {
+                    let added = page
+                        .reactions
+                        .iter()
+                        .filter_map(|r| {
+                            Some(crate::who_reacted::Added {
+                                who: Sender::from(&r.sender_id),
+                                kind: crate::reactions::kind_of(&r.r#type)?,
+                                date: r.date,
+                            })
+                        })
+                        .collect();
+                    Some((added, page.next_offset))
+                }
+                Err(e) => {
+                    let _ = tx.send(TgEvent::Error(e.message));
+                    None
+                }
+            };
+            let _ = tx.send(TgEvent::AddedReactions {
+                chat_id,
+                message_id,
+                request,
+                page,
+            });
+        });
     }
 
     /// Sends a sticker, as a reply to message `reply_to` if given.
