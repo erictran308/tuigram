@@ -1323,6 +1323,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "A gap between messages in a row from one person" => {
             "Промежуток между подряд идущими сообщениями одного человека"
         }
+        " [all] " => " [всё] ",
+        " [chat] " => " [чат] ",
+        " [none] " => " [ничего] ",
+        "What they show: the message, only its chat, or nothing" => {
+            "Что в них видно: сообщение, только чат или ничего"
+        }
         " [small] " => " [маленький] ",
         " [medium] " => " [средний] ",
         " [large] " => " [большой] ",

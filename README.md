@@ -229,6 +229,8 @@ They work in Ghostty, kitty, WezTerm, iTerm2, foot and Konsole. Over SSH, tuigra
 
 To turn them off or on, press `?`, go to **Settings**, and press `Space` or `Enter` on **Notifications**; it's saved at once. To pick how they're sent, set `notifications` in `settings.toml` (in [your data folder](#your-data)) to `"bell"`, `"osc9"`, `"osc777"`, `"osc99"` or `"dbus"`; the default `"auto"` picks for your terminal. With `"dbus"` they go to the desktop over D-Bus instead of to the terminal. Either way, inside a tmux session with no client attached — nobody watching the window — new messages notify the desktop over D-Bus instead, unless tuigram runs over SSH, where that desktop would be another computer's.
 
+Your system keeps notifications where anyone at the computer can read them. To show less, change **What they show** under Notifications in `?`: **all** (the chat and the message), **chat** (only which chat, with "New message"), or **none** (just "Telegram: New message"); it's `notification_text = "all"`, `"chat"` or `"nothing"` in `settings.toml`. Secret chats never show either.
+
 ### Notification sound
 
 tuigram can also play a sound of its own for new messages. Press `?`, go to **Settings**, and pick one under **Sound for new messages**: Ding, Chime, Trill, Pop or Knock. It plays once so you can hear it, and it's saved at once; **None** turns it off again.
