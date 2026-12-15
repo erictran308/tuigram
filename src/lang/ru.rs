@@ -982,6 +982,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
             "Скопировать ссылку на сообщение: она открывает его в приложениях Telegram, даже то, что tuigram не может показать"
         }
+        "{why}: Y copies a link to it" => "{why}: Y копирует ссылку на него",
         "Messages in secret chats have no links" => "У сообщений в секретных чатах нет ссылок",
         "No link to this message: " => "Нет ссылки на это сообщение: ",
         "Copy the text, a link, or the photo or file" => "Скопировать текст, ссылку, фото или файл",

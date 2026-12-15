@@ -7980,21 +7980,37 @@ impl App {
         let Some((_, captioned)) = open.caption_holder() else {
             return;
         };
-        if let Some(why) = viewer::cant_copy(msg).or_else(|| viewer::cant_copy(captioned)) {
+        // A chat that doesn't allow copying still lets the web links in its
+        // messages be copied, as Telegram's apps do; self-destructing media
+        // gives nothing.
+        let refused = viewer::cant_copy(msg).or_else(|| viewer::cant_copy(captioned));
+        if let Some(why) = refused
+            && (msg.destruct.is_some() || captioned.destruct.is_some())
+        {
             self.status = Some(why.into());
             return;
         }
         let mut targets = Vec::new();
-        if !captioned.source_text.is_empty() {
+        if refused.is_none() && !captioned.source_text.is_empty() {
             targets.push(Target::Text(captioned.source_text.clone()));
         }
         targets.extend(captioned.links.iter().cloned().map(Target::Link));
         targets.extend(
             msg.file
                 .clone()
-                .filter(|_| !opens_once(msg))
+                .filter(|_| refused.is_none() && !opens_once(msg))
                 .map(Target::File),
         );
+        if targets.is_empty()
+            && let Some(why) = refused
+        {
+            // Its link still can be, with `Y`, outside a secret chat.
+            self.status = Some(match self.chats.is_secret(open.chat_id) {
+                true => why.into(),
+                false => lang::f("{why}: Y copies a link to it", &[("why", &why)]),
+            });
+            return;
+        }
         match targets.len() {
             0 => self.status = Some(lang::t("Nothing to copy in this message").into()),
             1 => self.copy_target(targets.remove(0)),
@@ -10279,6 +10295,35 @@ mod tests {
         app.leave_messages();
         app.on_tg(answer(id, "https://t.me/c/1/7"));
         assert_eq!(copied(&app), None, "the chat was left");
+
+        // A group that doesn't allow copying still gives a link, as in
+        // Telegram's apps, and `y` says so.
+        // Its web links still can be copied, but not its words.
+        let open = app.open.as_mut().unwrap();
+        let msg = open.messages.get_mut(&id).unwrap();
+        msg.saveable = false;
+        msg.links = vec![Link {
+            url: "https://vnexpress.net/".into(),
+            disguise: None,
+        }];
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(
+            copied(&app).as_deref(),
+            Some("https://vnexpress.net/"),
+            "the link, not the text"
+        );
+        assert!(app.menu.is_none(), "nothing else offered");
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&id).unwrap().links.clear();
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(copied(&app), None);
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Y copies a link to it"), "{said}");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
 
         // Telegram's refusal is said.
         press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);

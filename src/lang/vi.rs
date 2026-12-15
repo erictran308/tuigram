@@ -929,6 +929,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
             "Sao chép liên kết tới tin nhắn, mở nó trong ứng dụng Telegram, kể cả tin nhắn tuigram không hiển thị được"
         }
+        "{why}: Y copies a link to it" => "{why}: Y sao chép liên kết tới nó",
         "Messages in secret chats have no links" => {
             "Tin nhắn trong cuộc trò chuyện bí mật không có liên kết"
         }
