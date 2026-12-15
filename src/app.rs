@@ -3788,6 +3788,10 @@ impl App {
         let Some(open) = &self.open else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, the microphone would be the server's").into());
+            return;
+        }
         if let Some(why) = self.cant_send(open.chat_id) {
             self.status = Some(why);
             return;
@@ -7729,10 +7733,22 @@ impl App {
             ));
             return;
         }
+        if self.over_ssh {
+            self.say_on_the_server(path);
+            return;
+        }
         if let Some(tell) = self.reveal_tx.clone() {
             let path = path.to_string();
             std::thread::spawn(move || tell.send(reveal_in_file_manager(&path)));
         }
+    }
+
+    /// Where a file is on the server, for one opened or shown over SSH.
+    fn say_on_the_server(&mut self, path: &str) {
+        self.status = Some(lang::f(
+            "Over SSH, it's on the server: {path}",
+            &[("path", &one_line(path))],
+        ));
     }
 
     fn on_revealed(&mut self, shown: std::io::Result<()>) {
@@ -7751,6 +7767,10 @@ impl App {
         let Some(open) = self.open.as_ref() else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, voice messages would play on the server").into());
+            return;
+        }
         if self.player.is_on(open.chat_id, message_id) {
             self.player.toggle();
             return;
@@ -7867,7 +7887,25 @@ impl App {
     }
 
     /// `false` if nothing could be started to open it, which is then said.
+    /// Over SSH this computer is the server: a link goes to the clipboard
+    /// of the one you're at, through the terminal, and a file stays put.
     fn open_externally(&mut self, target: &str) -> bool {
+        if self.over_ssh {
+            if link_host(target).is_none() {
+                self.say_on_the_server(target);
+                return false;
+            }
+            return match self.clipboard.copy_text(target) {
+                Ok(_) => {
+                    self.show_toast(lang::t("Link copied: open it on your computer"), target);
+                    true
+                }
+                Err(e) => {
+                    self.status = Some(format!("{}{e}", lang::t("Couldn't copy: ")));
+                    false
+                }
+            };
+        }
         let opened = open_externally(target);
         if let Err(e) = &opened {
             self.status = Some(format!("{}{e}", lang::t("Couldn't open it: ")));
@@ -15596,6 +15634,50 @@ mod tests {
             Some("Over SSH, only text reaches your computer's clipboard")
         );
         assert!(app.copying.is_empty(), "nothing downloaded for it");
+    }
+
+    #[test]
+    fn over_ssh_links_are_copied_and_files_said_to_be_on_the_server() {
+        let mut app = test_app("ssh-open");
+        app.over_ssh = true;
+        app.clipboard.remote = true;
+        app.toast = None;
+        let url = "https://example.com/page";
+        app.open_link_outside(Link {
+            url: url.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take().expect("copied rather than opened");
+        assert_eq!(toast.detail, url);
+        assert!(
+            toast.title.contains("open it on your computer"),
+            "{}",
+            toast.title
+        );
+
+        // A file stays on the server: where it is is said, nothing is run.
+        let dir = std::env::temp_dir().join("tuigram-ssh-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let path = path.to_string_lossy().to_string();
+        app.open_downloaded(path.clone());
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "{status}");
+        assert!(app.confirm.is_none());
+        app.reveal_downloaded(&path);
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "O too: {status}");
+
+        // Sound would play, and the microphone listen, on the server.
+        let open = app.open.as_ref().unwrap();
+        let id = *open.messages.keys().next().unwrap();
+        app.play_voice(id, 1);
+        assert!(!app.player.is_on(app.open.as_ref().unwrap().chat_id, id));
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
+        app.toggle_recording();
+        assert!(app.recording.is_none());
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
     }
 
     #[test]

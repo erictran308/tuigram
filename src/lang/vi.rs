@@ -371,6 +371,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Copied" => "Đã sao chép",
         "Sent to the terminal's clipboard" => "Đã gửi vào clipboard của terminal",
+        "Link copied: open it on your computer" => {
+            "Đã sao chép liên kết: hãy mở nó trên máy của bạn"
+        }
+        "Over SSH, it's on the server: {path}" => "Qua SSH, tệp nằm trên máy chủ: {path}",
+        "Over SSH, voice messages would play on the server" => {
+            "Qua SSH, tin nhắn thoại sẽ phát trên máy chủ"
+        }
+        "Over SSH, the microphone would be the server's" => {
+            "Qua SSH, micrô sẽ là micrô của máy chủ"
+        }
         "Couldn't copy: " => "Không thể sao chép: ",
         "Can't play the sound for new messages: " => "Không thể phát âm thanh tin nhắn mới: ",
         "Can't play this voice message: " => "Không thể phát tin nhắn thoại này: ",
