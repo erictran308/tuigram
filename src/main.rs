@@ -1,5 +1,6 @@
 mod app;
 mod attach;
+mod big_emoji;
 mod buttons;
 mod chats;
 mod chime;
@@ -7,6 +8,7 @@ mod clipboard;
 mod complete;
 mod config;
 mod demo;
+mod dice;
 mod draft;
 mod images;
 mod info;
@@ -105,7 +107,7 @@ async fn main() -> Result<()> {
             DisableMouseCapture
         );
         notify::send(notify::RESTORE_TITLE);
-        let _ = ratatui::try_restore();
+        term::restore();
         tmux::restore();
         let _ = writeln!(
             std::io::stderr(),
@@ -134,24 +136,14 @@ async fn main() -> Result<()> {
         &data_dir.join("terminal-protocol"),
         format!("{:?}", picker.protocol_type()).as_bytes(),
     );
-    // Pasted text arrives as one event instead of keystrokes, so a pasted line
-    // break can't send a half-written message.
-    execute!(stdout(), EnableBracketedPaste)?;
-    // Read receipts wait while the terminal window is in the background, on
-    // terminals that report focus changes.
-    execute!(stdout(), EnableFocusChange)?;
-    // Clicks and the wheel work the panes; selecting text with the mouse
-    // still works, over Shift, as in every terminal app that reads the mouse.
-    execute!(stdout(), EnableMouseCapture)?;
-    // Terminals with the kitty keyboard protocol (kitty, Ghostty, WezTerm…)
-    // can then report Shift-Enter separately from Enter.
-    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    if enhanced {
-        execute!(
-            stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-    }
+    // Until `put_back`, an error printed goes nowhere (`term::init`).
+    let enhanced = match take_input() {
+        Ok(enhanced) => enhanced,
+        Err(e) => {
+            put_back(false);
+            return Err(e.into());
+        }
+    };
 
     let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut images = images::Images::new(picker, image_tx);
@@ -185,6 +177,37 @@ async fn main() -> Result<()> {
         )
         .await;
 
+    put_back(enhanced);
+    result
+}
+
+/// Asks the terminal for what tuigram reads, and says whether it reports
+/// Shift-Enter apart from Enter.
+fn take_input() -> std::io::Result<bool> {
+    // Pasted text arrives as one event instead of keystrokes, so a pasted line
+    // break can't send a half-written message.
+    execute!(stdout(), EnableBracketedPaste)?;
+    // Read receipts wait while the terminal window is in the background, on
+    // terminals that report focus changes.
+    execute!(stdout(), EnableFocusChange)?;
+    // Clicks and the wheel work the panes; selecting text with the mouse
+    // still works, over Shift, as in every terminal app that reads the mouse.
+    execute!(stdout(), EnableMouseCapture)?;
+    // Terminals with the kitty keyboard protocol (kitty, Ghostty, WezTerm…)
+    // can then report Shift-Enter separately from Enter.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok(enhanced)
+}
+
+/// Gives the terminal back as tuigram found it, `enhanced` with the keyboard
+/// flags [`take_input`] pushed, so what's printed next shows.
+fn put_back(enhanced: bool) {
     if enhanced {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
@@ -195,12 +218,8 @@ async fn main() -> Result<()> {
         DisableMouseCapture
     );
     notify::send(notify::RESTORE_TITLE);
-    // The terminal may be gone already (its window closed with tuigram in
-    // it): restoring then fails, and ratatui's `restore()` would panic
-    // printing that.
-    let _ = ratatui::try_restore();
+    term::restore();
     tmux::restore();
-    result
 }
 
 /// Writes to stdout. A reader that stops early (`tuigram --help | head -1`,

@@ -317,9 +317,6 @@ mod device {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use device::quietly;
-
-#[cfg(target_os = "linux")]
 mod device {
     use std::collections::VecDeque;
     use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -446,36 +443,7 @@ mod device {
 
     pub fn open() -> Result<Box<dyn Sink>> {
         let alsa = alsa()?;
-        quietly(|| open_with(alsa))
-    }
-
-    /// One redirect at a time: the new-message sound and a voice message can
-    /// open the device together, and the one that saved the other's
-    /// /dev/null as stderr would put it back last, for good.
-    static QUIET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Runs `f` with stderr going nowhere. ALSA's own errors go to `quiet`,
-    /// but the libraries it loads for the device (PulseAudio's, JACK's)
-    /// print theirs, mostly while connecting, over the screen.
-    pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
-        let _one = QUIET.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: plain descriptor calls; the saved stderr is put back and
-        // both descriptors closed whatever `f` returns.
-        unsafe {
-            let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
-            if null < 0 || saved < 0 || libc::dup2(null, 2) < 0 {
-                for fd in [null, saved].into_iter().filter(|&fd| fd >= 0) {
-                    libc::close(fd);
-                }
-                return f();
-            }
-            let out = f();
-            libc::dup2(saved, 2);
-            libc::close(saved);
-            libc::close(null);
-            out
-        }
+        crate::term::quietly(|| open_with(alsa))
     }
 
     fn open_with(alsa: &'static Alsa) -> Result<Box<dyn Sink>> {
