@@ -1701,8 +1701,8 @@ impl OpenChat {
     }
 
     /// What `gr` lists for the bubble with message `id`: the reactions on
-    /// each of its messages that has some, oldest first, or why there's
-    /// nothing to list.
+    /// each of its messages that has some TDLib lists, oldest first, or why
+    /// there's nothing to list.
     pub fn reactions_to_list(&self, id: i64) -> Result<Vec<(i64, Vec<Reaction>)>, &'static str> {
         let reacted: Vec<(i64, &Msg)> = self
             .bubble(id)
@@ -1712,10 +1712,15 @@ impl OpenChat {
         if reacted.is_empty() {
             return Err(lang::t("No reactions on this message"));
         }
-        if !reacted.iter().all(|(_, m)| m.can_list_reactions) {
+        // Paid ones are the stars someone sent, which TDLib doesn't list.
+        let listed: Vec<(i64, &Msg)> = reacted
+            .into_iter()
+            .filter(|(_, m)| m.reactions.iter().any(|r| r.kind != ReactionKind::Paid))
+            .collect();
+        if listed.is_empty() || !listed.iter().all(|(_, m)| m.can_list_reactions) {
             return Err(lang::t("Telegram doesn't show who reacted here"));
         }
-        Ok(reacted
+        Ok(listed
             .into_iter()
             .map(|(id, m)| (id, m.reactions.clone()))
             .collect())
@@ -3703,6 +3708,25 @@ pub(crate) mod tests {
         assert_eq!(
             open.reactions_to_list(2),
             Err("Telegram doesn't show who reacted here")
+        );
+        // Paid ones are the stars someone sent, which TDLib doesn't list.
+        let msg = open.messages.get_mut(&3).unwrap();
+        msg.reactions = vec![Reaction {
+            kind: ReactionKind::Paid,
+            count: 5,
+            chosen: false,
+        }];
+        msg.can_list_reactions = true;
+        assert_eq!(
+            open.reactions_to_list(2).map(|parts| parts.len()),
+            Ok(1),
+            "photo 1's"
+        );
+        open.messages.get_mut(&1).unwrap().reactions.clear();
+        assert_eq!(
+            open.reactions_to_list(2),
+            Err("Telegram doesn't show who reacted here"),
+            "only stars are left"
         );
     }
 

@@ -2359,9 +2359,7 @@ fn draw_pinned(
                 Span::from(" ")
             };
             let who = truncate(&names.author(pinned.sender, pinned.outgoing), 16);
-            let when = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(pinned.date), 0)
-                .single()
-                .map_or(String::new(), |t| lang::day_month(&t));
+            let when = day_of(pinned.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(1 + head.width());
             ListItem::new(Line::from(vec![
@@ -2420,7 +2418,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &mut App, colors: &Colors) {
                 Span::from(" ")
             };
             let who = truncate(&names.author(row.sender, row.outgoing), 16);
-            let when = media_date(row.date);
+            let when = day_of(row.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(3 + head.width());
             ListItem::new(Line::from(vec![
@@ -2450,11 +2448,17 @@ fn media_count(menu: &search::MediaMenu) -> String {
     }
 }
 
-/// "2 Oct" for a match's date, for the media browser.
-fn media_date(date: i32) -> String {
-    chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0)
-        .single()
-        .map_or(String::new(), |t| lang::day_month(&t))
+/// "2 Oct" for a unix time this year, "2 Oct 2025" for one before.
+pub(super) fn day_of(date: i32) -> String {
+    use chrono::Datelike;
+    let Some(at) = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0).single()
+    else {
+        return String::new();
+    };
+    match at.year() == chrono::Local::now().year() {
+        true => lang::day_month(&at),
+        false => lang::day_month_year(&at),
+    }
 }
 
 /// What an empty media browser says instead of its rows: why the search
@@ -2577,7 +2581,7 @@ fn draw_media_grid(
     // The match the cursor is on, under the grid.
     if let Some(row) = menu.current() {
         let who = names.author(row.sender, row.outgoing);
-        let when = media_date(row.date);
+        let when = day_of(row.date);
         let got = if row.downloaded { "✓ " } else { "" };
         let line = format!(" {got}{who} · {when} · {}", row.label);
         let room = usize::from(detail.width.saturating_sub(1));
@@ -3673,6 +3677,20 @@ mod tests {
             ratatui_image::picker::Picker::halfblocks(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[test]
+    fn a_day_from_another_year_says_its_year() {
+        use chrono::{Datelike, Local, TimeZone};
+        let year = Local::now().year();
+        let noon = |year, month, day| {
+            Local
+                .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                .unwrap()
+                .timestamp() as i32
+        };
+        assert_eq!(day_of(noon(year, 1, 2)), "2 Jan");
+        assert_eq!(day_of(noon(year - 1, 3, 5)), format!("5 Mar {}", year - 1));
     }
 
     #[test]

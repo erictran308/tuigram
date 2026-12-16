@@ -41,6 +41,9 @@ pub struct WhoReacted {
     /// The message being paged, and where its next page starts, as TDLib
     /// gave it; `None` once every reaction is in.
     next: Option<(i64, String)>,
+    /// TDLib couldn't give the last page asked for, which is asked again
+    /// once the cursor moves, not at once.
+    failed: bool,
 }
 
 impl WhoReacted {
@@ -57,6 +60,7 @@ impl WhoReacted {
             selected: 0,
             asking: None,
             next: None,
+            failed: false,
         };
         list.set_parts(parts);
         list.restart();
@@ -119,6 +123,7 @@ impl WhoReacted {
         self.rows.clear();
         self.selected = 0;
         self.asking = None;
+        self.failed = false;
         self.next = self.part_after(None).map(|id| (id, String::new()));
     }
 
@@ -126,7 +131,7 @@ impl WhoReacted {
     /// the cursor nears the end, with the message it's of. Marks it asked,
     /// as request `request`.
     pub fn page_to_ask(&mut self, request: u32) -> Option<(i64, Option<ReactionKind>, String)> {
-        if self.asking.is_some() || self.selected + LOAD_AHEAD < self.rows.len() {
+        if self.asking.is_some() || self.failed || self.selected + LOAD_AHEAD < self.rows.len() {
             return None;
         }
         let (message_id, offset) = self.next.clone()?;
@@ -135,14 +140,18 @@ impl WhoReacted {
     }
 
     /// A page TDLib sent for request `request`, and where the next starts;
-    /// `None` if it couldn't, which stops asking. A page that adds nobody
-    /// ends its message's, so an offset going in circles can't ask forever.
+    /// `None` if it couldn't. A page that adds nobody ends its message's, so
+    /// an offset going in circles can't ask forever.
     pub fn add_page(&mut self, request: u32, page: Option<(Vec<Added>, String)>) {
         if self.asking != Some(request) {
             return;
         }
         self.asking = None;
-        let (Some((message_id, _)), Some((added, next))) = (self.next.take(), page) else {
+        let Some((added, next)) = page else {
+            self.failed = true;
+            return;
+        };
+        let Some((message_id, _)) = self.next.take() else {
             return;
         };
         let more = !added.is_empty() && !next.is_empty();
@@ -165,19 +174,26 @@ impl WhoReacted {
         self.restart();
     }
 
-    /// Moves the cursor `delta` rows, stopping at either end.
+    /// Moves the cursor `delta` rows, stopping at either end. A page TDLib
+    /// couldn't give is asked for again.
     pub fn move_cursor(&mut self, delta: isize) {
         let last = self.rows.len().saturating_sub(1);
         self.selected = self.selected.saturating_add_signed(delta).min(last);
+        self.failed = false;
     }
 
     pub fn current(&self) -> Option<&Added> {
         self.rows.get(self.selected)
     }
 
+    /// TDLib couldn't give the last page asked for.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     /// Still waiting for the first people of the tab.
     pub fn loading(&self) -> bool {
-        self.rows.is_empty() && self.next.is_some()
+        self.rows.is_empty() && self.next.is_some() && !self.failed
     }
 
     /// Message `message_id` of chat `chat_id` is the one `gr` was pressed
@@ -327,6 +343,22 @@ mod tests {
         let list = WhoReacted::new(-100, 7, vec![(7, reactions)]);
         assert_eq!((list.label(&a), list.label(&b)), ("✦1".into(), "✦2".into()));
         assert_eq!(list.label(&heart()), heart().label());
+    }
+
+    #[test]
+    fn a_page_telegram_refuses_is_asked_again_once_the_cursor_moves() {
+        let mut list = WhoReacted::new(-100, 7, vec![(7, vec![of(heart(), 3), of(fire(), 1)])]);
+        assert_eq!(list.page_to_ask(1), Some((7, None, String::new())));
+        list.add_page(1, None);
+        assert!(!list.loading() && list.failed());
+        assert_eq!(list.page_to_ask(2), None, "not again at once");
+        list.move_cursor(1);
+        assert!(!list.failed());
+        assert_eq!(
+            list.page_to_ask(2),
+            Some((7, None, String::new())),
+            "the same page"
+        );
     }
 
     #[test]

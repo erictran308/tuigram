@@ -975,8 +975,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Tin nhắn đã ghim: Enter để đi đến, P để bỏ ghim"
         }
-        "List who reacted to the message, a tab per reaction (`Enter` writes to them)" => {
-            "Xem ai đã bày tỏ cảm xúc với tin nhắn, mỗi biểu cảm một thẻ (`Enter` nhắn tin cho họ)"
+        "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
+            "Xem ai đã bày tỏ cảm xúc với tin nhắn, mỗi biểu cảm một thẻ (Enter để nhắn tin cho họ)"
         }
         "Go to the message a reply answers" => "Đến tin nhắn được trả lời",
         "Go to the first unread message, under the \"Unread messages\" line" => {
@@ -1609,6 +1609,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Reactions " => " Biểu cảm ",
         " `Tab` reaction · `Enter` write to · `Esc` close " => {
             " `Tab` biểu cảm · `Enter` nhắn tin · `Esc` đóng "
+        }
+        "Telegram didn't send them · j tries again" => {
+            "Telegram chưa gửi danh sách · j để thử lại"
         }
         // video.rs
         "decoding broke" => "giải mã bị gián đoạn",

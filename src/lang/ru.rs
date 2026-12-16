@@ -1026,8 +1026,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Закреплённые: Enter — перейти, P — открепить"
         }
-        "List who reacted to the message, a tab per reaction (`Enter` writes to them)" => {
-            "Показать, кто отреагировал на сообщение, по вкладке на реакцию (`Enter` написать им)"
+        "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
+            "Показать, кто отреагировал на сообщение, по вкладке на реакцию (Enter — написать им)"
         }
         "Go to the message a reply answers" => "К сообщению, на которое отвечает этот ответ",
         "Go to the first unread message, under the \"Unread messages\" line" => {
@@ -1664,6 +1664,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             " `Tab` реакция · `Enter` написать · `Esc` закрыть "
         }
         "reactions|All" => "Все",
+        "Telegram didn't send them · j tries again" => "Telegram их не прислал · j — ещё раз",
         // video.rs
         "decoding broke" => "декодирование прервалось",
         "the frame file can't be written" => "не удаётся записать файл кадра",

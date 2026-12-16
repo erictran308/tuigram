@@ -43,9 +43,12 @@ pub(super) fn draw(
     .areas(inner);
     frame.render_widget(tabs(list, usize::from(tabs_area.width), colors), tabs_area);
     if list.rows.is_empty() {
-        let text = match list.loading() {
-            true => lang::t("Loading…"),
-            false => lang::t("Nobody to show"),
+        let text = if list.loading() {
+            lang::t("Loading…")
+        } else if list.failed() {
+            lang::t("Telegram didn't send them · j tries again")
+        } else {
+            lang::t("Nobody to show")
         };
         frame.render_widget(Line::from(format!(" {text}")).fg(colors.muted), rows_area);
         return;
@@ -147,6 +150,6 @@ fn when(date: i32) -> String {
     };
     match at.date_naive() == Local::now().date_naive() {
         true => at.format("%H:%M").to_string(),
-        false => lang::day_month(&at.date_naive()),
+        false => super::day_of(date),
     }
 }

@@ -167,7 +167,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "gr",
                 lang::key(
-                    "List who reacted to the message, a tab per reaction (`Enter` writes to them)",
+                    "List who reacted to the message, a tab per reaction (Enter writes to them)",
                 ),
             ),
             (
