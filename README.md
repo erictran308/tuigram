@@ -221,6 +221,16 @@ Write Markdown the way Telegram Desktop takes it, and the message goes out forma
 
 Markup that isn't closed stays as you typed it, so `2*3*4` or `snake_case` are left alone. Captions work the same, and `e` puts a message back in Markdown to edit it.
 
+## Over SSH
+
+tuigram runs well on a server you reach over SSH, with what can't cross the connection handled for you:
+
+- **Links** you open are copied to your own computer's clipboard (through the terminal, OSC 52) instead of opening a browser on the server: paste them into yours. Bots' web apps don't open, since their address signs you in: open those in Telegram's apps.
+- **Files** stay on the server: opening one, or `O`, says where it is, to copy it with `scp`.
+- **Copying** with `y` sends text to your computer's clipboard; files and photos can't go that way. Paste with your terminal's own paste key.
+- **Sound** doesn't play there: no notification sound, voice messages say they'd play on the server, and `V` doesn't record from its microphone.
+- **Images** are sent compressed to kitty and Ghostty, and **notifications** reach your terminal (see below).
+
 ## Notifications
 
 While tuigram's window is in the background, new messages show as notifications from your terminal: messages that arrive together become one, and a busy chat stays quiet for half a minute after each. Chats you muted in Telegram stay silent.

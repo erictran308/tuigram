@@ -381,6 +381,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Copied" => "Скопировано",
         "Sent to the terminal's clipboard" => "Отправлено в буфер обмена терминала",
+        "Link copied: open it on your computer" => {
+            "Ссылка скопирована: откройте её на своём компьютере"
+        }
+        "Web apps don't open over SSH: open it in Telegram's apps" => {
+            "Веб-приложения не открываются через SSH: откройте его в приложениях Telegram"
+        }
+        "Over SSH, it's on the server: {path}" => "По SSH файл остаётся на сервере: {path}",
+        "Over SSH, voice messages would play on the server" => {
+            "По SSH голосовые сообщения играли бы на сервере"
+        }
+        "Over SSH, the microphone would be the server's" => {
+            "По SSH микрофон был бы микрофоном сервера"
+        }
         "Couldn't copy: " => "Не удалось скопировать: ",
         "Can't play the sound for new messages: " => {
             "Не удаётся воспроизвести звук новых сообщений: "

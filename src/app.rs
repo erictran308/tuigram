@@ -218,6 +218,14 @@ pub enum Target {
     Text(String),
 }
 
+/// What `App::open_externally` hands to another app.
+#[derive(Clone, Copy)]
+enum Outside<'a> {
+    Link(&'a str),
+    /// A downloaded file, by its path.
+    File(&'a str),
+}
+
 impl Target {
     pub fn label(&self) -> &str {
         match self {
@@ -2072,7 +2080,7 @@ impl App {
                 let place = (chat_id, topic);
                 // With no browser to show it, TDLib needn't keep it alive.
                 if let Some(url) = self.web_app_to_open(place, &asked, since, launch_id, &url)
-                    && !self.open_externally(&url)
+                    && !self.open_externally(Outside::Link(&url))
                     && let Some(launch) = self.web_app.take()
                 {
                     self.tg.close_web_app(launch);
@@ -3799,6 +3807,10 @@ impl App {
         let Some(open) = &self.open else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, the microphone would be the server's").into());
+            return;
+        }
         if let Some(why) = self.cant_send(open.chat_id) {
             self.status = Some(why);
             return;
@@ -6639,6 +6651,12 @@ impl App {
         let Some((chat_id, topic)) = self.open.as_ref().map(|o| o.place()) else {
             return;
         };
+        // Its address signs you in, and would reach only the clipboard.
+        if self.over_ssh {
+            self.status =
+                Some(lang::t("Web apps don't open over SSH: open it in Telegram's apps").into());
+            return;
+        }
         let bot = match self.web_app_bot(message_id) {
             Ok(bot) => bot,
             Err(why) => {
@@ -7776,10 +7794,22 @@ impl App {
             ));
             return;
         }
+        if self.over_ssh {
+            self.say_on_the_server(path);
+            return;
+        }
         if let Some(tell) = self.reveal_tx.clone() {
             let path = path.to_string();
             std::thread::spawn(move || tell.send(reveal_in_file_manager(&path)));
         }
+    }
+
+    /// Where a file is on the server, for one opened or shown over SSH.
+    fn say_on_the_server(&mut self, path: &str) {
+        self.status = Some(lang::f(
+            "Over SSH, it's on the server: {path}",
+            &[("path", &one_line(path))],
+        ));
     }
 
     fn on_revealed(&mut self, shown: std::io::Result<()>) {
@@ -7798,6 +7828,10 @@ impl App {
         let Some(open) = self.open.as_ref() else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, voice messages would play on the server").into());
+            return;
+        }
         if self.player.is_on(open.chat_id, message_id) {
             self.player.toggle();
             return;
@@ -7839,7 +7873,7 @@ impl App {
                 self.confirm = Some(confirm);
             }
             link => {
-                self.open_externally(&link.url);
+                self.open_externally(Outside::Link(&link.url));
             }
         }
     }
@@ -7849,7 +7883,7 @@ impl App {
     fn open_downloaded(&mut self, path: String) {
         mark_downloaded(&path);
         if safe_to_open(&path) {
-            self.open_externally(&path);
+            self.open_externally(Outside::File(&path));
             return;
         }
         let name = file_name(&path);
@@ -7914,7 +7948,26 @@ impl App {
     }
 
     /// `false` if nothing could be started to open it, which is then said.
-    fn open_externally(&mut self, target: &str) -> bool {
+    /// Over SSH this computer is the server: a link goes to the clipboard
+    /// of the one you're at, through the terminal, and a file stays put.
+    fn open_externally(&mut self, outside: Outside) -> bool {
+        let (Outside::Link(target) | Outside::File(target)) = outside;
+        if self.over_ssh {
+            let Outside::Link(url) = outside else {
+                self.say_on_the_server(target);
+                return false;
+            };
+            return match self.clipboard.copy_text(url) {
+                Ok(_) => {
+                    self.show_toast(lang::t("Link copied: open it on your computer"), url);
+                    true
+                }
+                Err(e) => {
+                    self.status = Some(format!("{}{e}", lang::t("Couldn't copy: ")));
+                    false
+                }
+            };
+        }
         let opened = open_externally(target);
         if let Err(e) = &opened {
             self.status = Some(format!("{}{e}", lang::t("Couldn't open it: ")));
@@ -7934,8 +7987,11 @@ impl App {
             {
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
-                        Confirmed::OpenFile(target) | Confirmed::OpenLink(target) => {
-                            self.open_externally(&target);
+                        Confirmed::OpenFile(path) => {
+                            self.open_externally(Outside::File(&path));
+                        }
+                        Confirmed::OpenLink(url) => {
+                            self.open_externally(Outside::Link(&url));
                         }
                         Confirmed::Edit { id, text } => self.start_edit(id, text),
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
@@ -11560,6 +11616,18 @@ mod tests {
         app.button_menu.as_mut().expect("the buttons").shown = Instant::now() - CONFIRM_GRACE;
         press(app, KeyCode::Enter, KeyModifiers::NONE);
         id
+    }
+
+    #[test]
+    fn over_ssh_a_web_app_doesnt_open_since_its_address_signs_you_in() {
+        let mut app = test_app("web-app-ssh");
+        open_with_bot(&mut app, 7_700_001, "Shop Bot");
+        app.over_ssh = true;
+        app.toast = None;
+        press_a_button(&mut app, Press::WebApp("https://shop.example/app".into()));
+        assert!(app.confirm.is_none() && app.toast.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("SSH"), "{said}");
     }
 
     #[test]
@@ -15843,6 +15911,63 @@ mod tests {
             Some("Over SSH, only text reaches your computer's clipboard")
         );
         assert!(app.copying.is_empty(), "nothing downloaded for it");
+    }
+
+    #[test]
+    fn over_ssh_links_are_copied_and_files_said_to_be_on_the_server() {
+        let mut app = test_app("ssh-open");
+        app.over_ssh = true;
+        app.clipboard.remote = true;
+        app.toast = None;
+        let url = "https://example.com/page";
+        app.open_link_outside(Link {
+            url: url.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take().expect("copied rather than opened");
+        assert_eq!(toast.detail, url);
+        assert!(
+            toast.title.contains("open it on your computer"),
+            "{}",
+            toast.title
+        );
+        // So is one only Telegram's apps open, which a bot's button can give.
+        let telegram = "tg://resolve?domain=somebot&start=go";
+        app.open_link_outside(Link {
+            url: telegram.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take();
+        assert_eq!(
+            toast.map(|t| t.detail).as_deref(),
+            Some(telegram),
+            "{:?}",
+            app.status
+        );
+
+        // A file stays on the server: where it is is said, nothing is run.
+        let dir = std::env::temp_dir().join("tuigram-ssh-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let path = path.to_string_lossy().to_string();
+        app.open_downloaded(path.clone());
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "{status}");
+        assert!(app.confirm.is_none());
+        app.reveal_downloaded(&path);
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "O too: {status}");
+
+        // Sound would play, and the microphone listen, on the server.
+        let open = app.open.as_ref().unwrap();
+        let id = *open.messages.keys().next().unwrap();
+        app.play_voice(id, 1);
+        assert!(!app.player.is_on(app.open.as_ref().unwrap().chat_id, id));
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
+        app.toggle_recording();
+        assert!(app.recording.is_none());
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
     }
 
     #[test]
