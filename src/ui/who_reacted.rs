@@ -30,7 +30,10 @@ pub(super) fn draw(
     // Borders, the tabs and a blank row under them.
     let height = rows.saturating_add(4).min(area.height);
     let popup = center(area, width, height);
-    let keys = lang::t(" `Tab` reaction · `Enter` write to · `Esc` close ");
+    let keys = match list.has_tabs() {
+        true => lang::t(" `Tab` reaction · `Enter` write to · `Esc` close "),
+        false => lang::t(" `Enter` write to · `Esc` close "),
+    };
     let block = popup_block(lang::t(" Reactions "), keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);

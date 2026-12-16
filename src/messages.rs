@@ -1717,7 +1717,10 @@ impl OpenChat {
             .into_iter()
             .filter(|(_, m)| m.reactions.iter().any(|r| r.kind != ReactionKind::Paid))
             .collect();
-        if listed.is_empty() || !listed.iter().all(|(_, m)| m.can_list_reactions) {
+        if listed.is_empty() {
+            return Err(lang::t("Telegram doesn't list who sent stars"));
+        }
+        if !listed.iter().all(|(_, m)| m.can_list_reactions) {
             return Err(lang::t("Telegram doesn't show who reacted here"));
         }
         Ok(listed
@@ -3725,7 +3728,7 @@ pub(crate) mod tests {
         open.messages.get_mut(&1).unwrap().reactions.clear();
         assert_eq!(
             open.reactions_to_list(2),
-            Err("Telegram doesn't show who reacted here"),
+            Err("Telegram doesn't list who sent stars"),
             "only stars are left"
         );
     }

@@ -611,6 +611,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Telegram doesn't show who reacted here" => {
             "Здесь Telegram не показывает, кто отреагировал"
         }
+        "Telegram doesn't list who sent stars" => "Telegram не показывает, кто отправил звёзды",
         // notify.rs
         // pins.rs
         "Pin for me and {name}" => "Закрепить у обоих ({name})",
@@ -1663,6 +1664,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Tab` reaction · `Enter` write to · `Esc` close " => {
             " `Tab` реакция · `Enter` написать · `Esc` закрыть "
         }
+        " `Enter` write to · `Esc` close " => " `Enter` написать · `Esc` закрыть ",
         "reactions|All" => "Все",
         "Telegram didn't send them · j tries again" => "Telegram их не прислал · j — ещё раз",
         // video.rs

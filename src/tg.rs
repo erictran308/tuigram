@@ -117,11 +117,11 @@ pub enum TgEvent {
         editable: Option<bool>,
         text: Option<EditText>,
     },
-    /// A page of who reacted to a message, for request `request`, and
-    /// where the next starts; `None` if TDLib couldn't give it.
+    /// A page of who reacted to a message of chat `chat_id`, for request
+    /// `request`, and where the next starts; `None` if TDLib couldn't give
+    /// it.
     AddedReactions {
         chat_id: i64,
-        message_id: i64,
         request: u32,
         page: Option<(Vec<crate::who_reacted::Added>, String)>,
     },
@@ -1420,7 +1420,9 @@ impl Tg {
     }
 
     /// A page of who added reaction `kind` to a message, or any reaction,
-    /// from `offset` (empty for the first).
+    /// from `offset` (empty for the first). The next offset is empty once
+    /// TDLib sends nobody, so an offset going in circles can't ask forever,
+    /// even past reactions that can't be named.
     pub fn added_reactions(
         &self,
         chat_id: i64,
@@ -1455,7 +1457,11 @@ impl Tg {
                             })
                         })
                         .collect();
-                    Some((added, page.next_offset))
+                    let next = match page.reactions.is_empty() {
+                        true => String::new(),
+                        false => page.next_offset,
+                    };
+                    Some((added, next))
                 }
                 Err(e) => {
                     let _ = tx.send(TgEvent::Error(e.message));
@@ -1464,7 +1470,6 @@ impl Tg {
             };
             let _ = tx.send(TgEvent::AddedReactions {
                 chat_id,
-                message_id,
                 request,
                 page,
             });

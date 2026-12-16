@@ -591,6 +591,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Telegram doesn't show who reacted here" => {
             "Telegram không cho xem ai đã bày tỏ cảm xúc ở đây"
         }
+        "Telegram doesn't list who sent stars" => "Telegram không cho biết ai đã gửi sao",
         // notify.rs
         // pins.rs
         "Pin for me and {name}" => "Ghim cho tôi và {name}",
@@ -1610,6 +1611,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Tab` reaction · `Enter` write to · `Esc` close " => {
             " `Tab` biểu cảm · `Enter` nhắn tin · `Esc` đóng "
         }
+        " `Enter` write to · `Esc` close " => " `Enter` nhắn tin · `Esc` đóng ",
         "Telegram didn't send them · j tries again" => {
             "Telegram chưa gửi danh sách · j để thử lại"
         }

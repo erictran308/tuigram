@@ -1846,15 +1846,12 @@ impl App {
             } => self.on_available_reactions(chat_id, message_id, available),
             TgEvent::AddedReactions {
                 chat_id,
-                message_id,
                 request,
                 page,
             } => {
-                if let Some(list) = self
-                    .who_reacted
-                    .as_mut()
-                    .filter(|r| r.is_about(chat_id, message_id))
-                {
+                if let Some(list) = self.who_reacted.as_mut().filter(|r| r.chat_id == chat_id) {
+                    // By the request alone: the photo it's about may have
+                    // lost its reactions, and its place in the list, since.
                     list.add_page(request, page);
                     // A short page leaves the cursor near its end.
                     self.ask_reacted();
@@ -10729,7 +10726,6 @@ mod tests {
             .unwrap();
         let page = |request| TgEvent::AddedReactions {
             chat_id,
-            message_id: id,
             request,
             page: Some((
                 vec![Added {
@@ -10831,6 +10827,34 @@ mod tests {
     }
 
     #[test]
+    fn who_reacted_offers_tab_only_with_tabs_to_go_to() {
+        let mut app = test_app("who-reacted-tab-hint");
+        // The popup's border, and the status bar.
+        let hints = |app: &mut App| {
+            let rows = screen_rows(app, 250);
+            let top = rows.iter().position(|r| r.contains(" Reactions ")).unwrap();
+            let bottom = top + rows[top..].iter().position(|r| r.contains('╯')).unwrap();
+            (rows[bottom].clone(), rows.last().unwrap().clone())
+        };
+        who_reacted_open(&mut app, vec![reaction("👍", 2)]);
+        let (border, status) = hints(&mut app);
+        assert!(
+            !border.contains("Tab") && border.contains("Enter"),
+            "{border}"
+        );
+        assert!(
+            !status.contains("Tab") && status.contains("Enter"),
+            "{status}"
+        );
+
+        app.who_reacted = None;
+        who_reacted_open(&mut app, vec![reaction("👍", 2), reaction("🔥", 1)]);
+        let (border, status) = hints(&mut app);
+        assert!(border.contains("Tab"), "{border}");
+        assert!(status.contains("Tab"), "{status}");
+    }
+
+    #[test]
     fn who_reacted_calls_its_first_tab_all_of_them_in_russian() {
         let mut app = test_app("who-reacted-ru");
         who_reacted_open(&mut app, vec![reaction("👍", 2), reaction("🔥", 1)]);
@@ -10860,6 +10884,59 @@ mod tests {
         let rows = screen_rows(&mut app, 120);
         let top = rows.iter().position(|r| r.contains(" Reactions ")).unwrap();
         assert!(rows[top + 1].contains("5012"), "{rows:#?}");
+    }
+
+    #[test]
+    fn who_reacted_goes_on_to_the_next_photo_when_the_one_asked_about_loses_its_reactions() {
+        let mut app = test_app("who-reacted-album");
+        app.focus = Focus::Messages;
+        let first = plain_message(&mut app);
+        let ids: Vec<i64> = {
+            let open = app.open.as_ref().unwrap();
+            open.messages
+                .range(first..)
+                .take(3)
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        for (&id, side) in ids.iter().zip([50, 60, 70]) {
+            make_photo(&mut app, id, side);
+        }
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        for &id in &ids {
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.album, msg.state, msg.can_list_reactions) = (7, SendState::Sent, true);
+            msg.reactions.clear();
+        }
+        for id in [ids[0], ids[2]] {
+            open.messages.get_mut(&id).unwrap().reactions = vec![reaction("👍", 1)];
+        }
+        open.selected = Some(ids[1]);
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let asked = app.who_reacted.as_ref().and_then(|l| l.asking);
+        let asked = asked.expect("the first photo's people");
+
+        // Its 👍 is taken back while the page is on its way.
+        app.on_tg(TgEvent::Update(Box::new(Update::MessageInteractionInfo(
+            tdlib_rs::types::UpdateMessageInteractionInfo {
+                chat_id,
+                message_id: ids[0],
+                interaction_info: None,
+            },
+        ))));
+        assert!(app.who_reacted.is_some(), "the third photo still has one");
+        app.on_tg(TgEvent::AddedReactions {
+            chat_id,
+            request: asked,
+            page: Some((Vec::new(), String::new())),
+        });
+        let list = app.who_reacted.as_ref().unwrap();
+        assert!(
+            list.asking.is_some_and(|a| a != asked),
+            "the third's asked for"
+        );
     }
 
     #[test]

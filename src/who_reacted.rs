@@ -139,9 +139,8 @@ impl WhoReacted {
         Some((message_id, self.kind().cloned(), offset))
     }
 
-    /// A page TDLib sent for request `request`, and where the next starts;
-    /// `None` if it couldn't. A page that adds nobody ends its message's, so
-    /// an offset going in circles can't ask forever.
+    /// A page TDLib sent for request `request`, and where the next starts,
+    /// empty once there's none; `None` if it couldn't send it.
     pub fn add_page(&mut self, request: u32, page: Option<(Vec<Added>, String)>) {
         if self.asking != Some(request) {
             return;
@@ -154,7 +153,7 @@ impl WhoReacted {
         let Some((message_id, _)) = self.next.take() else {
             return;
         };
-        let more = !added.is_empty() && !next.is_empty();
+        let more = !next.is_empty();
         self.rows.extend(added);
         self.next = match more {
             true => Some((message_id, next)),
@@ -166,7 +165,7 @@ impl WhoReacted {
 
     /// Another tab: its people are asked for afresh.
     pub fn switch(&mut self, delta: isize) {
-        if self.tabs.len() < 2 {
+        if !self.has_tabs() {
             return;
         }
         let count = self.tabs.len() as isize;
@@ -184,6 +183,11 @@ impl WhoReacted {
 
     pub fn current(&self) -> Option<&Added> {
         self.rows.get(self.selected)
+    }
+
+    /// There's more than "All" to go to: a lone reaction has no tab.
+    pub fn has_tabs(&self) -> bool {
+        self.tabs.len() > 1
     }
 
     /// TDLib couldn't give the last page asked for.
@@ -343,6 +347,14 @@ mod tests {
         let list = WhoReacted::new(-100, 7, vec![(7, reactions)]);
         assert_eq!((list.label(&a), list.label(&b)), ("✦1".into(), "✦2".into()));
         assert_eq!(list.label(&heart()), heart().label());
+    }
+
+    #[test]
+    fn a_page_of_reactions_none_of_which_can_be_named_still_leads_to_the_next() {
+        let mut list = WhoReacted::new(-100, 7, vec![(7, vec![of(heart(), 3)])]);
+        list.page_to_ask(1);
+        list.add_page(1, Some((Vec::new(), "next".into())));
+        assert_eq!(list.page_to_ask(2), Some((7, None, "next".into())));
     }
 
     #[test]
