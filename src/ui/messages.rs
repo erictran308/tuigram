@@ -27,6 +27,7 @@ use crate::reactions::{self, Reaction};
 use crate::search;
 use crate::secret::{self, SecretState};
 use crate::service::Part;
+use crate::term;
 use crate::theme::Colors;
 use crate::topics::Topic;
 use crate::voice::{self, Playback, Voice};
@@ -1212,14 +1213,14 @@ fn service_lines(parts: &[Part], width: usize, colors: &Colors) -> Vec<Line<'sta
             let end = at + line.len();
             if text.get(at..end) != Some(line.as_str()) {
                 // Not where it was expected: drawn as someone else's words.
-                return Line::from(line).fg(colors.fg);
+                return Line::from(term::spaced(&line).into_owned()).fg(colors.fg);
             }
             let spans: Vec<Span> = styles
                 .iter()
                 .filter_map(|(range, style)| {
                     let (from, to) = (range.start.max(at), range.end.min(end));
                     let piece = text.get(from..to).filter(|p| !p.is_empty())?;
-                    Some(Span::styled(piece.to_string(), *style))
+                    Some(Span::styled(term::spaced(piece).into_owned(), *style))
                 })
                 .collect();
             Line::from(spans)
@@ -1349,18 +1350,19 @@ pub(super) fn thumbnail_cells(photo: &Preview, font: FontSize) -> (u16, u16) {
 /// many rows as the picture is tall.
 fn card_rows(card: &Card, width: usize, image: Option<(u16, u16)>) -> Vec<(String, CardRow)> {
     let width = width.saturating_sub(image.map_or(0, |(cols, _)| usize::from(cols) + 1));
-    let mut rows = vec![(truncate(&card.host, width), CardRow::Host)];
+    let mut rows = vec![(truncate_spaced(&card.host, width), CardRow::Host)];
     if !card.title.is_empty() {
-        rows.push((truncate(&card.title, width), CardRow::Title));
+        rows.push((truncate_spaced(&card.title, width), CardRow::Title));
     }
     let lines = wrap(&card.description, width);
     let more = lines.len() > CARD_LINES;
     for (i, (line, _)) in lines.into_iter().take(CARD_LINES).enumerate() {
+        let line = term::spaced(&line);
         let line = if more && i + 1 == CARD_LINES {
             // `truncate` adds the "…" once the line can't take another.
             truncate(&format!("{line} …"), width)
         } else {
-            line
+            line.into_owned()
         };
         rows.push((line, CardRow::Description));
     }
@@ -1369,6 +1371,12 @@ fn card_rows(card: &Card, width: usize, image: Option<(u16, u16)>) -> Vec<(Strin
         rows.push((String::new(), CardRow::Description));
     }
     rows
+}
+
+/// [`truncate`]d, with room for each grapheme as wide as a terminal may draw
+/// it ([`term::spaced`]).
+fn truncate_spaced(text: &str, max: usize) -> String {
+    truncate(&term::spaced(text), max)
 }
 
 /// The bar over a chat with pinned messages: the newest one, how many
@@ -1648,7 +1656,7 @@ impl<'a> Bubble<'a> {
             .or(file_row.as_ref().map(FileRow::width));
         let last_w = match (chips.last(), text.last(), under_photo) {
             (Some(row), _, _) => chips_width(row),
-            (None, Some((l, _)), _) => l.width(),
+            (None, Some((l, _)), _) => term::columns(l),
             (None, None, Some(w)) => w,
             (None, None, None) => 0,
         };
@@ -1663,7 +1671,7 @@ impl<'a> Bubble<'a> {
 
         let mut width = text
             .iter()
-            .map(|(l, _)| l.width())
+            .map(|(l, _)| term::columns(l))
             .chain(under_photo)
             .chain(chips.iter().map(|row| chips_width(row)))
             .chain(card.iter().map(|(l, _)| card_indent + l.width()))
@@ -1675,18 +1683,20 @@ impl<'a> Bubble<'a> {
         }
         let name = header
             .name
-            .map(|(n, color)| (truncate(&n, max_text), color));
+            .map(|(n, color)| (truncate_spaced(&n, max_text), color));
         if let Some((n, _)) = &name {
             width = width.max(n.width());
         }
-        let forward = header.forward.map(|f| truncate(&f, max_text));
+        let forward = header.forward.map(|f| truncate_spaced(&f, max_text));
         if let Some(f) = &forward {
             width = width.max(f.width());
         }
         // The quote's bar takes two columns.
         let quote = header.quote.map(|q| Quote {
-            name: truncate(&q.name, max_text.saturating_sub(2)),
-            text: q.text.map(|t| truncate(&t, max_text.saturating_sub(2))),
+            name: truncate_spaced(&q.name, max_text.saturating_sub(2)),
+            text: q
+                .text
+                .map(|t| truncate_spaced(&t, max_text.saturating_sub(2))),
             ..q
         });
         if let Some(q) = &quote {
@@ -1879,7 +1889,7 @@ impl<'a> Bubble<'a> {
         }
         let count = text.len();
         for (i, (line, start)) in text.into_iter().enumerate() {
-            let w = line.width();
+            let w = term::columns(&line);
             let mut line_spans = spans(&line, start);
             if i + 1 == count
                 && meta_at == MetaAt::Text
@@ -2013,7 +2023,9 @@ fn bubble_colors(outgoing: bool, colors: &Colors) -> (Color, Color) {
 /// Each line comes with the byte offset where it starts in `text`, so link
 /// ranges can be matched up after wrapping.
 pub(super) fn wrap(text: &str, width: usize) -> Vec<(String, usize)> {
-    let options = textwrap::Options::new(width).break_words(true);
+    let options = textwrap::Options::new(width)
+        .break_words(true)
+        .word_separator(textwrap::WordSeparator::Custom(words));
     let mut out = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
@@ -2034,6 +2046,31 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<(String, usize)> {
         line_start += line.len() + 1;
     }
     out
+}
+
+/// A line's words, with the spaces after them: where it may break, as ICU4X's
+/// dictionaries find it in Thai, Lao, Khmer and Burmese, written without
+/// spaces. A script it has no words of breaks only where the line is full.
+fn words(line: &str) -> Box<dyn Iterator<Item = textwrap::core::Word<'_>> + '_> {
+    thread_local! {
+        // textwrap's own uses ICU4X's LSTM model, which took 77 ms a frame
+        // (3.7 s in a development build) for a chat of Khmer.
+        static LINES: icu_segmenter::LineSegmenterBorrowed<'static> =
+            icu_segmenter::LineSegmenter::new_dictionary(Default::default());
+    }
+    // As in textwrap's own: it breaks at hyphens itself, and can't at soft ones.
+    let ends: Vec<usize> = LINES.with(|lines| {
+        (lines.segment_str(line))
+            .filter(|&end| 0 < end && end < line.len())
+            .filter(|&end| !line[..end].ends_with(['-', '\u{AD}']))
+            .collect()
+    });
+    let mut start = 0;
+    Box::new(ends.into_iter().chain([line.len()]).map(move |end| {
+        let word = textwrap::core::Word::from(&line[start..end]);
+        start = end;
+        word
+    }))
 }
 
 /// What decides how each part of a bubble's text looks. Ranges are byte
@@ -2119,7 +2156,7 @@ fn line_spans(line: &str, start: usize, paint: &Paint) -> Vec<Span<'static>> {
         .windows(2)
         .map(|w| {
             let at = start + w[0];
-            let mut text = line[w[0]..w[1]].to_string();
+            let mut text = term::spaced(&line[w[0]..w[1]]).into_owned();
             let mut s = paint.style;
             if let Some(styled) = styles.iter().find(|s| s.range.contains(&at)) {
                 s = paint.format(s, styled.format);
@@ -3077,6 +3114,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thai_lao_khmer_and_burmese_wrap_between_the_words_they_write_without_spaces() {
+        // Two words in each; the second is too wide to start on the first
+        // line, so a line cut mid-word would take part of it.
+        for (first, second) in [
+            ("สวัสดี", "ครับ"),
+            ("ຂອບໃຈ", "ຫຼາຍ"),
+            ("អរគុណ", "ច្រើន"),
+            ("ကျေးဇူးတင်", "ပါတယ်"),
+        ] {
+            let lines = wrap(&format!("{first}{second}"), first.width() + 1);
+            assert_eq!(lines[0].0, first, "{first}{second}");
+        }
+    }
+
+    #[test]
+    fn a_script_with_no_words_known_or_no_font_is_cut_at_the_edge_losing_nothing() {
+        // Tai Tham, New Tai Lue and Tai Viet are written without spaces too,
+        // with no word list to break them by; then Balinese, a private-use
+        // character no font has, one Unicode hasn't assigned yet, and
+        // Chinese, Japanese and Tibetan, which break by rules of their own.
+        for first in [
+            '\u{1A20}', '\u{1980}', '\u{AA80}', '\u{1B13}', '\u{E000}', '\u{2FE0}', '\u{4E00}',
+            '\u{3042}', '\u{0F40}',
+        ] {
+            let text: String = (0..20)
+                .filter_map(|i| char::from_u32(first as u32 + i % 18))
+                .collect();
+            let lines = wrap(&text, 7);
+            assert!(lines.len() >= 3, "{text:?} in {lines:?}");
+            for (line, start) in &lines {
+                assert!(line.width() <= 7, "{line:?} of {text:?}");
+                assert_eq!(&text[*start..*start + line.len()], line);
+            }
+            let rejoined: String = lines.iter().map(|(line, _)| line.as_str()).collect();
+            assert_eq!(rejoined, text);
+        }
+    }
+
     /// Plain text with these links, search matches (on yellow) and formatting.
     fn paint<'a>(
         links: &'a [Range<usize>],
@@ -3526,6 +3602,61 @@ mod tests {
         );
         eprintln!("200 messages of 4095 rows: {took:?}");
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_chat_of_khmer_draws_a_frame_in_good_time() {
+        let mut open = OpenChat::new(42);
+        let sentence = "ព្រះរាជាណាចក្រកម្ពុជាជាប្រទេសមួយនៅអាស៊ីអាគ្នេយ៍ ";
+        let text = sentence.repeat(12);
+        for id in 1..=50 {
+            open.messages.insert(id, msg(false, 1_790_000_000, &text));
+        }
+        let started = std::time::Instant::now();
+        render_buffer(&mut open, false, &mut images());
+        let took = started.elapsed();
+        // ICU4X's LSTM model took 3.7 s here in a development build, and
+        // English text of the same length 35 ms.
+        eprintln!("a frame of 50 Khmer messages: {took:?}");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_khmer_bubble_lays_out_the_columns_its_letters_are_drawn_in() {
+        let mut open = OpenChat::new(42);
+        let text = "ក្នុង ប្រព័ន្ធ កិច្ចការ";
+        // The widest line, with the time beside the last.
+        open.messages
+            .insert(1, msg(false, 1_790_000_000, &format!("{text}\nok")));
+        let buf = render_buffer(&mut open, false, &mut images());
+        // One column each to ratatui, two to terminals, which drew the
+        // letter after each over its second and Ghostty then erased it.
+        let mut wide = Vec::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width - 1 {
+                let (cell, next) = (&buf[(x, y)], &buf[(x + 1, y)]);
+                if ["ក្នុ", "ន្ធ", "ច្ច"].contains(&cell.symbol()) {
+                    assert_eq!(next.symbol(), "\u{a0}", "after {}", cell.symbol());
+                    assert_eq!(next.bg, cell.bg, "in the bubble");
+                    wide.push(cell.symbol().to_string());
+                }
+            }
+        }
+        assert_eq!(wide, ["ក្នុ", "ន្ធ", "ច្ច"]);
+        let read = |y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let symbol = buf[(x, y)].symbol();
+                row.push_str(symbol);
+                x += u16::try_from(symbol.width().max(1)).unwrap();
+            }
+            row.replace('\u{a0}', "")
+        };
+        assert!(
+            (0..buf.area.height).any(|y| read(y).contains(text)),
+            "all of it"
+        );
     }
 
     #[test]

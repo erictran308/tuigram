@@ -1405,7 +1405,7 @@ impl App {
             // A video sticker under the cursor plays; one left behind stops.
             self.update_sticker_focus();
             if failed.is_none()
-                && let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut self))
+                && let Err(e) = crate::term::draw(terminal, |frame| ui::draw(frame, &mut self))
             {
                 failed = Some(e.into());
                 self.hang_up();
