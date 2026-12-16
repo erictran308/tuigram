@@ -10,6 +10,10 @@ use crate::messages::{MediaFile, Msg, Preview};
 /// window.
 pub const SIZES: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
 
+/// Where in [`SIZES`] a photo opens over SSH: half the window, a quarter of
+/// its pixels, since every one crosses the connection. `j` still fills it.
+pub const OVER_SSH: usize = 1;
+
 /// A photo shown in the viewer.
 pub struct PhotoView {
     pub chat_id: i64,
@@ -53,6 +57,13 @@ impl PhotoView {
             cant_copy: cant_copy(msg),
             zoom: None,
         })
+    }
+
+    /// As the viewer first shows it: filling the window, or over SSH at
+    /// [`OVER_SSH`].
+    pub fn at_first_size(mut self, over_ssh: bool) -> Self {
+        self.zoom = over_ssh.then_some(OVER_SSH);
+        self
     }
 
     /// How big it is, as a share of the size that fills the window.

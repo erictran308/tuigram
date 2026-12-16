@@ -44,6 +44,8 @@ pub enum ClipboardEvent {
 
 /// A photo decoded off the UI thread, back to be put on the clipboard.
 pub struct Decoded {
+    /// The copy it's for, as the app counts them.
+    pub copy: u64,
     /// What the toast calls it.
     pub label: String,
     pub image: Result<RgbaImage, String>,
@@ -137,7 +139,7 @@ impl Clipboard {
     /// [`Decoded`] for [`Self::copy_image`]. One from this computer, such as
     /// a photo you sent, may be as big as Telegram takes a photo (see
     /// `images::open_photo`).
-    pub fn decode_image(&self, path: String, label: String) {
+    pub fn decode_image(&self, path: String, label: String, copy: u64) {
         let tx = self.tx.clone();
         let tdlib_dirs = Arc::clone(&self.tdlib_dirs);
         tokio::task::spawn_blocking(move || {
@@ -147,7 +149,7 @@ impl Clipboard {
             let image = crate::images::contained(open)
                 .map(|i| i.to_rgba8())
                 .map_err(|e| e.to_string());
-            let _ = tx.send(ClipboardEvent::Decoded(Decoded { label, image }));
+            let _ = tx.send(ClipboardEvent::Decoded(Decoded { copy, label, image }));
         });
     }
 

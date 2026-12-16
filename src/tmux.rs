@@ -119,6 +119,11 @@ pub struct Clients {
 }
 
 impl Clients {
+    /// None shows the pane, as in a detached session.
+    pub fn is_empty(&self) -> bool {
+        self.pids.is_empty()
+    }
+
     /// The one kind of terminal they all are, if tmux knows it.
     pub fn kind(&self) -> Option<&str> {
         let mut kinds = self.kinds.iter();
