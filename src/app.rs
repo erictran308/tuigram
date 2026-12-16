@@ -218,6 +218,14 @@ pub enum Target {
     Text(String),
 }
 
+/// What `App::open_externally` hands to another app.
+#[derive(Clone, Copy)]
+enum Outside<'a> {
+    Link(&'a str),
+    /// A downloaded file, by its path.
+    File(&'a str),
+}
+
 impl Target {
     pub fn label(&self) -> &str {
         match self {
@@ -2070,7 +2078,7 @@ impl App {
                 let place = (chat_id, topic);
                 // With no browser to show it, TDLib needn't keep it alive.
                 if let Some(url) = self.web_app_to_open(place, &asked, since, launch_id, &url)
-                    && !self.open_externally(&url)
+                    && !self.open_externally(Outside::Link(&url))
                     && let Some(launch) = self.web_app.take()
                 {
                     self.tg.close_web_app(launch);
@@ -7838,7 +7846,7 @@ impl App {
                 self.confirm = Some(confirm);
             }
             link => {
-                self.open_externally(&link.url);
+                self.open_externally(Outside::Link(&link.url));
             }
         }
     }
@@ -7848,7 +7856,7 @@ impl App {
     fn open_downloaded(&mut self, path: String) {
         mark_downloaded(&path);
         if safe_to_open(&path) {
-            self.open_externally(&path);
+            self.open_externally(Outside::File(&path));
             return;
         }
         let name = file_name(&path);
@@ -7915,15 +7923,16 @@ impl App {
     /// `false` if nothing could be started to open it, which is then said.
     /// Over SSH this computer is the server: a link goes to the clipboard
     /// of the one you're at, through the terminal, and a file stays put.
-    fn open_externally(&mut self, target: &str) -> bool {
+    fn open_externally(&mut self, outside: Outside) -> bool {
+        let (Outside::Link(target) | Outside::File(target)) = outside;
         if self.over_ssh {
-            if link_host(target).is_none() {
+            let Outside::Link(url) = outside else {
                 self.say_on_the_server(target);
                 return false;
-            }
-            return match self.clipboard.copy_text(target) {
+            };
+            return match self.clipboard.copy_text(url) {
                 Ok(_) => {
-                    self.show_toast(lang::t("Link copied: open it on your computer"), target);
+                    self.show_toast(lang::t("Link copied: open it on your computer"), url);
                     true
                 }
                 Err(e) => {
@@ -7951,8 +7960,11 @@ impl App {
             {
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
-                        Confirmed::OpenFile(target) | Confirmed::OpenLink(target) => {
-                            self.open_externally(&target);
+                        Confirmed::OpenFile(path) => {
+                            self.open_externally(Outside::File(&path));
+                        }
+                        Confirmed::OpenLink(url) => {
+                            self.open_externally(Outside::Link(&url));
                         }
                         Confirmed::Edit { id, text } => self.start_edit(id, text),
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
@@ -15840,6 +15852,19 @@ mod tests {
             toast.title.contains("open it on your computer"),
             "{}",
             toast.title
+        );
+        // So is one only Telegram's apps open, which a bot's button can give.
+        let telegram = "tg://resolve?domain=somebot&start=go";
+        app.open_link_outside(Link {
+            url: telegram.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take();
+        assert_eq!(
+            toast.map(|t| t.detail).as_deref(),
+            Some(telegram),
+            "{:?}",
+            app.status
         );
 
         // A file stays on the server: where it is is said, nothing is run.
