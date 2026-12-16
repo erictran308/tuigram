@@ -3300,6 +3300,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             )
         }
         _ if app.chat_info.is_some() => (normal, lang::t("  `Esc` close")),
+        _ if app.comments.is_some() => (
+            normal,
+            lang::t(
+                "  `j/k` newer/older · `i` write a comment · `Enter` send one that failed again · `y` copy · `g/G` oldest/newest · `Esc` close",
+            ),
+        ),
         _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
             Span::from(lang::t(" VISUAL "))
                 .fg(colors.bg)

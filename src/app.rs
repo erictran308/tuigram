@@ -2566,12 +2566,8 @@ impl App {
                     }
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::MessageSendFailed(u) => {
@@ -2585,12 +2581,8 @@ impl App {
                     self.give_back_scheduled(&u.message, &u.error.message);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::File(u) => {
@@ -2599,8 +2591,10 @@ impl App {
                 }
             }
             Update::MessageContent(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_content(u.message_id, &u.new_content);
+                }
+                if let Some(open) = self.open.as_ref().filter(|o| o.chat_id == u.chat_id) {
                     // Edited to another photo, or to no photo at all.
                     let msg = open.messages.get(&u.message_id);
                     if self
@@ -2637,9 +2631,11 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_edited(u.message_id);
                     open.set_keyboard(u.message_id, u.reply_markup.as_ref());
+                }
+                if self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id) {
                     // Its buttons may be other ones now.
                     if self
                         .button_menu
@@ -2657,19 +2653,8 @@ impl App {
                 }
             }
             Update::MessageInteractionInfo(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_reactions(u.message_id, u.interaction_info.as_ref());
-                }
-            }
-            Update::DeleteMessages(u)
-                if u.is_permanent
-                    && self
-                        .comments
-                        .as_ref()
-                        .is_some_and(|c| c.open.chat_id == u.chat_id) =>
-            {
-                if let Some(comments) = self.comments.as_mut() {
-                    comments.open.remove(&u.message_ids);
                 }
             }
             Update::DeleteMessages(u) if u.is_permanent => {
@@ -2715,8 +2700,10 @@ impl App {
                 }) {
                     self.text_select = None;
                 }
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.remove(&u.message_ids);
+                }
+                if self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id) {
                     // A popup about one of them would act on a message
                     // that's gone.
                     let gone = |id: i64| u.message_ids.contains(&id);
@@ -6112,7 +6099,9 @@ impl App {
     /// Enter on a message Telegram didn't take sends it again, with the
     /// rest of its album. Returns whether the cursor was on one.
     fn resend_selected(&mut self) -> bool {
-        let Some(open) = self.open.as_ref() else {
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let in_comments = comments.is_some();
+        let Some(open) = comments.or(self.open.as_ref()) else {
             return false;
         };
         let Some((id, msg)) = open
@@ -6126,8 +6115,11 @@ impl App {
         };
         let (chat_id, ids) = (open.chat_id, open.retry_ids(*id));
         if !can_retry {
-            self.status =
-                Some(lang::t("Telegram won't take this message again: `d` deletes it").into());
+            self.status = Some(match in_comments {
+                // No `d` there.
+                true => lang::t("Telegram won't take this comment again: `y` copies it").into(),
+                false => lang::t("Telegram won't take this message again: `d` deletes it").into(),
+            });
         } else if let Some(why) = self.cant_send(chat_id) {
             self.status = Some(why);
         } else {
@@ -8233,6 +8225,14 @@ impl App {
         }
     }
 
+    /// Where chat `chat_id`'s messages are shown: the chat open, and the
+    /// comments over it, which are messages of the discussion group.
+    fn shown_of(&mut self, chat_id: i64) -> impl Iterator<Item = &mut OpenChat> {
+        let comments = self.comments.as_mut().map(|c| &mut c.open);
+        let shown = self.open.as_mut().into_iter().chain(comments);
+        shown.filter(move |o| o.chat_id == chat_id)
+    }
+
     /// `c`: a channel post's comments, over the messages, once TDLib says
     /// where they are.
     fn open_comments(&mut self) {
@@ -8287,6 +8287,10 @@ impl App {
             }
             KeyCode::Char('i') if comments.thread.is_some() => {
                 self.open_prompt(PromptKind::Comment);
+                return;
+            }
+            KeyCode::Enter => {
+                self.resend_selected();
                 return;
             }
             KeyCode::Char('y') => {
@@ -10704,6 +10708,103 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_follows_what_telegram_says_of_it_while_the_comments_are_up() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-updates");
+        app.focus = Focus::Messages;
+        let mut comments = crate::comments::Comments::new((-100, 7));
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        app.comments = Some(comments);
+        let comment = |id, state| types::Message {
+            is_outgoing: true,
+            sending_state: state,
+            topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                message_thread_id: 9,
+            })),
+            ..tdlib_text(-500, id, "nice post")
+        };
+        let state = |app: &App, id| {
+            let open = &app.comments.as_ref().unwrap().open;
+            open.messages.get(&id).map(|m| m.state)
+        };
+        let pending = || Some(enums::MessageSendingState::Pending(Default::default()));
+        let error = || types::Error {
+            code: 400,
+            message: "CHAT_WRITE_FORBIDDEN".into(),
+        };
+        let failed = |can_retry| {
+            Some(enums::MessageSendingState::Failed(
+                types::MessageSendingStateFailed {
+                    error: error(),
+                    can_retry,
+                    need_another_sender: false,
+                    need_another_reply_quote: false,
+                    need_drop_reply: false,
+                    required_paid_message_star_count: 0,
+                    retry_after: 0.0,
+                },
+            ))
+        };
+        let arrives = |app: &mut App, id| {
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: comment(id, pending()),
+            }));
+        };
+
+        // Sent: it's no longer on its way, under its real id.
+        arrives(&mut app, 50);
+        assert_eq!(state(&app, 50), Some(SendState::Pending));
+        app.on_update(Update::MessageSendSucceeded(
+            types::UpdateMessageSendSucceeded {
+                message: comment(51, None),
+                old_message_id: 50,
+            },
+        ));
+        assert_eq!(state(&app, 50), None);
+        assert_eq!(state(&app, 51), Some(SendState::Sent));
+
+        // Not sent: Enter sends it again, unless Telegram won't take it.
+        for (id, can_retry) in [(60, true), (70, false)] {
+            arrives(&mut app, id);
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message: comment(id + 1, failed(can_retry)),
+                old_message_id: id,
+                error: error(),
+            }));
+            assert_eq!(state(&app, id), None);
+            assert_eq!(state(&app, id + 1), Some(SendState::Failed { can_retry }));
+            app.status = None;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let refused = app.status.take();
+            assert_eq!(refused.is_none(), can_retry, "{refused:?}");
+        }
+
+        // Edited, reacted to, deleted.
+        app.on_update(Update::MessageContent(types::UpdateMessageContent {
+            chat_id: -500,
+            message_id: 51,
+            new_content: tdlib_text(-500, 51, "great post").content,
+        }));
+        app.on_update(Update::MessageEdited(types::UpdateMessageEdited {
+            chat_id: -500,
+            message_id: 51,
+            edit_date: 1,
+            reply_markup: None,
+        }));
+        let msg = &app.comments.as_ref().unwrap().open.messages[&51];
+        assert_eq!((msg.text.as_str(), msg.edited), ("great post", true));
+        app.on_update(Update::DeleteMessages(types::UpdateDeleteMessages {
+            chat_id: -500,
+            message_ids: vec![51],
+            is_permanent: true,
+            from_cache: false,
+        }));
+        assert_eq!(state(&app, 51), None);
+        assert_eq!(state(&app, 61), Some(SendState::Failed { can_retry: true }));
+    }
+
+    #[test]
     fn y_copies_a_comment_unless_its_group_doesnt_allow_copying() {
         let mut app = test_app("comments-copy");
         app.focus = Focus::Messages;
@@ -10782,6 +10883,8 @@ mod tests {
             screen.iter().any(|r| r.contains("message 3")),
             "{screen:#?}"
         );
+        let status = screen.last().unwrap();
+        assert!(status.contains("i write a comment"), "its keys: {status}");
 
         // `i` writes a comment in the prompt, whose Esc leaves the comments up.
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);

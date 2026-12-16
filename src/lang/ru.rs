@@ -275,6 +275,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "tuigram не умеет показывать то, что видно только пока открыто"
         }
         "Nothing to open in this message" => "В этом сообщении нечего открыть",
+        "Telegram won't take this comment again: `y` copies it" => {
+            "Telegram не примет этот комментарий снова: `y` копирует его"
+        }
         "Telegram won't take this message again: `d` deletes it" => {
             "Telegram не примет это сообщение снова: `d` удаляет его"
         }
@@ -999,8 +1002,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages in secret chats have no links" => "У сообщений в секретных чатах нет ссылок",
         "No link to this message: " => "Нет ссылки на это сообщение: ",
         "Copy the text, a link, or the photo or file" => "Скопировать текст, ссылку, фото или файл",
-        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes" => {
-            "Показать комментарии к посту канала (💬 у времени): `j`/`k` двигаться, `i` написать, `y` скопировать, `Esc` закрыть"
+        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `Enter` sends one that failed again, `y` copies one, `Esc` closes" => {
+            "Показать комментарии к посту канала (💬 у времени): `j`/`k` двигаться, `i` написать, `Enter` отправить неотправленный снова, `y` скопировать, `Esc` закрыть"
         }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
         "Show the text to select part of it and copy that" => {
@@ -1534,6 +1537,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
         }
         "  `Esc` close" => "  `Esc` закрыть",
+        "  `j/k` newer/older · `i` write a comment · `Enter` send one that failed again · `y` copy · `g/G` oldest/newest · `Esc` close" => {
+            "  `j/k` новее/старее · `i` написать комментарий · `Enter` отправить неотправленный снова · `y` копировать · `g/G` первый/последний · `Esc` закрыть"
+        }
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
             "  `y` скопировать · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"

@@ -141,7 +141,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "c",
                 lang::key(
-                    "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes",
+                    "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `Enter` sends one that failed again, `y` copies one, `Esc` closes",
                 ),
             ),
             (

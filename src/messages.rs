@@ -56,7 +56,7 @@ pub enum Sender {
     Chat(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendState {
     Sent,
     /// Still on its way to the server, under a temporary id.
