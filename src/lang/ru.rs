@@ -1532,9 +1532,6 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
         }
-        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
-            "  `j/k` перемещение · `Tab` или `h/l` реакция · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
-        }
         "  `Esc` close" => "  `Esc` закрыть",
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
@@ -1665,6 +1662,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             " `Tab` реакция · `Enter` написать · `Esc` закрыть "
         }
         " `Enter` write to · `Esc` close " => " `Enter` написать · `Esc` закрыть ",
+        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `j/k` перемещение · `Tab` или `h/l` реакция · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
+        }
+        " `Tab` reaction · `Esc` close " => " `Tab` реакция · `Esc` закрыть ",
+        "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` или `h/l` реакция · `Esc` закрыть",
         "reactions|All" => "Все",
         "Telegram didn't send them · j tries again" => "Telegram их не прислал · j — ещё раз",
         // video.rs

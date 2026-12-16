@@ -1478,9 +1478,6 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
         }
-        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
-            "  `j/k` di chuyển · `Tab` hoặc `h/l` biểu cảm · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
-        }
         "  `Esc` close" => "  `Esc` đóng",
         " VISUAL " => " CHỌN ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
@@ -1612,6 +1609,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             " `Tab` biểu cảm · `Enter` nhắn tin · `Esc` đóng "
         }
         " `Enter` write to · `Esc` close " => " `Enter` nhắn tin · `Esc` đóng ",
+        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `j/k` di chuyển · `Tab` hoặc `h/l` biểu cảm · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
+        }
+        " `Tab` reaction · `Esc` close " => " `Tab` biểu cảm · `Esc` đóng ",
+        "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` hoặc `h/l` biểu cảm · `Esc` đóng",
         "Telegram didn't send them · j tries again" => {
             "Telegram chưa gửi danh sách · j để thử lại"
         }

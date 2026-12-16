@@ -7375,7 +7375,9 @@ impl App {
         let Some((list, open)) = self.who_reacted.as_mut().zip(self.open.as_ref()) else {
             return;
         };
-        if open.chat_id != list.chat_id || chat_id != list.chat_id {
+        // What isn't loaded says nothing about its reactions.
+        let loaded = open.messages.contains_key(&list.message_id);
+        if open.chat_id != list.chat_id || chat_id != list.chat_id || !loaded {
             return;
         }
         let listed = open.reactions_to_list(list.message_id);
@@ -10790,6 +10792,26 @@ mod tests {
             .collect()
     }
 
+    /// TDLib's answer to the page `gr` asked for: `who`, with their
+    /// reactions.
+    fn who_reacted_answer(app: &mut App, who: Vec<(i64, crate::reactions::ReactionKind)>) {
+        let list = app.who_reacted.as_ref().unwrap();
+        let (chat_id, request) = (list.chat_id, list.asking.expect("a page asked for"));
+        let added = who
+            .into_iter()
+            .map(|(id, kind)| crate::who_reacted::Added {
+                who: Sender::User(id),
+                kind,
+                date: 0,
+            })
+            .collect();
+        app.on_tg(TgEvent::AddedReactions {
+            chat_id,
+            request,
+            page: Some((added, String::new())),
+        });
+    }
+
     #[test]
     fn who_reacted_closes_once_its_message_is_deleted() {
         let mut app = test_app("who-reacted-deleted");
@@ -10811,47 +10833,94 @@ mod tests {
     }
 
     #[test]
-    fn the_status_bar_says_what_keys_do_in_who_reacted() {
+    fn who_reacted_offers_only_the_keys_that_do_something() {
         let mut app = test_app("who-reacted-hints");
         app.focus = Focus::Messages;
-        let rows = screen_rows(&mut app, 250);
-        let status = rows.last().unwrap();
+        let status = screen_rows(&mut app, 250).pop().unwrap();
         assert!(status.contains("gr who reacted"), "{status}");
-        who_reacted_open(&mut app, vec![reaction("👍", 2), reaction("🔥", 1)]);
-        let rows = screen_rows(&mut app, 250);
-        let status = rows.last().unwrap();
-        assert!(
-            status.contains("write to them") && !status.contains("reply"),
-            "{status}"
-        );
-    }
-
-    #[test]
-    fn who_reacted_offers_tab_only_with_tabs_to_go_to() {
-        let mut app = test_app("who-reacted-tab-hint");
         // The popup's border, and the status bar.
         let hints = |app: &mut App| {
             let rows = screen_rows(app, 250);
             let top = rows.iter().position(|r| r.contains(" Reactions ")).unwrap();
             let bottom = top + rows[top..].iter().position(|r| r.contains('╯')).unwrap();
-            (rows[bottom].clone(), rows.last().unwrap().clone())
+            [rows[bottom].clone(), rows.last().unwrap().clone()]
         };
-        who_reacted_open(&mut app, vec![reaction("👍", 2)]);
-        let (border, status) = hints(&mut app);
-        assert!(
-            !border.contains("Tab") && border.contains("Enter"),
-            "{border}"
-        );
-        assert!(
-            !status.contains("Tab") && status.contains("Enter"),
-            "{status}"
-        );
+        let user = *app.users.keys().next().unwrap();
+        let thumbs = crate::reactions::ReactionKind::Emoji("👍".into());
+        for reactions in [
+            vec![reaction("👍", 2)],
+            vec![reaction("👍", 2), reaction("🔥", 1)],
+        ] {
+            let tabs = reactions.len() > 1;
+            app.who_reacted = None;
+            who_reacted_open(&mut app, reactions);
+            for hints in hints(&mut app) {
+                assert_eq!(hints.contains("Tab"), tabs, "{hints}");
+                assert!(!hints.contains("Enter"), "nobody to write to yet: {hints}");
+                assert!(hints.contains("Esc") && !hints.contains("j/k"), "{hints}");
+            }
+            who_reacted_answer(&mut app, vec![(user, thumbs.clone())]);
+            for hints in hints(&mut app) {
+                assert_eq!(hints.contains("Tab"), tabs, "{hints}");
+                assert!(hints.contains("Enter"), "{hints}");
+            }
+            let status = screen_rows(&mut app, 250).pop().unwrap();
+            assert!(
+                status.contains("write to them") && status.contains("j/k"),
+                "{status}"
+            );
+            assert!(
+                !status.contains("reply"),
+                "not the messages' keys: {status}"
+            );
+        }
+    }
 
-        app.who_reacted = None;
-        who_reacted_open(&mut app, vec![reaction("👍", 2), reaction("🔥", 1)]);
-        let (border, status) = hints(&mut app);
-        assert!(border.contains("Tab"), "{border}");
-        assert!(status.contains("Tab"), "{status}");
+    #[test]
+    fn who_reacted_stays_up_while_its_message_is_unloaded() {
+        let mut app = test_app("who-reacted-unloaded");
+        let (chat_id, id) = who_reacted_open(&mut app, vec![reaction("👍", 2)]);
+        app.open.as_mut().unwrap().messages.remove(&id);
+        app.on_tg(TgEvent::Update(Box::new(Update::MessageInteractionInfo(
+            tdlib_rs::types::UpdateMessageInteractionInfo {
+                chat_id,
+                message_id: id,
+                interaction_info: None,
+            },
+        ))));
+        assert!(app.who_reacted.is_some(), "nothing says its reactions went");
+    }
+
+    #[test]
+    fn who_reacted_lines_names_up_after_reactions_of_any_width() {
+        let mut app = test_app("who-reacted-columns");
+        let custom = crate::reactions::ReactionKind::Custom(5);
+        let reactions = vec![
+            reaction("👍", 1),
+            crate::reactions::Reaction {
+                kind: custom.clone(),
+                count: 1,
+                chosen: false,
+            },
+        ];
+        who_reacted_open(&mut app, reactions);
+        let users: Vec<(i64, String)> = app
+            .users
+            .iter()
+            .take(2)
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        let thumbs = crate::reactions::ReactionKind::Emoji("👍".into());
+        who_reacted_answer(&mut app, vec![(users[0].0, thumbs), (users[1].0, custom)]);
+        let screen = grid(&mut app, 120);
+        let top = screen_rows(&mut app, 120)
+            .iter()
+            .position(|r| r.contains(" Reactions "))
+            .unwrap() as u16;
+        let rows = top + 3..top + 5;
+        let (first, _) = cell_of(&screen, rows.clone(), &users[0].1);
+        let (second, _) = cell_of(&screen, rows, &users[1].1);
+        assert_eq!(first, second, "{screen:?}");
     }
 
     #[test]

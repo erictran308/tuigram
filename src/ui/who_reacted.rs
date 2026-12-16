@@ -30,10 +30,7 @@ pub(super) fn draw(
     // Borders, the tabs and a blank row under them.
     let height = rows.saturating_add(4).min(area.height);
     let popup = center(area, width, height);
-    let keys = match list.has_tabs() {
-        true => lang::t(" `Tab` reaction · `Enter` write to · `Esc` close "),
-        false => lang::t(" `Enter` write to · `Esc` close "),
-    };
+    let keys = keys(list)[0];
     let block = popup_block(lang::t(" Reactions "), keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
@@ -76,6 +73,29 @@ pub(super) fn draw(
         rows_area,
         &mut ListState::default().with_selected(Some(list.selected)),
     );
+}
+
+/// What the keys do, for the popup's border and then the status bar: moving
+/// and Enter only with someone listed, Tab only with tabs to go to.
+pub(super) fn keys(list: &WhoReacted) -> [&'static str; 2] {
+    let [border, status] = match (list.rows.is_empty(), list.has_tabs()) {
+        (false, true) => [
+            lang::key(" `Tab` reaction · `Enter` write to · `Esc` close "),
+            lang::key(
+                "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close",
+            ),
+        ],
+        (false, false) => [
+            lang::key(" `Enter` write to · `Esc` close "),
+            lang::key("  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close"),
+        ],
+        (true, true) => [
+            lang::key(" `Tab` reaction · `Esc` close "),
+            lang::key("  `Tab` or `h/l` reaction · `Esc` close"),
+        ],
+        (true, false) => [lang::key(" `Esc` close "), lang::key("  `Esc` close")],
+    };
+    [lang::t(border), lang::t(status)]
 }
 
 /// " All 12  ❤️ 8  👍 4 ", the one picked in the accent. When they don't all
@@ -122,7 +142,12 @@ fn row(
         Sender::User(id) => chats.user_badge(id),
         Sender::Chat(id) => chats.badge(id),
     };
-    let emoji = format!("{} ", list.label(&added.kind));
+    // Custom emoji are one column, the rest two.
+    let label = list.label(&added.kind);
+    let emoji = format!(
+        "{label}{} ",
+        " ".repeat(2usize.saturating_sub(label.width()))
+    );
     let when = when(added.date);
     let mine = if me { lang::t(" (me)") } else { "" };
     let badge_w = badge.map_or(0, |b| b.mark().width());

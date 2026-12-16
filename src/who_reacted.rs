@@ -150,10 +150,11 @@ impl WhoReacted {
             self.failed = true;
             return;
         };
-        let Some((message_id, _)) = self.next.take() else {
+        let Some((message_id, asked)) = self.next.take() else {
             return;
         };
-        let more = !next.is_empty();
+        // An offset that comes back would go in circles.
+        let more = !next.is_empty() && next != asked;
         self.rows.extend(added);
         self.next = match more {
             true => Some((message_id, next)),
@@ -347,6 +348,16 @@ mod tests {
         let list = WhoReacted::new(-100, 7, vec![(7, reactions)]);
         assert_eq!((list.label(&a), list.label(&b)), ("✦1".into(), "✦2".into()));
         assert_eq!(list.label(&heart()), heart().label());
+    }
+
+    #[test]
+    fn an_offset_that_comes_back_ends_the_paging() {
+        let mut list = WhoReacted::new(-100, 7, vec![(7, vec![of(heart(), 3)])]);
+        list.page_to_ask(1);
+        list.add_page(1, page(1..=1, "a"));
+        assert_eq!(list.page_to_ask(2), Some((7, None, "a".into())));
+        list.add_page(2, page(2..=2, "a"));
+        assert_eq!(list.page_to_ask(3), None, "it would go in circles");
     }
 
     #[test]

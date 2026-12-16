@@ -3327,21 +3327,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             )
         }
         _ if app.chat_info.is_some() => (normal, lang::t("  `Esc` close")),
-        _ if app
-            .who_reacted
-            .as_ref()
-            .is_some_and(crate::who_reacted::WhoReacted::has_tabs) =>
-        {
-            (
-                normal,
-                lang::t(
-                    "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close",
-                ),
-            )
-        }
         _ if app.who_reacted.is_some() => (
             normal,
-            lang::t("  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close"),
+            app.who_reacted
+                .as_ref()
+                .map_or("", |list| who_reacted::keys(list)[1]),
         ),
         _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
             Span::from(lang::t(" VISUAL "))

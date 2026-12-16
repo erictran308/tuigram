@@ -1421,8 +1421,7 @@ impl Tg {
 
     /// A page of who added reaction `kind` to a message, or any reaction,
     /// from `offset` (empty for the first). The next offset is empty once
-    /// TDLib sends nobody, so an offset going in circles can't ask forever,
-    /// even past reactions that can't be named.
+    /// TDLib sends nobody, though not when none it sent can be named.
     pub fn added_reactions(
         &self,
         chat_id: i64,
