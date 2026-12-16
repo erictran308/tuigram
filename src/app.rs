@@ -10111,6 +10111,34 @@ mod tests {
     }
 
     #[test]
+    fn in_vietnamese_the_help_popup_is_searched_without_accents() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search-vi");
+        crate::lang::set(crate::lang::Lang::Vi);
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Char('/'), none);
+        for c in "tra loi".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let rows = grid(&mut app, 120).into_iter();
+        let shown: Vec<String> = rows.map(|r| r.into_iter().collect()).collect();
+        assert!(
+            shown
+                .iter()
+                .any(|r| r.contains("Đến tin nhắn được trả lời")),
+            "{shown:#?}"
+        );
+        // The settings too: "giao dien" is the themes' heading.
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        for c in "giao dien".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let labels = ui::setting_labels(&app.sounds, &app.themes);
+        let listed = app.settings_menu.as_ref().unwrap().listed(&labels);
+        assert!(listed.contains(&SettingsMenu::themes(&app.sounds)));
+    }
+
+    #[test]
     fn the_settings_popup_takes_the_mouse() {
         let dir = std::env::temp_dir().join(format!("tuigram-mouse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
