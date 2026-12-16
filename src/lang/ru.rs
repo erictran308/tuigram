@@ -265,6 +265,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Nothing to go forward to" => "Некуда идти вперёд",
         "Wait until it's sent" => "Дождитесь отправки",
         "This message wasn't sent" => "Это сообщение не отправлено",
+        "Telegram says who saw it only of your own messages" => {
+            "Telegram показывает, кто видел, только для ваших сообщений"
+        }
+        "Read: {when}" => "Прочитано: {when}",
         "You can't pin messages here" => "Здесь нельзя закреплять сообщения",
         "No pinned messages in this chat" => "В этом чате нет закреплённых сообщений",
         "Downloading to show in the file manager…" => {
@@ -713,6 +717,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This secret chat has ended" => "Этот секретный чат завершён",
         "off" => "выкл",
         "🔥 once" => "🔥 один раз",
+        // seen.rs, tg.rs
+        "Telegram only says who saw a message in small groups, for about a week" => {
+            "Telegram показывает, кто видел сообщение, только в небольших группах и около недели"
+        }
+        "Not read yet" => "Ещё не прочитано",
+        "Too old: Telegram forgot when" => "Слишком давно: Telegram уже не помнит, когда",
+        "They don't share when they read messages" => "Собеседник скрывает, когда читает сообщения",
+        "You don't share when you read messages, so Telegram doesn't say when they do" => {
+            "Вы скрываете, когда читаете сообщения, поэтому Telegram не показывает это и у других"
+        }
         // service.rs
         "joined via an invite link" => "вступил(а) в группу по ссылке-приглашению",
         "you|joined via an invite link" => "вступили в группу по ссылке-приглашению",
@@ -1022,6 +1036,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Закреплённые: Enter — перейти, P — открепить"
         }
+        "Who has seen your message, in a small group, or when they read it, in a chat with one person" => {
+            "Кто видел ваше сообщение в небольшой группе, или когда его прочитали в чате с одним человеком"
+        }
         "Go to the message a reply answers" => "К сообщению, на которое отвечает этот ответ",
         "Go to the first unread message, under the \"Unread messages\" line" => {
             "К первому непрочитанному, под чертой «Непрочитанные сообщения»"
@@ -1185,6 +1202,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Subscribers" => "Подписчики",
         "Members" => "Участники",
         "Nobody to show" => "Некого показать",
+        // ui/seen.rs
+        "Seen by" => "Просмотрели",
+        "Played by" => "Воспроизвели",
+        "Nobody yet" => "Пока никто",
+        // ui/info.rs
         "secret chat" => "секретный чат",
         "channel" => "канал",
         "group with topics" => "группа с темами",

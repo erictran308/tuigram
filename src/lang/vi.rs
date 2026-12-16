@@ -586,6 +586,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "The message it answers was deleted" => "Tin nhắn được trả lời đã bị xóa",
         "This message wasn't sent" => "Tin nhắn này chưa gửi được",
+        "Telegram says who saw it only of your own messages" => {
+            "Telegram chỉ cho biết ai đã xem tin nhắn của chính bạn"
+        }
+        "Read: {when}" => "Đã đọc: {when}",
         "Wait until it's sent" => "Hãy đợi tin nhắn được gửi xong",
         // notify.rs
         // pins.rs
@@ -694,6 +698,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This secret chat has ended" => "Cuộc trò chuyện bí mật này đã kết thúc",
         "off" => "tắt",
         "🔥 once" => "🔥 một lần",
+        // seen.rs, tg.rs
+        "Telegram only says who saw a message in small groups, for about a week" => {
+            "Telegram chỉ cho biết ai đã xem tin nhắn trong nhóm nhỏ, trong khoảng một tuần"
+        }
+        "Not read yet" => "Chưa đọc",
+        "Too old: Telegram forgot when" => "Tin đã cũ: Telegram không còn lưu thời điểm đọc",
+        "They don't share when they read messages" => "Họ không chia sẻ thời điểm đọc tin nhắn",
+        "You don't share when you read messages, so Telegram doesn't say when they do" => {
+            "Bạn không chia sẻ thời điểm đọc tin nhắn, nên Telegram cũng không cho biết của họ"
+        }
         // service.rs
         "joined via an invite link" => "đã tham gia qua liên kết mời",
         "joined, approved by an admin" => "đã tham gia, được quản trị viên phê duyệt",
@@ -971,6 +985,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Tin nhắn đã ghim: Enter để đi đến, P để bỏ ghim"
         }
+        "Who has seen your message, in a small group, or when they read it, in a chat with one person" => {
+            "Ai đã xem tin nhắn của bạn trong nhóm nhỏ, hoặc họ đọc lúc nào trong cuộc trò chuyện với một người"
+        }
         "Go to the message a reply answers" => "Đến tin nhắn được trả lời",
         "Go to the first unread message, under the \"Unread messages\" line" => {
             "Đến tin nhắn chưa đọc đầu tiên, dưới dòng \"Tin nhắn chưa đọc\""
@@ -1138,6 +1155,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Subscribers" => "Người đăng ký",
         "Members" => "Thành viên",
         "Nobody to show" => "Không có ai để hiện",
+        // ui/seen.rs
+        "Seen by" => "Đã xem",
+        "Played by" => "Đã phát",
+        "Nobody yet" => "Chưa có ai",
+        // ui/info.rs
         "secret chat" => "cuộc trò chuyện bí mật",
         "channel" => "kênh",
         "group with topics" => "nhóm có chủ đề",

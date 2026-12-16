@@ -26,6 +26,7 @@ use crate::lang;
 use crate::messages::Sender;
 use crate::reactions::{self, Available, ReactionKind};
 use crate::search::{Has, Query, Who};
+use crate::seen::Seen;
 use crate::stickers::{Source, Sticker};
 use crate::topics::{self, Offset};
 
@@ -122,6 +123,12 @@ pub enum TgEvent {
         chat_id: i64,
         message_id: i64,
         link: Result<String, String>,
+    },
+    /// Who has seen a message of yours; `None` if TDLib couldn't say.
+    Seen {
+        chat_id: i64,
+        message_id: i64,
+        seen: Option<Seen>,
     },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
@@ -1292,6 +1299,40 @@ impl Tg {
                 chat_id,
                 message_id,
                 link,
+            });
+        });
+    }
+
+    /// Who has seen your message `message_id`, in a group, or when the other
+    /// person read it, in a chat with one. TDLib is asked first whether
+    /// Telegram says, so its refusals can be put in tuigram's words.
+    pub fn seen(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let asked = async {
+                let enums::MessageProperties::MessageProperties(can) =
+                    functions::get_message_properties(chat_id, message_id, client_id).await?;
+                if can.can_get_viewers {
+                    let enums::MessageViewers::MessageViewers(seen) =
+                        functions::get_message_viewers(chat_id, message_id, client_id).await?;
+                    return Ok(Seen::by(&seen.viewers));
+                }
+                if can.can_get_read_date {
+                    let date =
+                        functions::get_message_read_date(chat_id, message_id, client_id).await?;
+                    return Ok(Seen::read(&date));
+                }
+                Ok(Seen::No(lang::key(
+                    "Telegram only says who saw a message in small groups, for about a week",
+                )))
+            };
+            let seen: Result<Seen, types::Error> = asked.await;
+            let seen = seen.map_err(|e| tx.send(TgEvent::Error(e.message))).ok();
+            let _ = tx.send(TgEvent::Seen {
+                chat_id,
+                message_id,
+                seen,
             });
         });
     }
