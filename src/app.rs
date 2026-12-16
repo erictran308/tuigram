@@ -951,6 +951,9 @@ pub struct App {
     clipboard: Clipboard,
     /// Files being downloaded to copy when done, by file id.
     pub copying: HashMap<i32, MediaFile>,
+    /// Copies asked for, counted: a photo still decoding for an older one
+    /// isn't copied.
+    copies: u64,
     /// The clipboard is being read for `p`.
     pub pasting: bool,
     pub toast: Option<Toast>,
@@ -1071,6 +1074,8 @@ pub struct App {
     proxy_changes: BTreeMap<u64, ProxyChange>,
     /// First `g` of `gg` was pressed.
     pending_g: bool,
+    /// The message whose link `Y` asked for, by chat and id, until it comes.
+    linking: Option<(i64, i64)>,
     /// Set once quitting started; we exit at this time even if TDLib never answers.
     pub quit_deadline: Option<Instant>,
     /// The terminal window has focus. Terminals that don't report focus
@@ -1171,6 +1176,7 @@ impl App {
             revealing: HashSet::new(),
             clipboard,
             copying: HashMap::new(),
+            copies: 0,
             pasting: false,
             toast: None,
             menu: None,
@@ -1231,6 +1237,7 @@ impl App {
                 .then(|| lang::t("./.env is ignored: only development builds read it").into()),
             connection: None,
             pending_g: false,
+            linking: None,
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1821,6 +1828,11 @@ impl App {
                 message_id,
                 available,
             } => self.on_available_reactions(chat_id, message_id, available),
+            TgEvent::MessageLink {
+                chat_id,
+                message_id,
+                link,
+            } => self.on_message_link(chat_id, message_id, link),
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -3251,6 +3263,7 @@ impl App {
             (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
+            (Focus::Messages, KeyCode::Char('Y')) => self.copy_message_link(),
             (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
@@ -5590,6 +5603,8 @@ impl App {
         self.recording = None;
         // A web app on its way opens only where its button is.
         self.opening_web_app = None;
+        // A link coming after the chat was left would replace what was copied since.
+        self.linking = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -8073,7 +8088,14 @@ impl App {
             return;
         };
         if let Some(why) = viewer::cant_copy(msg).or_else(|| viewer::cant_copy(captioned)) {
-            self.status = Some(why.into());
+            // `Y` still copies a link to it, as Telegram's apps let one be.
+            let linked = msg.destruct.is_none()
+                && captioned.destruct.is_none()
+                && self.chats.has_message_links(open.chat_id);
+            self.status = Some(match linked {
+                true => lang::f("{why}: Y copies a link to it", &[("why", &why)]),
+                false => why.into(),
+            });
             return;
         }
         let mut targets = Vec::new();
@@ -8096,6 +8118,49 @@ impl App {
                     targets,
                     selected: 0,
                 })
+            }
+        }
+    }
+
+    /// `Y`: asks Telegram for a link to the message under the cursor, to
+    /// copy once it comes. A public chat's opens in any browser; others'
+    /// open in Telegram's apps, for people in the chat.
+    fn copy_message_link(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(id) = open.cursor_id() else {
+            return;
+        };
+        if self.chats.is_secret(open.chat_id) {
+            self.status = Some(lang::t("Messages in secret chats have no links").into());
+            return;
+        }
+        let unsent = match open.messages.get(&id).map(|m| &m.state) {
+            Some(SendState::Pending) => Some(lang::t("Wait until it's sent")),
+            Some(SendState::Failed { .. }) => Some(lang::t("This message wasn't sent")),
+            _ => None,
+        };
+        if let Some(why) = unsent {
+            self.status = Some(why.into());
+            return;
+        }
+        let chat_id = open.chat_id;
+        self.drop_copies_on_their_way();
+        self.linking = Some((chat_id, id));
+        self.tg.message_link(chat_id, id);
+    }
+
+    /// The link `Y` asked for: copied if it's still the one wanted.
+    fn on_message_link(&mut self, chat_id: i64, message_id: i64, link: Result<String, String>) {
+        if self.linking != Some((chat_id, message_id)) {
+            return;
+        }
+        self.linking = None;
+        match link {
+            Ok(link) => self.copy_target(Target::Text(link)),
+            Err(why) => {
+                self.status = Some(format!("{}{why}", lang::t("No link to this message: ")));
             }
         }
     }
@@ -8172,9 +8237,18 @@ impl App {
         }
     }
 
+    /// A new copy: one still on its way, a link `Y` asked for or a file
+    /// downloading or decoding, would replace it once it came.
+    fn drop_copies_on_their_way(&mut self) {
+        self.linking = None;
+        self.copying.clear();
+        self.copies += 1;
+    }
+
     /// Text and links are copied at once. Media is downloaded first (TDLib
     /// answers at once if it already is), then copied by `copy_downloaded`.
     fn copy_target(&mut self, target: Target) {
+        self.drop_copies_on_their_way();
         let text = match target {
             Target::Text(text) => text,
             Target::Link(link) => link.url,
@@ -8209,7 +8283,8 @@ impl App {
     /// files as files, so pasting attaches them.
     fn copy_downloaded(&mut self, file: MediaFile, path: &str) {
         if file.photo {
-            self.clipboard.decode_image(path.to_string(), file.label);
+            self.clipboard
+                .decode_image(path.to_string(), file.label, self.copies);
             return;
         }
         match self.clipboard.copy_file(Path::new(path)) {
@@ -8430,6 +8505,9 @@ impl App {
     }
 
     fn on_decoded(&mut self, decoded: Decoded) {
+        if decoded.copy != self.copies {
+            return;
+        }
         let result = decoded
             .image
             .and_then(|image| self.clipboard.copy_image(image).map_err(|e| e.to_string()));
@@ -10301,6 +10379,159 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir)
+    }
+
+    #[test]
+    fn a_copy_on_its_way_never_replaces_one_asked_for_since() {
+        let mut app = test_app("copy-since");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let msg = open.messages.get_mut(&id).unwrap();
+        (msg.links, msg.file, msg.keyboard) = (Vec::new(), None, None);
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+        let set = |app: &mut App, text: &str, file: Option<MediaFile>| {
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.source_text, msg.file) = (text.into(), file);
+        };
+        let copy_the_words = |app: &mut App| {
+            set(app, "the words", None);
+            (app.toast, app.status) = (None, None);
+            press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert_eq!(copied(app).as_deref(), Some("the words"));
+        };
+
+        // The link `Y` asked for.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        copy_the_words(&mut app);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Ok("https://t.me/c/1/7".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the link");
+
+        // A file being downloaded to copy.
+        let file = MediaFile {
+            id: 31,
+            label: "report.pdf".into(),
+            photo: false,
+            downloaded: false,
+        };
+        set(&mut app, "", Some(file));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.copying.contains_key(&31), "downloading it");
+        copy_the_words(&mut app);
+        assert!(app.copying.is_empty());
+        app.on_tg(TgEvent::Downloaded {
+            file_id: 31,
+            path: Some("/nowhere/report.pdf".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the file");
+        assert_eq!(app.status, None);
+
+        // A photo decoding to copy.
+        let decoded = |copy| {
+            ClipboardEvent::Decoded(Decoded {
+                copy,
+                label: "Photo".into(),
+                image: Err("no pixels".into()),
+            })
+        };
+        let asked = app.copies;
+        copy_the_words(&mut app);
+        app.on_clipboard(decoded(asked));
+        assert_eq!(app.status, None, "not the photo");
+        app.on_clipboard(decoded(app.copies));
+        assert!(app.status.is_some(), "the newest copy's is");
+    }
+
+    #[test]
+    fn shift_y_copies_the_link_to_the_message_under_the_cursor() {
+        let mut app = test_app("message-link");
+        app.focus = Focus::Messages;
+        app.toast = None;
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let id = *open.messages.keys().next().unwrap();
+        open.selected = Some(id);
+        let answer = |message_id, link: &str| TgEvent::MessageLink {
+            chat_id,
+            message_id,
+            link: Ok(link.into()),
+        };
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(answer(id + 1000, "https://t.me/c/1/999"));
+        assert_eq!(copied(&app), None, "another message's link");
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+
+        // Once only, and never after leaving the chat.
+        app.toast = None;
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "a second answer");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.leave_messages();
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "the chat was left");
+
+        // A group that doesn't allow copying: `y` copies nothing, not even
+        // its web links, and says `Y` copies a link to it, which it does.
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(5));
+        let open = app.open.as_mut().unwrap();
+        let msg = open.messages.get_mut(&id).unwrap();
+        msg.saveable = false;
+        msg.links = vec![Link {
+            url: "https://vnexpress.net/".into(),
+            disguise: None,
+        }];
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(copied(&app), None, "neither its words nor its link");
+        assert!(app.menu.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Y copies a link to it"), "{said}");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        assert!(app.menu.is_none(), "only ever the message's link");
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+        // Telegram makes no links to messages in other chats, nor to one
+        // that destroys itself.
+        let destruct = crate::secret::Destruct {
+            after: 30,
+            on_open: false,
+            ends: None,
+        };
+        for (peer, destruct) in [
+            (Peer::User(5), None),
+            (Peer::BasicGroup(5), None),
+            (Peer::Supergroup(5), Some(destruct)),
+        ] {
+            app.chats.add_local(chat_id, "Hiking", None).peer = Some(peer);
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().destruct = destruct;
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            let said = app.status.take().unwrap_or_default();
+            assert!(!said.is_empty() && !said.contains("Y copies"), "{said}");
+        }
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&id).unwrap().destruct = None;
+
+        // Telegram's refusal is said.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Err("Public message links are available only for messages in supergroups and channel chats".into()),
+        });
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("supergroups"))
+        );
     }
 
     #[test]

@@ -939,6 +939,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send a message that wasn't sent again, show spoilers, view a photo shown only while open, play or pause a voice message, vote in a poll, list a bot's buttons, show the photo, or open the file or link" => {
             "Gửi lại tin nhắn chưa gửi được, hiện nội dung ẩn, xem ảnh chỉ hiện khi mở, phát hoặc tạm dừng tin nhắn thoại, bỏ phiếu trong bình chọn, liệt kê các nút của bot, hiện ảnh, hoặc mở tệp hay liên kết"
         }
+        "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
+            "Sao chép liên kết tới tin nhắn, mở nó trong ứng dụng Telegram, kể cả tin nhắn tuigram không hiển thị được"
+        }
+        "{why}: Y copies a link to it" => "{why}: Y sao chép liên kết tới nó",
+        "Messages in secret chats have no links" => {
+            "Tin nhắn trong cuộc trò chuyện bí mật không có liên kết"
+        }
+        "No link to this message: " => "Không có liên kết tới tin nhắn này: ",
         "Copy the text, a link, or the photo or file" => "Sao chép văn bản, liên kết, ảnh hoặc tệp",
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
         "Show the text to select part of it and copy that" => {
