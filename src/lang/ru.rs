@@ -1165,6 +1165,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Отметить настройку или применить звук или тему (Enter тоже); сохраняется сразу"
         }
+        "Search this popup: type words of a shortcut or a setting" => {
+            "Искать в этом окне: введите слова из описания клавиши или настройки"
+        }
         "Switch tabs in this popup" => "Вкладки этого окна",
         "Go ahead or not, when tuigram asks first" => {
             "Согласиться или нет, когда tuigram сначала спрашивает"
@@ -1320,14 +1323,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " No emoji by that name" => " Нет эмодзи с таким именем",
         " Shortcuts " => " Клавиши ",
         " Settings " => " Настройки ",
-        " `j/k` scroll · `Tab` settings · `Esc` close " => {
-            " `j/k` листать · `Tab` настройки · `Esc` закрыть "
+        " `/` search · `Tab` settings · `Esc` close " => {
+            " `/` поиск · `Tab` настройки · `Esc` закрыть "
         }
-        " `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` или `Space` выбрать · `Tab` клавиши · `Esc` закрыть "
+        " `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
+            " `/` поиск · `Enter` или `Space` выбрать · `Tab` клавиши · `Esc` закрыть "
         }
-        " `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` или `Space` изменить · `Tab` клавиши · `Esc` закрыть "
+        " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
+            " `/` поиск · `Enter` или `Space` изменить · `Tab` клавиши · `Esc` закрыть "
+        }
+        " `Tab` settings · `Esc` back " => " `Tab` настройки · `Esc` назад ",
+        " `Enter` change · `Tab` shortcuts · `Esc` back " => {
+            " `Enter` изменить · `Tab` клавиши · `Esc` назад "
+        }
+        " No such shortcut: `Tab` looks in the settings" => {
+            " Нет таких клавиш: `Tab` ищет в настройках"
+        }
+        " No such setting: `Tab` looks in the shortcuts" => {
+            " Нет такой настройки: `Tab` ищет среди клавиш"
         }
         " Language" => " Язык",
         " Notifications" => " Уведомления",
@@ -1493,11 +1506,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Запись {length} · `V` стоп · `Esc` отмена"
         }
-        "  `j/k` scroll · `Tab` settings · `Esc` close" => {
-            "  `j/k` листать · `Tab` настройки · `Esc` закрыть"
+        "  type words, like reply or theme · `arrows` move · `Enter` change a setting · `Tab` shortcuts/settings · `Esc` back" => {
+            "  введите слова, например ответить или тема · `стрелки` перемещение · `Enter` изменить настройку · `Tab` клавиши/настройки · `Esc` назад"
         }
-        "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
-            "  `j/k` перемещение · `Enter` или `Space` изменить, сохраняется сразу · `Tab` клавиши · `Esc` закрыть"
+        "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
+            "  `/` поиск · `j/k` листать · `Tab` настройки · `Esc` закрыть"
+        }
+        "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
+            "  `/` поиск · `j/k` перемещение · `Enter` или `Space` изменить, сохраняется сразу · `Tab` клавиши · `Esc` закрыть"
         }
         "  `j/k` choose · `Enter` delete · `Esc` cancel" => {
             "  `j/k` выбор · `Enter` удалить · `Esc` отмена"

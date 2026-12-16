@@ -605,6 +605,9 @@ pub struct SettingsMenu {
     /// How notifications went out when the popup opened, so turning them
     /// off and on again keeps the way, e.g. "bell".
     pub saved_notifications: Notifications,
+    /// What's typed after `/`, which both tabs list only matches of; `None`
+    /// when not searching.
+    pub query: Option<String>,
     /// Where its tabs and rows were drawn last frame, for the mouse.
     pub drawn: crate::mouse::Popup,
 }
@@ -658,8 +661,19 @@ impl SettingsMenu {
             selected: 0,
             settings_scroll: 0,
             saved_notifications: settings.notifications,
+            query: None,
             drawn: crate::mouse::Popup::default(),
         }
+    }
+
+    /// The rows the settings tab lists: all, or those whose heading and
+    /// label have the words searched for.
+    pub fn listed(&self, labels: &[(&str, String)]) -> Vec<usize> {
+        let query = self.query.as_deref().unwrap_or_default();
+        let found = |(heading, label): &(&str, String)| {
+            search::has_words(&format!("{heading} {label}"), query)
+        };
+        (0..labels.len()).filter(|&i| found(&labels[i])).collect()
     }
 }
 
@@ -2801,6 +2815,7 @@ impl App {
         let typing = matches!(self.screen, Screen::Login(_))
             || self.prompt.is_some()
             || self.picker.is_some()
+            || (self.settings_menu.as_ref()).is_some_and(|m| m.query.is_some())
             || self.focus == Focus::Input;
         let key = match (typing, key.code) {
             (false, KeyCode::Char(c)) => {
@@ -3055,8 +3070,9 @@ impl App {
         let drawn = &menu.drawn;
         let wheel = |code| drawn.contains(x, y).then_some(code);
         let code = match mouse.kind {
-            MouseEventKind::ScrollDown => wheel(KeyCode::Char('j')),
-            MouseEventKind::ScrollUp => wheel(KeyCode::Char('k')),
+            // Not `j` and `k`, which a search would take as typed.
+            MouseEventKind::ScrollDown => wheel(KeyCode::Down),
+            MouseEventKind::ScrollUp => wheel(KeyCode::Up),
             MouseEventKind::Down(MouseButton::Left) => {
                 let tab = drawn.tab_at(x, y);
                 let on_settings = menu.tab == HelpTab::Settings;
@@ -8590,6 +8606,39 @@ impl App {
         let Some(menu) = self.settings_menu.as_mut() else {
             return;
         };
+        let typed = menu.query.is_some() && !ctrl;
+        match (key.code, menu.query.as_mut()) {
+            // Esc, or Backspace on an empty search, leaves the search first.
+            (KeyCode::Esc, Some(_)) => {
+                menu.query = None;
+                return;
+            }
+            (KeyCode::Backspace, Some(query)) => {
+                if query.pop().is_none() {
+                    menu.query = None;
+                }
+                self.settings_searched();
+                return;
+            }
+            (KeyCode::Char('u' | 'w'), Some(query)) if ctrl => {
+                query.clear();
+                self.settings_searched();
+                return;
+            }
+            (KeyCode::Char(c), Some(query)) if typed => {
+                query.push(c);
+                self.settings_searched();
+                return;
+            }
+            (KeyCode::Char('/'), None) => {
+                menu.query = Some(String::new());
+                return;
+            }
+            _ => {}
+        }
+        let labels = ui::setting_labels(&self.sounds, &self.themes);
+        let listed = menu.listed(&labels);
+        let at = listed.iter().position(|&i| i == menu.selected);
         match key.code {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
                 menu.tab = match menu.tab {
@@ -8599,7 +8648,10 @@ impl App {
                 return;
             }
             KeyCode::Enter | KeyCode::Char(' ') if menu.tab == HelpTab::Settings => {
-                self.change_setting();
+                // Nothing found: the cursor's setting isn't on screen.
+                if at.is_some() {
+                    self.change_setting();
+                }
                 return;
             }
             KeyCode::Esc | KeyCode::Char('q' | '?') => {
@@ -8611,6 +8663,8 @@ impl App {
         let delta = match key.code {
             KeyCode::Char('j') | KeyCode::Down => 1,
             KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::Char('n') if ctrl => 1,
+            KeyCode::Char('p') if ctrl => -1,
             KeyCode::Char('d') if ctrl => HALF_PAGE,
             KeyCode::Char('u') if ctrl => -HALF_PAGE,
             KeyCode::Char('g') => isize::MIN,
@@ -8621,9 +8675,26 @@ impl App {
             // Drawing stops it at the end of the list.
             HelpTab::Shortcuts => menu.scroll = menu.scroll.saturating_add_signed(delta),
             HelpTab::Settings => {
-                let last = SettingsMenu::themes(&self.sounds) + self.themes.list.len() - 1;
-                menu.selected = menu.selected.saturating_add_signed(delta).min(last);
+                let last = listed.len().saturating_sub(1);
+                let to = at.unwrap_or(0).saturating_add_signed(delta).min(last);
+                menu.selected = listed.get(to).copied().unwrap_or(menu.selected);
             }
+        }
+    }
+
+    /// The `?` popup lists other rows now: the shortcuts show from the top,
+    /// and the cursor goes to the first setting found, unless it's on one.
+    fn settings_searched(&mut self) {
+        let Some(menu) = self.settings_menu.as_mut() else {
+            return;
+        };
+        menu.scroll = 0;
+        let labels = ui::setting_labels(&self.sounds, &self.themes);
+        let listed = menu.listed(&labels);
+        if !listed.contains(&menu.selected)
+            && let Some(&first) = listed.first()
+        {
+            menu.selected = first;
         }
     }
 
@@ -8685,6 +8756,8 @@ impl App {
                 let lang = crate::lang::Lang::ALL[i - SettingsMenu::LANGUAGE];
                 settings.language = lang.code().into();
                 crate::lang::set(lang);
+                // Words of the language before would find nothing now.
+                menu.query = None;
                 // Their names and errors are worded as they're read.
                 if let Some(dir) = self.themes.dir.clone() {
                     self.themes = Themes::load(&dir);
@@ -9949,6 +10022,92 @@ mod tests {
             row: y,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn slash_in_the_help_popup_finds_shortcuts_and_settings() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search");
+        let typed = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                press(app, KeyCode::Char(c), none);
+            }
+        };
+        let screen = |app: &mut App| -> String {
+            let rows = grid(app, 120).into_iter();
+            rows.map(|r| r.into_iter().collect::<String>() + "\n")
+                .collect()
+        };
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Char('/'), none);
+        // Words in any order and case, among letters that are keys here.
+        typed(&mut app, "reply JUMP");
+        assert!(screen(&mut app).contains("No such shortcut"));
+        typed(&mut app, "q");
+        assert!(app.settings_menu.is_some(), "typed, not a key");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        typed(&mut app, "answers GO");
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("Go to the message a reply answers"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Delete"), "only what's found: {shown}");
+
+        // The same words look in the settings, where Enter changes the one
+        // under the cursor, and only one that's listed.
+        let animations = app.settings.animations;
+        press(&mut app, KeyCode::Tab, none);
+        assert!(screen(&mut app).contains("No such setting"));
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::ANIMATIONS;
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.animations, animations, "it isn't listed");
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::LANGUAGE;
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        typed(&mut app, "look");
+        press(&mut app, KeyCode::Down, none);
+        press(&mut app, KeyCode::Down, none);
+        press(&mut app, KeyCode::Down, none);
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, SettingsMenu::ANIMATIONS, "the last found");
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.animations, !animations);
+
+        // The wheel moves it rather than typing; Esc leaves the search first.
+        screen(&mut app);
+        let area = app.settings_menu.as_ref().unwrap().drawn.area;
+        let at = (area.x + 3, area.y + 3);
+        app.on_mouse(mouse_at(MouseEventKind::ScrollUp, at));
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, SettingsMenu::PILLS);
+        assert_eq!(menu.query.as_deref(), Some("look"));
+        press(&mut app, KeyCode::Esc, none);
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        assert_eq!(menu.selected, SettingsMenu::PILLS, "the cursor stays");
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.settings_menu.is_none());
+    }
+
+    #[test]
+    fn the_settings_popup_search_takes_letters_as_typed_and_ends_with_the_language() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("help-search-ru");
+        crate::lang::set(crate::lang::Lang::Ru);
+        press(&mut app, KeyCode::Char('?'), none);
+        press(&mut app, KeyCode::Tab, none);
+        press(&mut app, KeyCode::Char('/'), none);
+        for c in "язык".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("язык"));
+        let labels = ui::setting_labels(&app.sounds, &app.themes);
+        assert_eq!(menu.listed(&labels), [0, 1, 2], "the languages");
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::LANGUAGE;
+        press(&mut app, KeyCode::Enter, none);
+        assert_eq!(app.settings.language, "en");
+        assert_eq!(app.settings_menu.as_ref().unwrap().query, None);
     }
 
     #[test]

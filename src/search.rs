@@ -217,6 +217,14 @@ pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Whether every word of `query` is somewhere in `text`, in any case and
+/// any order. An empty query is in everything.
+pub fn has_words(text: &str, query: &str) -> bool {
+    query
+        .split_whitespace()
+        .all(|word| !find(text, word).is_empty())
+}
+
 /// Where a match of the (lowercased) query starting at byte `start` ends.
 fn match_at(text: &str, start: usize, query: &[char]) -> Option<usize> {
     let mut want = query.iter();

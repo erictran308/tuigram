@@ -2,12 +2,13 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Stylize;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::lang;
+use crate::search::has_words;
 use crate::theme::Colors;
 
 /// Every keyboard shortcut, grouped by where it works, in English: titles,
@@ -434,6 +435,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Tick a setting, or use a sound or a theme (Enter too); saved at once"),
             ),
             ("Esc / q", lang::key("Close")),
+            (
+                "/",
+                lang::key("Search this popup: type words of a shortcut or a setting"),
+            ),
             ("Tab / h / l", lang::key("Switch tabs in this popup")),
             (
                 "y / n",
@@ -461,15 +466,22 @@ fn key_width() -> usize {
 
 /// The shortcuts as lines, in the language set: a heading per group, then
 /// each key and what it does, wrapped to `width` columns under where the
-/// descriptions start.
-fn lines(colors: &Colors, width: usize) -> Vec<Line<'static>> {
+/// descriptions start. Only those with the words of `query`, if any.
+fn lines(colors: &Colors, width: usize, query: &str) -> Vec<Line<'static>> {
     let key_width = key_width();
     // Indent, the keys and a gap before each description.
     let indent = 3 + key_width + 2;
     let room = width.saturating_sub(indent).max(1);
     let mut lines = Vec::new();
-    for (i, &(group, keys)) in SHORTCUTS.iter().enumerate() {
-        if i > 0 {
+    for &(group, keys) in SHORTCUTS {
+        let found = |&&(key, what): &&(&'static str, &'static str)| {
+            has_words(&format!("{} {}", key_text(key), lang::t(what)), query)
+        };
+        let keys: Vec<_> = keys.iter().filter(found).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        if !lines.is_empty() {
             lines.push(Line::default());
         }
         lines.push(
@@ -518,11 +530,21 @@ pub fn height() -> usize {
         - 1
 }
 
-/// Draws the list from row `scroll`, first pulling `scroll` back if it's
-/// past the end.
-pub fn draw(frame: &mut Frame, area: Rect, scroll: &mut usize, colors: &Colors) {
+/// Draws the list, or what `query` finds in it, from row `scroll`, first
+/// pulling `scroll` back if it's past the end.
+pub fn draw(frame: &mut Frame, area: Rect, scroll: &mut usize, query: &str, colors: &Colors) {
     // The scrollbar takes the last column.
-    let lines = lines(colors, usize::from(area.width).saturating_sub(1));
+    let lines = lines(colors, usize::from(area.width).saturating_sub(1), query);
+    if lines.is_empty() {
+        let none = lang::t(" No such shortcut: `Tab` looks in the settings");
+        let line = Line::from(super::hint_spans(
+            none,
+            Style::new().fg(colors.muted),
+            colors,
+        ));
+        frame.render_widget(line, area);
+        return;
+    }
     let max = lines.len().saturating_sub(usize::from(area.height));
     *scroll = (*scroll).min(max);
     frame.render_widget(Paragraph::new(lines).scroll((*scroll as u16, 0)), area);
@@ -538,7 +560,7 @@ mod tests {
     fn height_counts_every_line_in_every_language() {
         for language in Lang::ALL {
             lang::set(language);
-            let lines = lines(&Colors::default(), usize::MAX);
+            let lines = lines(&Colors::default(), usize::MAX, "");
             assert_eq!(height(), lines.len(), "{language:?}");
         }
     }
@@ -547,7 +569,7 @@ mod tests {
     fn width_leaves_room_for_every_line_and_the_scrollbar_in_every_language() {
         for language in Lang::ALL {
             lang::set(language);
-            let widest = lines(&Colors::default(), usize::MAX)
+            let widest = lines(&Colors::default(), usize::MAX, "")
                 .iter()
                 .map(Line::width)
                 .max()
@@ -559,8 +581,8 @@ mod tests {
     #[test]
     fn long_descriptions_wrap_under_where_descriptions_start() {
         let text = |l: &Line| -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() };
-        let wide = lines(&Colors::default(), usize::MAX);
-        let narrow = lines(&Colors::default(), 60);
+        let wide = lines(&Colors::default(), usize::MAX, "");
+        let narrow = lines(&Colors::default(), 60, "");
         assert!(narrow.len() > wide.len(), "some wrap");
         assert!(narrow.iter().all(|l| l.width() <= 60), "none runs past");
         // Every letter is still there, in order, the rest of a description
@@ -588,7 +610,7 @@ mod tests {
                 .collect::<String>()
         };
         let row = |key: &str| {
-            let lines = lines(&Colors::default(), usize::MAX);
+            let lines = lines(&Colors::default(), usize::MAX, "");
             lines.iter().map(text).find(|l| l.contains(key)).unwrap()
         };
         lang::set(Lang::Ru);

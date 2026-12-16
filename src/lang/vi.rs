@@ -1120,6 +1120,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Đánh dấu một cài đặt, hoặc dùng âm thanh hay giao diện (cả Enter); lưu ngay"
         }
+        "Search this popup: type words of a shortcut or a setting" => {
+            "Tìm trong cửa sổ này: gõ từ trong mô tả phím tắt hoặc cài đặt"
+        }
         "Switch tabs in this popup" => "Chuyển tab trong cửa sổ này",
         "Go ahead or not, when tuigram asks first" => "Đồng ý hay không, khi tuigram hỏi trước",
         // ui/info.rs
@@ -1271,14 +1274,22 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " No emoji by that name" => " Không có emoji nào tên như vậy",
         " Shortcuts " => " Phím tắt ",
         " Settings " => " Cài đặt ",
-        " `j/k` scroll · `Tab` settings · `Esc` close " => {
-            " `j/k` cuộn · `Tab` cài đặt · `Esc` đóng "
+        " `/` search · `Tab` settings · `Esc` close " => " `/` tìm · `Tab` cài đặt · `Esc` đóng ",
+        " `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
+        " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
+        " `Tab` settings · `Esc` back " => " `Tab` cài đặt · `Esc` quay lại ",
+        " `Enter` change · `Tab` shortcuts · `Esc` back " => {
+            " `Enter` thay đổi · `Tab` phím tắt · `Esc` quay lại "
+        }
+        " No such shortcut: `Tab` looks in the settings" => {
+            " Không có phím tắt nào khớp: `Tab` để tìm trong cài đặt"
+        }
+        " No such setting: `Tab` looks in the shortcuts" => {
+            " Không có cài đặt nào khớp: `Tab` để tìm trong phím tắt"
         }
         " Notifications" => " Thông báo",
         "New messages, while tuigram is in the background" => {
@@ -1439,11 +1450,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Đang ghi {length} · `V` dừng · `Esc` hủy"
         }
-        "  `j/k` scroll · `Tab` settings · `Esc` close" => {
-            "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        "  type words, like reply or theme · `arrows` move · `Enter` change a setting · `Tab` shortcuts/settings · `Esc` back" => {
+            "  gõ từ cần tìm, ví dụ trả lời hoặc giao diện · `mũi tên` di chuyển · `Enter` thay đổi cài đặt · `Tab` phím tắt/cài đặt · `Esc` quay lại"
         }
-        "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
-            "  `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
+        "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
+            "  `/` tìm · `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        }
+        "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
+            "  `/` tìm · `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
         }
         "  `j/k` choose · `Enter` delete · `Esc` cancel" => {
             "  `j/k` chọn · `Enter` xóa · `Esc` hủy"
