@@ -1271,6 +1271,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "A gap between messages in a row from one person" => {
             "Khoảng cách giữa các tin nhắn liên tiếp của cùng một người"
         }
+        " [all] " => " [tất cả] ",
+        " [chat] " => " [tên chat] ",
+        " [none] " => " [không] ",
+        "What they show: the message, only its chat, or nothing" => {
+            "Nội dung hiển thị: tin nhắn, chỉ tên cuộc trò chuyện, hoặc không gì cả"
+        }
         " [small] " => " [nhỏ] ",
         " [medium] " => " [vừa] ",
         " [large] " => " [lớn] ",

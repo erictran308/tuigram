@@ -48,7 +48,7 @@ use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
 use crate::select::{self, TextSelect};
-use crate::settings::{self, Settings, Side, VideoNoteSize};
+use crate::settings::{self, NotificationText, Settings, Side, VideoNoteSize};
 use crate::stickers::{self, Source, StickerPanel};
 use crate::term::Terminal;
 use crate::text;
@@ -606,8 +606,10 @@ impl SettingsMenu {
     pub const LANGUAGE: usize = 0;
     /// The notifications row.
     pub const NOTIFICATIONS: usize = Self::LANGUAGE + crate::lang::Lang::ALL.len();
+    /// The "what notifications show" row.
+    pub const NOTIFY_TEXT: usize = Self::NOTIFICATIONS + 1;
     /// The "gap between chats" row.
-    pub const CHAT_GAPS: usize = Self::NOTIFICATIONS + 1;
+    pub const CHAT_GAPS: usize = Self::NOTIFY_TEXT + 1;
     /// The "unread chats first" row.
     pub const UNREAD_FIRST: usize = Self::CHAT_GAPS + 1;
     /// The "chat list on the right" row.
@@ -4424,13 +4426,13 @@ impl App {
                 NotificationType::NewMessage(new) => new,
                 // Someone started one, and this computer took it.
                 NotificationType::NewSecretChat => {
-                    let note = Note {
-                        id: notification.id,
+                    let note = self.note(
+                        notification.id,
                         chat_id,
-                        chat: lang::t("Secret chat").into(),
-                        text: lang::t("Someone started a secret chat with you").into(),
-                        silent: notification.is_silent || no_sound,
-                    };
+                        lang::t("Secret chat").into(),
+                        lang::t("Someone started a secret chat with you").into(),
+                        notification.is_silent || no_sound,
+                    );
                     self.notifier.add(note, Instant::now());
                     continue;
                 }
@@ -4439,13 +4441,13 @@ impl App {
             // Notifications stay in the system's list, so a secret chat's
             // say neither who nor what, as in Telegram's apps.
             if self.chats.is_secret(chat_id) {
-                let note = Note {
-                    id: notification.id,
+                let note = self.note(
+                    notification.id,
                     chat_id,
-                    chat: lang::t("Secret chat").into(),
-                    text: lang::t("New message").into(),
-                    silent: notification.is_silent || no_sound,
-                };
+                    lang::t("Secret chat").into(),
+                    lang::t("New message").into(),
+                    notification.is_silent || no_sound,
+                );
                 self.notifier.add(note, Instant::now());
                 continue;
             }
@@ -4454,18 +4456,36 @@ impl App {
             } else {
                 lang::t("New message").into()
             };
-            let note = Note {
-                id: notification.id,
+            let chat = format!(
+                "{}{}",
+                self.chats.title(chat_id).unwrap_or("Telegram"),
+                self.chats.badge(chat_id).map_or("", Badge::mark)
+            );
+            let note = self.note(
+                notification.id,
                 chat_id,
-                chat: format!(
-                    "{}{}",
-                    self.chats.title(chat_id).unwrap_or("Telegram"),
-                    self.chats.badge(chat_id).map_or("", Badge::mark)
-                ),
+                chat,
                 text,
-                silent: notification.is_silent || no_sound,
-            };
+                notification.is_silent || no_sound,
+            );
             self.notifier.add(note, Instant::now());
+        }
+    }
+
+    /// A notification about `chat` saying `text`, with as much of either as
+    /// `Settings.notification_text` lets out.
+    fn note(&self, id: i32, chat_id: i64, chat: String, text: String, silent: bool) -> Note {
+        let (chat, text) = match self.settings.notification_text {
+            NotificationText::All => (chat, text),
+            NotificationText::Chat => (chat, lang::t("New message").into()),
+            NotificationText::Nothing => ("Telegram".into(), lang::t("New message").into()),
+        };
+        Note {
+            id,
+            chat_id,
+            chat,
+            text,
+            silent,
         }
     }
 
@@ -8541,6 +8561,9 @@ impl App {
                     _ => Notifications::Off,
                 };
                 self.set_notifications(next);
+            }
+            SettingsMenu::NOTIFY_TEXT => {
+                settings.notification_text = settings.notification_text.next();
             }
             SettingsMenu::CHAT_GAPS => settings.chat_gaps = !settings.chat_gaps,
             SettingsMenu::UNREAD_FIRST => {
@@ -16141,6 +16164,46 @@ mod tests {
                 |b| matches!(&b.press, crate::buttons::Press::Open(l) if l.url == "https://x.dev")
             ),
             "the caption's link is among them"
+        );
+    }
+
+    #[test]
+    fn notifications_show_only_what_the_setting_lets_out() {
+        use crate::settings::NotificationText;
+        let mut app = test_app("notify-text");
+        let note = |app: &App| app.note(1, 7, "Alice".into(), "see you at 5".into(), false);
+        let shown = |app: &App| {
+            let n = note(app);
+            (n.chat, n.text)
+        };
+        assert_eq!(
+            shown(&app),
+            ("Alice".into(), "see you at 5".into()),
+            "all of it at first"
+        );
+
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::NOTIFY_TEXT;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.notification_text, NotificationText::Chat);
+        assert_eq!(shown(&app), ("Alice".into(), "New message".into()));
+        assert_eq!(
+            Settings::load(&app.settings_path)
+                .unwrap()
+                .notification_text,
+            NotificationText::Chat,
+            "saved"
+        );
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(shown(&app), ("Telegram".into(), "New message".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.settings.notification_text,
+            NotificationText::All,
+            "round again"
         );
     }
 
