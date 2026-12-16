@@ -24,7 +24,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
 use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
-use crate::chime::{self, Sounds, Stamp};
+use crate::chime::{Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
 use crate::config::{self, ApiKeys};
@@ -1032,6 +1032,7 @@ pub struct App {
     /// When the sound for new messages last played, for [`RING_GAP`].
     rang_at: Option<Instant>,
     /// tuigram runs over SSH, so its sound would play on the other computer.
+    /// `images` is told too, at the start; tests set both with `set_over_ssh`.
     pub over_ssh: bool,
     /// Pepper's player, where video messages play through it (see
     /// [`crate::pepper`]): never over SSH, nor in tests.
@@ -1141,15 +1142,16 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tg: Tg,
-        images: Images,
+        mut images: Images,
         player: Player,
         clipboard: Clipboard,
         settings: Settings,
         settings_path: PathBuf,
         env_keys: Option<ApiKeys>,
         video_tx: UnboundedSender<VideoEvent>,
+        over_ssh: bool,
     ) -> Self {
-        let over_ssh = chime::over_ssh(|name| std::env::var(name).ok());
+        images.send_fewer_pixels(over_ssh);
         crate::lang::set(settings.lang());
         let mut chats = Chats::default();
         chats.set_highlighted(&settings.highlighted_chats);
@@ -1324,16 +1326,7 @@ impl App {
         // What broke the terminal, if it went away: the app then closes as
         // `q` closes it, without drawing, and returns this.
         let mut failed: Option<anyhow::Error> = None;
-        if self.in_tmux && self.images.kitty() {
-            self.tmux_clients = tmux::clients();
-        }
-        self.tmux_asked = tmux_asked;
-        // Every terminal showing the pane gets the images: one may have come
-        // since the query, or tmux can't say, as when it's another computer's.
-        let asked = self.tmux_asked.as_deref();
-        if self.images.through_tmux() && !tmux::all_asked(asked, self.tmux_clients.as_ref()) {
-            self.images.stop_compressing();
-        }
+        self.asked_in_tmux(tmux_asked);
         // Asked off this thread, before a video sticker asks for it.
         std::thread::spawn(|| crate::video::ffmpeg().is_some());
         std::thread::spawn(|| crate::big_emoji::font().is_some());
@@ -1569,6 +1562,22 @@ impl App {
         self.focus_reported = true;
         if self.quit_deadline.is_none() {
             self.quit();
+        }
+    }
+
+    /// Who the startup query reached inside tmux (`tmux::asked`): kitty's
+    /// images go compressed only while every terminal showing the pane is of
+    /// that one kind, as one of another may not inflate them.
+    fn asked_in_tmux(&mut self, tmux_asked: Option<String>) {
+        if self.in_tmux && self.images.kitty() {
+            self.tmux_clients = tmux::clients();
+        }
+        self.tmux_asked = tmux_asked;
+        // Every terminal showing the pane gets the images: one may have come
+        // since the query, or tmux can't say, as when it's another computer's.
+        let asked = self.tmux_asked.as_deref();
+        if self.images.through_tmux() && !tmux::all_asked(asked, self.tmux_clients.as_ref()) {
+            self.images.stop_compressing();
         }
     }
 
@@ -9649,7 +9658,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let none = KeyModifiers::NONE;
         let saved = || Settings::load(&settings::path(&dir)).unwrap();
         press(&mut app, KeyCode::Char('?'), none);
@@ -9698,7 +9707,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         app.focus = Focus::Chats;
         // The chat list's bottom left corner, where no light starts.
         let corner = |app: &mut App| {
@@ -9734,7 +9743,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         app.show_toast("Copied", "first");
         let shown = app.toast.as_ref().unwrap().shown;
         app.show_toast("Copied", "second");
@@ -9759,7 +9768,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         app.focus = Focus::Chats;
         let none = KeyModifiers::NONE;
         let saved = || Settings::load(&settings::path(&dir)).unwrap();
@@ -9819,7 +9828,7 @@ mod tests {
     fn without_focus_reports_a_minute_without_a_key_counts_as_away() {
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &std::env::temp_dir());
+        let mut app = crate::demo::demo_app(tg, images, &std::env::temp_dir(), false);
         app.focus = Focus::Messages;
         let chat = app.open.as_ref().unwrap().chat_id;
         assert!(
@@ -9873,7 +9882,7 @@ mod tests {
     fn once_the_terminal_is_gone_nothing_more_is_marked_read() {
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &std::env::temp_dir());
+        let mut app = crate::demo::demo_app(tg, images, &std::env::temp_dir(), false);
         app.focus = Focus::Messages;
         let chat = app.open.as_ref().unwrap().chat_id;
         assert!(app.watching(chat));
@@ -9889,7 +9898,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let none = KeyModifiers::NONE;
         press(&mut app, KeyCode::Char('?'), none);
         press(&mut app, KeyCode::Tab, none);
@@ -9948,7 +9957,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let click = |at| mouse_at(MouseEventKind::Down(MouseButton::Left), at);
         let menu = |app: &App| {
             let menu = app.settings_menu.as_ref().unwrap();
@@ -10055,7 +10064,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         lang::set(lang::Lang::Vi);
         press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
@@ -10085,7 +10094,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let none = KeyModifiers::NONE;
         press(&mut app, KeyCode::Char('?'), none);
         press(&mut app, KeyCode::Tab, none);
@@ -10129,8 +10138,8 @@ mod tests {
         std::fs::write(dir.join("sounds/broken.wav"), b"RIFF, and no more").unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
-        app.over_ssh = false;
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
+        app.set_over_ssh(false);
         let pick = |app: &mut App, row| {
             if app.settings_menu.is_none() {
                 press(app, KeyCode::Char('?'), KeyModifiers::NONE);
@@ -10188,7 +10197,7 @@ mod tests {
     #[test]
     fn the_sound_rings_for_each_new_message_at_most_once_a_second() {
         let mut app = test_app("ring");
-        app.over_ssh = false;
+        app.set_over_ssh(false);
         app.sound = Some(vec![100; 480].into());
         let quiet = || Player::new(unbounded_channel().0, crate::voice::Output::Nowhere);
         let ring = |app: &mut App, silent, seen| {
@@ -10202,12 +10211,12 @@ mod tests {
         assert!(!ring(&mut app, false, true), "seen while focused");
         app.settings.sound_when_focused = true;
         assert!(ring(&mut app, false, true), "asked for while focused too");
-        app.over_ssh = true;
+        app.set_over_ssh(true);
         assert!(
             !ring(&mut app, false, false),
             "it'd play on the other computer"
         );
-        app.over_ssh = false;
+        app.set_over_ssh(false);
 
         // A burst rings once.
         assert!(ring(&mut app, false, false));
@@ -10269,7 +10278,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("themes")).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let none = KeyModifiers::NONE;
         let file = dir.join("themes/mine.toml");
         app.settings.theme = "mine".into();
@@ -10302,7 +10311,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         app.focus = Focus::Messages;
         // Where the chat list's top right corner is.
         let edge = |rows: &[String]| {
@@ -10378,7 +10387,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tuigram-test-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
-        crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir)
+        crate::demo::demo_app(Tg::detached(unbounded_channel().0), images, &dir, false)
+    }
+
+    impl App {
+        /// Over SSH or not, as `App::new` would have started it: `images` too.
+        fn set_over_ssh(&mut self, on: bool) {
+            self.over_ssh = on;
+            self.images.send_fewer_pixels(on);
+        }
     }
 
     #[test]
@@ -11853,7 +11870,7 @@ mod tests {
     fn over_ssh_a_web_app_doesnt_open_since_its_address_signs_you_in() {
         let mut app = test_app("web-app-ssh");
         open_with_bot(&mut app, 7_700_001, "Shop Bot");
-        app.over_ssh = true;
+        app.set_over_ssh(true);
         app.toast = None;
         press_a_button(&mut app, Press::WebApp("https://shop.example/app".into()));
         assert!(app.confirm.is_none() && app.toast.is_none());
@@ -12646,7 +12663,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, images, &dir);
+        let mut app = crate::demo::demo_app(tg, images, &dir, false);
         let none = KeyModifiers::NONE;
         let saved = || Settings::load(&settings::path(&dir)).unwrap().proxy;
         let type_in = |app: &mut App, text: &str| {
@@ -14910,7 +14927,7 @@ mod tests {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
         app.images = Images::new(picker, unbounded_channel().0);
-        app.over_ssh = false;
+        app.set_over_ssh(false);
         let id = plain_message(app);
         let open = app.open.as_mut().unwrap();
         let msg = open.messages.get_mut(&id).unwrap();
@@ -15867,7 +15884,7 @@ mod tests {
         app.photo_view = None;
 
         // Over SSH, every pixel crosses the connection: a quarter of them.
-        app.over_ssh = true;
+        app.set_over_ssh(true);
         app.view_photo(newer, file(&app, newer));
         assert_eq!(share(&app), Some(0.5));
         press(&mut app, KeyCode::Char('h'), none);
@@ -16147,7 +16164,7 @@ mod tests {
     #[test]
     fn over_ssh_links_are_copied_and_files_said_to_be_on_the_server() {
         let mut app = test_app("ssh-open");
-        app.over_ssh = true;
+        app.set_over_ssh(true);
         app.clipboard.remote = true;
         app.toast = None;
         let url = "https://example.com/page";

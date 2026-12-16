@@ -5652,7 +5652,7 @@ mod tests {
         let dir = std::env::temp_dir().join("tuigram-test-vietnamese-status");
         std::fs::create_dir_all(&dir).unwrap();
         let tg = crate::tg::Tg::detached(tokio::sync::mpsc::unbounded_channel().0);
-        let mut app = crate::demo::demo_app(tg, no_images(), &dir);
+        let mut app = crate::demo::demo_app(tg, no_images(), &dir, false);
         crate::lang::set(crate::lang::Lang::Vi);
         app.focus = Focus::Topics;
         app.settings.chat_list_side = Side::Right;

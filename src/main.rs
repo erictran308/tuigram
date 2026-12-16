@@ -120,16 +120,8 @@ async fn main() -> Result<()> {
     // Ask the terminal which image protocol it speaks (Kitty on Ghostty) and its
     // cell size in pixels. Must happen before key reading starts.
     tmux::save();
-    let showing = tmux::clients();
-    // Over SSH, kitty images go compressed: deflating costs less than the
-    // link, which carries every photo's pixels.
-    let options = QueryStdioOptions {
-        kitty_compression: chime::over_ssh(|name| std::env::var(name).ok()),
-        ..QueryStdioOptions::default()
-    };
-    let picker =
-        Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks());
-    let tmux_asked = tmux::asked(showing, tmux::clients());
+    let over_ssh = chime::over_ssh(|name| std::env::var(name).ok());
+    let (picker, tmux_asked) = ask_terminal(over_ssh);
     // The protocol found, for the tmux client-attached hook that re-runs
     // tuigram when it started detached and no terminal answered the query.
     let _ = config::write_whole(
@@ -164,6 +156,7 @@ async fn main() -> Result<()> {
         settings_path,
         env_keys,
         video_tx,
+        over_ssh,
     );
     let result = app
         .run(
@@ -179,6 +172,39 @@ async fn main() -> Result<()> {
 
     put_back(enhanced);
     result
+}
+
+/// How long the startup query waits for the terminal over SSH, in ms, where
+/// its answer takes the link's round trip. ratatui-image waits 2 s in all.
+const QUERY_OVER_SSH: i32 = 6_000;
+
+/// Asks the terminal which image protocol it speaks and its cells' size in
+/// pixels, as [`query_options`] says, and inside tmux the one kind of
+/// terminal the query reached (`tmux::asked`), from the clients showing the
+/// pane just before and after it.
+fn ask_terminal(over_ssh: bool) -> (Picker, Option<String>) {
+    let showing = tmux::clients();
+    let shown = showing.as_ref().is_none_or(|clients| !clients.is_empty());
+    let picker = Picker::from_query_stdio_with_options(query_options(over_ssh, shown))
+        .unwrap_or_else(|_| Picker::halfblocks());
+    (picker, tmux::asked(showing, tmux::clients()))
+}
+
+/// What the startup query asks the terminal: over SSH, also whether kitty
+/// images can go compressed, since deflating costs less than the link,
+/// which carries every photo's pixels. It waits longer there, if a terminal
+/// is `shown` the pane: an answer that comes after it gave up would be read
+/// as keys. A detached tmux pane's query reaches none.
+fn query_options(over_ssh: bool, shown: bool) -> QueryStdioOptions {
+    let usual = QueryStdioOptions::default();
+    QueryStdioOptions {
+        kitty_compression: over_ssh,
+        timeout_ms: match over_ssh && shown {
+            true => QUERY_OVER_SSH,
+            false => usual.timeout_ms,
+        },
+        ..usual
+    }
 }
 
 /// Asks the terminal for what tuigram reads, and says whether it reports
@@ -272,4 +298,17 @@ Environment:
         version = env!("CARGO_PKG_VERSION"),
         data = config::shown(&config::data_dir()?),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_ssh_the_startup_query_waits_longer_for_its_answer() {
+        let usual = QueryStdioOptions::default().timeout_ms;
+        assert!(query_options(true, true).timeout_ms > usual);
+        assert_eq!(query_options(false, true).timeout_ms, usual, "locally");
+        assert_eq!(query_options(true, false).timeout_ms, usual, "detached");
+    }
 }
