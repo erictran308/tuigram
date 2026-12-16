@@ -1319,6 +1319,7 @@ impl App {
         }
         // Asked off this thread, before a video sticker asks for it.
         std::thread::spawn(|| crate::video::ffmpeg().is_some());
+        std::thread::spawn(|| crate::big_emoji::font().is_some());
         while !self.exit {
             if self
                 .toast
@@ -1404,7 +1405,7 @@ impl App {
             // A video sticker under the cursor plays; one left behind stops.
             self.update_sticker_focus();
             if failed.is_none()
-                && let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut self))
+                && let Err(e) = crate::term::draw(terminal, |frame| ui::draw(frame, &mut self))
             {
                 failed = Some(e.into());
                 self.hang_up();
@@ -2418,7 +2419,15 @@ impl App {
                 let read_only = group.is_channel && !posts_in_channel(&group.status);
                 self.chats.set_read_only(group.id, read_only);
                 self.chats.set_forum(group.id, group.is_forum);
+                self.chats
+                    .set_status(Peer::Supergroup(group.id), &group.status);
             }
+            Update::BasicGroup(u) => {
+                let group = &u.basic_group;
+                self.chats
+                    .set_status(Peer::BasicGroup(group.id), &group.status);
+            }
+            Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
             // A scheduled message arrives again, as a new one, once it's sent.
             Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
             Update::NewMessage(u) => {
@@ -3882,11 +3891,12 @@ impl App {
         };
         let cant_send = self.cant_send(chat_id);
         let secret = self.chats.is_secret(chat_id);
+        let text = self.composer.lines().join("\n");
+        let text = text.trim().to_string();
+        let rolls = self.rolls_die(chat_id, &text);
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let text = self.composer.lines().join("\n");
-        let text = text.trim().to_string();
         if text.is_empty() && open.attachments.is_empty() {
             return;
         }
@@ -3911,7 +3921,11 @@ impl App {
             return;
         }
         let reply_to = open.take_reply();
-        if open.attachments.is_empty() {
+        if rolls && open.attachments.is_empty() {
+            self.tg
+                .send_dice(open.chat_id, open.topic, reply_to, schedule_at);
+            open.draft = (String::new(), None);
+        } else if open.attachments.is_empty() {
             self.tg.send_text(
                 open.chat_id,
                 open.topic,
@@ -3952,12 +3966,24 @@ impl App {
         }
     }
 
+    /// Whether Enter sends what's written in chat `chat_id` as a roll of
+    /// the die: a lone 🎲, as Telegram's apps send it, where you may send
+    /// dice: not in a secret chat, nor a group that keeps them from you
+    /// (they go with stickers and GIFs). Elsewhere it's text.
+    fn rolls_die(&self, chat_id: i64, text: &str) -> bool {
+        crate::dice::rolls(text)
+            && !self.chats.is_secret(chat_id)
+            && self.chats.sends_other(chat_id)
+    }
+
     /// A scheduled message Telegram refused: its text goes back in the
     /// composer, to schedule again, if that's empty and its chat or topic
     /// is open; else only the status bar says it wasn't sent.
     fn give_back_scheduled(&mut self, message: &Message, why: &str) {
-        let MessageContent::MessageText(text) = &message.content else {
-            return;
+        let written = match &message.content {
+            MessageContent::MessageText(m) => m.text.clone(),
+            MessageContent::MessageDice(die) => crate::tg::plain(text::clean(&die.emoji)),
+            _ => return,
         };
         let topic = (self.forum.as_ref())
             .filter(|f| f.chat_id == message.chat_id)
@@ -3970,7 +3996,7 @@ impl App {
         if !here || !self.composer.is_empty() {
             return;
         }
-        let Some(written) = crate::tg::to_markdown(&text.text) else {
+        let Some(written) = crate::tg::to_markdown(&written) else {
             return;
         };
         self.composer.insert_str(written.markdown);
@@ -10534,6 +10560,18 @@ mod tests {
         app.composer.insert_str("something else");
         app.on_update(refused("see you at 9"));
         assert_eq!(app.composer.lines(), ["something else"]);
+
+        // A die rolled for later, as the emoji that rolls it.
+        app.composer = new_composer();
+        let mut die = refused("");
+        if let Update::MessageSendFailed(u) = &mut die {
+            u.message.content = MessageContent::MessageDice(types::MessageDice {
+                emoji: "🎲".into(),
+                ..Default::default()
+            });
+        }
+        app.on_update(die);
+        assert_eq!(app.composer.lines(), ["🎲"]);
     }
 
     #[cfg(unix)]
@@ -14288,6 +14326,110 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_die_rolls_where_telegram_takes_one_and_goes_as_text_elsewhere() {
+        use crate::secret::SecretState;
+        use tdlib_rs::types;
+        let mut app = test_app("dice-send");
+        let chardy = chat_with_chardy(&mut app, None);
+        for (written, rolls) in [
+            ("🎲", true),
+            ("🎲\u{fe0f}", true),
+            ("🎲🎲", false),
+            ("🎲 ok", false),
+            ("**🎲**", false),
+            ("🎯", false),
+            ("hi", false),
+        ] {
+            assert_eq!(app.rolls_die(chardy, written), rolls, "{written:?}");
+        }
+        let secret = chat_with_chardy(&mut app, Some(SecretState::Ready));
+        assert!(!app.rolls_die(secret, "🎲"), "a secret chat's stays text");
+
+        // A group can keep stickers, GIFs and dice from its members.
+        let group = 700;
+        app.chats.add_local(group, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        assert!(app.rolls_die(group, "🎲"));
+        let permissions = |extras| {
+            Update::ChatPermissions(types::UpdateChatPermissions {
+                chat_id: group,
+                permissions: types::ChatPermissions {
+                    can_send_basic_messages: true,
+                    can_send_other_messages: extras,
+                    ..Default::default()
+                },
+            })
+        };
+        app.on_update(permissions(false));
+        assert!(!app.rolls_die(group, "🎲"));
+        let status = |status| {
+            Update::Supergroup(types::UpdateSupergroup {
+                supergroup: types::Supergroup {
+                    id: 9,
+                    usernames: None,
+                    date: 0,
+                    status,
+                    member_count: 3,
+                    boost_level: 0,
+                    has_automatic_translation: false,
+                    has_linked_chat: false,
+                    has_location: false,
+                    sign_messages: false,
+                    show_message_sender: false,
+                    join_to_send_messages: false,
+                    join_by_request: false,
+                    is_slow_mode_enabled: false,
+                    is_channel: false,
+                    is_broadcast_group: false,
+                    is_forum: false,
+                    is_direct_messages_group: false,
+                    is_administered_direct_messages_group: false,
+                    verification_status: None,
+                    has_direct_messages_group: false,
+                    has_forum_tabs: false,
+                    restriction_info: None,
+                    paid_message_star_count: 0,
+                    active_story_state: None,
+                },
+            })
+        };
+        let admin = ChatMemberStatus::Administrator(Default::default());
+        app.on_update(status(admin));
+        assert!(app.rolls_die(group, "🎲"), "not from its admins");
+        app.on_update(status(ChatMemberStatus::Member(Default::default())));
+        assert!(!app.rolls_die(group, "🎲"));
+        // Or from you alone.
+        app.on_update(permissions(true));
+        assert!(app.rolls_die(group, "🎲"));
+        let restricted = ChatMemberStatus::Restricted(types::ChatMemberStatusRestricted {
+            is_member: true,
+            permissions: types::ChatPermissions {
+                can_send_basic_messages: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        app.on_update(status(restricted));
+        assert!(!app.rolls_die(group, "🎲"));
+
+        // A basic group's owner sends them whatever members may.
+        let basic = 701;
+        app.chats.add_local(basic, "Family", None).peer = Some(Peer::BasicGroup(5));
+        app.chats
+            .set_permissions(basic, &types::ChatPermissions::default());
+        assert!(!app.rolls_die(basic, "🎲"));
+        app.on_update(Update::BasicGroup(types::UpdateBasicGroup {
+            basic_group: types::BasicGroup {
+                id: 5,
+                member_count: 3,
+                status: ChatMemberStatus::Creator(Default::default()),
+                is_active: true,
+                upgraded_to_supergroup_id: 0,
+            },
+        }));
+        assert!(app.rolls_die(basic, "🎲"));
+    }
+
+    #[test]
     fn r_wont_read_a_secret_chat_from_the_list() {
         let mut app = test_app("mark-read-secret");
         let chat_id = 600;
@@ -15010,6 +15152,51 @@ mod tests {
             app.status.as_deref(),
             Some("Self-destructing media can't be copied")
         );
+    }
+
+    #[test]
+    fn y_e_and_v_take_a_lone_emoji_or_a_die_as_its_emoji_though_drawn_as_a_picture() {
+        use tdlib_rs::{enums::MessageContent as C, types};
+        let font = crate::big_emoji::tests::with_font();
+        let none = KeyModifiers::NONE;
+        let heart = crate::messages::tests::text_message("🫀", Vec::new());
+        // Copied as Telegram copies it: the emoji, which sent rolls again.
+        let die = C::MessageDice(types::MessageDice {
+            emoji: "🎲".into(),
+            value: 4,
+            ..Default::default()
+        });
+        for (content, emoji, edits) in [(heart, "🫀", true), (die, "🎲", false)] {
+            let mut app = test_app("emoji-keys");
+            app.focus = Focus::Messages;
+            let id = plain_message(&mut app);
+            let open = app.open.as_mut().unwrap();
+            open.set_content(id, &content);
+            let chat_id = open.chat_id;
+            let drawn = open.messages[&id].preview.is_some();
+            assert!(drawn || (!font && edits), "{emoji} drawn as a picture");
+
+            press(&mut app, KeyCode::Char('y'), none);
+            assert_eq!(app.status, None, "{emoji}");
+            assert_eq!(app.toast.as_ref().expect("copied").detail, emoji);
+
+            press(&mut app, KeyCode::Char('v'), none);
+            let select = app.text_select.as_ref().expect("v opens");
+            assert_eq!(select.source, emoji);
+            press(&mut app, KeyCode::Esc, none);
+            assert!(app.text_select.is_none());
+
+            press(&mut app, KeyCode::Char('e'), none);
+            if edits {
+                assert_eq!(app.status, None, "asks TDLib");
+                app.on_editable(chat_id, id, Some(true), None);
+                assert_eq!(app.composer.lines(), [emoji]);
+            } else {
+                // Telegram can't edit a die.
+                let status = app.status.as_deref();
+                assert_eq!(status, Some("This message has no text to edit"));
+            }
+        }
     }
 
     #[test]

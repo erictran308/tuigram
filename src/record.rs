@@ -630,7 +630,7 @@ mod source {
         let alsa = alsa()?;
         // ALSA's PulseAudio and JACK plugins print over the screen, opening
         // the device and setting it up alike.
-        let pcm = crate::sound::quietly(|| open_with(alsa))?;
+        let pcm = crate::term::quietly(|| open_with(alsa))?;
         Ok(Box::new(Mic { alsa, pcm }))
     }
 

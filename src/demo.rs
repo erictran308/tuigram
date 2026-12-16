@@ -175,7 +175,7 @@ async fn show(dir: &Path) -> Result<()> {
     let result = loop {
         app.images.send_deletions(&mut terminal);
         app.images.prime_transmits(&mut terminal);
-        if let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+        if let Err(e) = crate::term::draw(&mut terminal, |frame| ui::draw(frame, &mut app)) {
             break Err(e.into());
         }
         app.images.send_pictures(&mut terminal);
@@ -207,7 +207,7 @@ async fn show(dir: &Path) -> Result<()> {
     };
     app.images.drop_all();
     app.images.send_deletions(&mut terminal);
-    let _ = ratatui::try_restore();
+    crate::term::restore();
     crate::tmux::restore();
     result
 }

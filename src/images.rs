@@ -28,6 +28,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use ratatui_image::{FontSize, Resize};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::big_emoji::Made;
 use crate::chats::ChatPhoto;
 use crate::lang;
 use crate::messages::Preview;
@@ -210,6 +211,18 @@ pub fn open_photo(path: &str, tdlib_dirs: &[PathBuf]) -> image::ImageResult<Dyna
         // The path it was found at, with the links in it resolved.
         Some(resolved) => open_your_image(&resolved),
         None => open_image(path),
+    }
+}
+
+/// A picture made here rather than downloaded: see [`crate::big_emoji`].
+fn open_made(made: Made) -> Result<DynamicImage> {
+    match made {
+        Made::Glyph(glyph) => {
+            let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+            let png = crate::big_emoji::png(glyph).ok_or_else(gone)?;
+            Ok(decode_bytes_within(png, sized(STICKER_SIDE))?)
+        }
+        Made::Face(value) => Ok(crate::dice::face(value, crate::big_emoji::SIDE).into()),
     }
 }
 
@@ -908,6 +921,10 @@ impl Images {
                 round,
             };
             if self.ready.contains_key(&full) {
+                continue;
+            }
+            if let Some(made) = Made::of(photo.file_id) {
+                self.build(full, move || open_made(made));
                 continue;
             }
             // A round one is cut on a canvas of its cells in pixels, as the
@@ -1754,6 +1771,38 @@ mod tests {
         images.on_built(rx.recv().await.unwrap());
         assert!(images.get(&photo, 4, 2, false).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_emoji_is_drawn_from_the_font_not_downloaded() {
+        if !crate::big_emoji::tests::with_font() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let heart = crate::big_emoji::preview("🫀").unwrap();
+        images.want(&heart, 10, 5, false);
+        // A detached client makes no requests: a download would never end.
+        images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
+        let wait = std::time::Duration::from_secs(10);
+        let built = tokio::time::timeout(wait, rx.recv()).await;
+        images.on_built(built.expect("built, not downloaded").unwrap());
+        assert!(images.get(&heart, 10, 5, false).is_some());
+        assert!(images.files.is_empty(), "no file asked for");
+    }
+
+    #[tokio::test]
+    async fn a_die_s_face_is_drawn_here_with_no_font_or_download() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = Images::new(Picker::halfblocks(), tx);
+        let face = crate::big_emoji::face(3).unwrap();
+        images.want(&face, 10, 5, false);
+        images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
+        let wait = std::time::Duration::from_secs(10);
+        let built = tokio::time::timeout(wait, rx.recv()).await;
+        images.on_built(built.expect("built, not downloaded").unwrap());
+        assert!(images.get(&face, 10, 5, false).is_some());
+        assert!(images.files.is_empty(), "no file asked for");
     }
 
     #[tokio::test]
