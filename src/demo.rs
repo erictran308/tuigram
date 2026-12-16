@@ -15,7 +15,6 @@ use chrono::{Local, TimeZone};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use image::{Rgb, RgbImage};
-use ratatui_image::picker::Picker;
 use tdlib_rs::enums::{ChatAction, MessageSender};
 use tdlib_rs::types::{ChatFolderInfo, ChatFolderName, FormattedText, MessageSenderUser};
 use tokio::sync::mpsc::unbounded_channel;
@@ -158,16 +157,19 @@ async fn show(dir: &Path) -> Result<()> {
 
     let mut terminal = crate::term::init();
     crate::tmux::save();
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let over_ssh = crate::chime::over_ssh(|name| std::env::var(name).ok());
+    let (picker, _) = crate::ask_terminal(over_ssh);
     let (image_tx, mut image_rx) = unbounded_channel();
     let mut images = Images::new(picker, image_tx);
+    // Its loop doesn't watch tmux's clients, as compression needs (`App::tmux_client_came`).
+    images.stop_compressing();
     images.measured(images::measure_cells());
     // Every photo is on disk already, so nothing asks TDLib for a download.
     for (file_id, path) in photos {
         images.on_downloaded(file_id, Some(path));
     }
     let tg = Tg::detached(unbounded_channel().0);
-    let mut app = demo_app(tg.clone(), images, dir);
+    let mut app = demo_app(tg.clone(), images, dir, over_ssh);
     let mut scene = 0;
     show_scene(&mut app, SCENES[scene]);
 
@@ -212,9 +214,9 @@ async fn show(dir: &Path) -> Result<()> {
     result
 }
 
-/// The app with the made-up chats, on the main screen.
+/// The app with the made-up chats, on the main screen, `over_ssh` as told.
 /// Also for tests elsewhere that need a whole app; it makes no TDLib requests.
-pub(crate) fn demo_app(tg: Tg, images: Images, dir: &Path) -> App {
+pub(crate) fn demo_app(tg: Tg, images: Images, dir: &Path, over_ssh: bool) -> App {
     let (clipboard_tx, _) = unbounded_channel();
     let settings = Settings::default();
     // Settings are never saved: the demo's popup has no Enter.
@@ -235,6 +237,7 @@ pub(crate) fn demo_app(tg: Tg, images: Images, dir: &Path) -> App {
         None,
         // The demo plays no video: nothing ever sends on it.
         unbounded_channel().0,
+        over_ssh,
     );
     app.screen = Screen::Main;
     for (id, name) in [
@@ -1242,6 +1245,7 @@ fn person(size: u32, from: Color, to: Color) -> RgbImage {
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui_image::picker::Picker;
 
     use super::*;
 
@@ -1258,7 +1262,7 @@ mod tests {
     fn every_scene_draws_the_made_up_chats() {
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = demo_app(tg, images, &std::env::temp_dir());
+        let mut app = demo_app(tg, images, &std::env::temp_dir(), false);
         let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
 
         show_scene(&mut app, Scene::Reading);
@@ -1317,7 +1321,7 @@ mod tests {
     fn keys_switch_scenes_and_themes() {
         let images = Images::new(Picker::halfblocks(), unbounded_channel().0);
         let tg = Tg::detached(unbounded_channel().0);
-        let mut app = demo_app(tg, images, &std::env::temp_dir());
+        let mut app = demo_app(tg, images, &std::env::temp_dir(), false);
         let mut scene = 0;
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
 

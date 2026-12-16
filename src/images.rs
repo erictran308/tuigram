@@ -45,6 +45,13 @@ const RESIZE: Resize = Resize::Scale(Some(FilterType::Triangle));
 /// a colored square until it decoded again.
 const MAX_AVATARS: usize = 512;
 
+/// Cells at least this many pixels tall, as a HiDPI display's are, lose half
+/// their pixels each way over SSH (see [`Images::halves`]): half of a 1x
+/// display's would blur. A terminal doesn't say how dense its display is, so
+/// the cells' height stands in: a 1x one with a big font is halved too, and a
+/// HiDPI one with a very small font isn't.
+const HALVED_FROM: u16 = 28;
+
 /// One encoded image: a photo (or its thumbnail) at one size in cells.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -339,7 +346,7 @@ fn encode(
     size: Size,
     kitty: Option<(u32, Dropped)>,
     compress: bool,
-    fewer_pixels: bool,
+    halve: bool,
 ) -> Result<Encoded> {
     let Some((id, dropped)) = kitty else {
         let image = SlicedProtocol::new_with_resize(picker, image, size, RESIZE)?;
@@ -349,12 +356,20 @@ fn encode(
     // always resizes.
     let font = picker.font_size();
     let size = RESIZE.size_for(&image, font, size);
-    // Kitty is told the cells to fill (`c`, `r`), so fewer pixels still fill them.
-    let cell = match fewer_pixels {
-        true => FontSize::new((font.width / 2).max(1), (font.height / 2).max(1)),
-        false => font,
+    // Kitty is told the cells to fill (`c`, `r`), so fewer pixels still fill
+    // them. Half the area's, in 1-pixel cells: half an odd cell has another shape.
+    let image = match halve {
+        true => {
+            let half =
+                |cells: u16, px: u16| u16::try_from((u32::from(cells) * u32::from(px)).div_ceil(2));
+            let pixels = Size::new(
+                half(size.width, font.width)?,
+                half(size.height, font.height)?,
+            );
+            RESIZE.resize(&image, FontSize::new(1, 1), pixels, None)
+        }
+        false => RESIZE.resize(&image, font, size, None),
     };
-    let image = RESIZE.resize(&image, cell, size, None);
     let bytes = image.width() as usize * image.height() as usize * 4;
     // Shared memory isn't asked about: it needs the terminal on this computer.
     let image = Kitty::new(image, size, id, picker.tmux_detected(), compress, false)?;
@@ -628,9 +643,7 @@ pub struct Images {
     /// Off for good once one of another kind takes the pane over, which
     /// nobody asked. Kept apart from the picker, made again when cells change.
     compress: bool,
-    /// Kitty images are made with half the pixels a cell has across and
-    /// down, which the terminal scales up to fill their cells: over SSH,
-    /// where every pixel crosses the connection.
+    /// Over SSH: kitty images may get half the pixels (see [`Images::halves`]).
     fewer_pixels: bool,
     /// The cell size the terminal answered at startup.
     queried: FontSize,
@@ -1197,11 +1210,19 @@ impl Images {
         true
     }
 
-    /// Over SSH: kitty images get half the pixels (see `fewer_pixels`). Only
-    /// kitty's protocol scales an image to its cells; sixel and iTerm2 draw
-    /// the pixels they get, so they keep them all.
+    /// Over SSH: kitty images may get half the pixels (see [`Images::halves`]).
+    /// Only kitty's protocol scales an image to its cells; sixel and iTerm2
+    /// draw the pixels they get, so they keep them all.
     pub fn send_fewer_pixels(&mut self, on: bool) {
         self.fewer_pixels = on;
+    }
+
+    /// Whether `key`'s picture is made with half the pixels each way, if
+    /// it's kitty's, which the terminal scales up to fill its cells: over
+    /// SSH, where every pixel crosses the connection, on cells big enough to
+    /// lose half, and never for chat photos, small and sent once.
+    fn halves(&self, key: &Key) -> bool {
+        self.fewer_pixels && !key.avatar && self.picker.font_size().height >= HALVED_FROM
     }
 
     /// A terminal that wasn't asked whether it inflates kitty images sent
@@ -1468,7 +1489,7 @@ impl Images {
         self.building
             .insert((generation, key), std::time::Instant::now());
         let picker = self.picker.clone();
-        let (compress, fewer_pixels) = (self.compress, self.fewer_pixels);
+        let (compress, halve) = (self.compress, self.halves(&key));
         let tx = self.tx.clone();
         let kitty = self.next_kitty();
         tokio::task::spawn_blocking(move || {
@@ -1476,7 +1497,7 @@ impl Images {
                 decode().and_then(|image| {
                     let pixels = (image.width(), image.height());
                     let size = Size::new(key.cols, key.rows);
-                    let image = encode(&picker, image, size, kitty, compress, fewer_pixels)
+                    let image = encode(&picker, image, size, kitty, compress, halve)
                         .map_err(|e| e.context(AtThisSize))?;
                     Ok((image, pixels))
                 })
@@ -1509,7 +1530,7 @@ impl Images {
             size,
             kitty,
             self.compress,
-            self.fewer_pixels,
+            self.halves(&key),
         )
         .unwrap();
         if key.avatar {
@@ -1862,7 +1883,13 @@ mod tests {
 
     /// Images for a terminal speaking kitty's protocol, its numbers from 1.
     fn kitty() -> Images {
-        let mut picker = Picker::halfblocks();
+        kitty_with_cells(FontSize::new(10, 20))
+    }
+
+    /// Like [`kitty`], with cells of `cell` pixels.
+    fn kitty_with_cells(cell: FontSize) -> Images {
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(cell);
         picker.set_protocol_type(ProtocolType::Kitty);
         let mut images = Images::new(picker, tokio::sync::mpsc::unbounded_channel().0);
         images.kitty_id = 0;
@@ -1915,7 +1942,8 @@ mod tests {
 
     #[test]
     fn over_ssh_kitty_gets_half_the_pixels_for_the_same_cells() {
-        let mut images = kitty();
+        // 4 × 2 cells of 20 × 40 px, as a HiDPI display's.
+        let mut images = kitty_with_cells(FontSize::new(20, 40));
         let sent = |images: &mut Images, id| {
             images.insert_ready(key(id), photo());
             images.pending_transmits().concat()
@@ -1924,17 +1952,55 @@ mod tests {
         // its pixels.
         let full = sent(&mut images, 1);
         assert!(
-            full.contains("s=40,v=40,") && full.contains("c=4,r=2"),
+            full.contains("s=80,v=80,") && full.contains("c=4,r=2"),
             "{full:.80}"
         );
 
         images.send_fewer_pixels(true);
         let half = sent(&mut images, 2);
         assert!(
-            half.contains("s=20,v=20,") && half.contains("c=4,r=2"),
+            half.contains("s=40,v=40,") && half.contains("c=4,r=2"),
             "{half:.80}"
         );
         assert!(half.len() < full.len() / 2, "a quarter of the pixels");
+    }
+
+    #[test]
+    fn over_ssh_chat_photos_keep_every_pixel() {
+        // Small and sent once, they'd only blur for a few KB.
+        let mut images = kitty_with_cells(FontSize::new(20, 40));
+        images.send_fewer_pixels(true);
+        let avatar = Key {
+            avatar: true,
+            ..key(1)
+        };
+        images.insert_ready(avatar, photo());
+        let sent = images.pending_transmits().concat();
+        assert!(sent.contains("s=80,v=80,"), "{sent:.80}");
+    }
+
+    #[test]
+    fn over_ssh_a_1x_displays_cells_keep_every_pixel() {
+        // 10 × 20 px: half of that would blur.
+        let mut images = kitty();
+        images.send_fewer_pixels(true);
+        images.insert_ready(key(1), photo());
+        let sent = images.pending_transmits().concat();
+        assert!(sent.contains("s=40,v=40,"), "{sent:.80}");
+    }
+
+    #[test]
+    fn over_ssh_odd_cells_keep_their_shape_with_half_the_pixels() {
+        // 4 × 2 cells of 17 × 35 px: 68 × 70, whose half is 34 × 35. Halving
+        // each cell (8 × 17) makes 32 × 34, another shape, which kitty fits short.
+        let mut images = kitty_with_cells(FontSize::new(17, 35));
+        images.send_fewer_pixels(true);
+        images.insert_ready(key(1), photo());
+        let sent = images.pending_transmits().concat();
+        assert!(
+            sent.contains("s=34,v=35,") && sent.contains("c=4,r=2"),
+            "{sent:.80}"
+        );
     }
 
     /// 4 × 2 cells of 10 × 20 px.
@@ -2537,7 +2603,7 @@ mod tests {
         images.want(&preview(3), 4, 2, false);
         images.fetch(&Tg::detached(tokio::sync::mpsc::unbounded_channel().0));
         images.on_built(rx.recv().await.unwrap());
-        images.sharp(&preview(3), 4, 2).is_some()
+        images.get(&preview(3), 4, 2, false).is_some()
     }
 
     /// A folder of its own in the system's temp folder, removed once dropped,
