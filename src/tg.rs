@@ -118,12 +118,12 @@ pub enum TgEvent {
         text: Option<EditText>,
     },
     /// A page of who reacted to a message of chat `chat_id`, for request
-    /// `request`, and where the next starts; `None` if TDLib couldn't give
-    /// it.
+    /// `request`, and where the next starts; else why TDLib couldn't give
+    /// it, said only if it's still awaited.
     AddedReactions {
         chat_id: i64,
         request: u32,
-        page: Option<(Vec<crate::who_reacted::Added>, String)>,
+        page: Result<(Vec<crate::who_reacted::Added>, String), String>,
     },
     /// A link to a message, or why Telegram has none for it.
     MessageLink {
@@ -1460,12 +1460,9 @@ impl Tg {
                         true => String::new(),
                         false => page.next_offset,
                     };
-                    Some((added, next))
+                    Ok((added, next))
                 }
-                Err(e) => {
-                    let _ = tx.send(TgEvent::Error(e.message));
-                    None
-                }
+                Err(e) => Err(e.message),
             };
             let _ = tx.send(TgEvent::AddedReactions {
                 chat_id,

@@ -1614,6 +1614,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " `Tab` reaction · `Esc` close " => " `Tab` biểu cảm · `Esc` đóng ",
         "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` hoặc `h/l` biểu cảm · `Esc` đóng",
+        " `j` try again · `Esc` close " => " `j` thử lại · `Esc` đóng ",
+        "  `j` try again · `Esc` close" => "  `j` thử lại · `Esc` đóng",
+        "Telegram didn't send the rest · j tries again" => {
+            "Telegram chưa gửi phần còn lại · j để thử lại"
+        }
         "Telegram didn't send them · j tries again" => {
             "Telegram chưa gửi danh sách · j để thử lại"
         }

@@ -27,7 +27,7 @@ pub(super) fn draw(
 ) {
     let width = WIDTH.min(area.width);
     let rows = u16::try_from(list.rows.len()).unwrap_or(u16::MAX).max(1);
-    // Borders, the tabs and a blank row under them.
+    // Borders, the tabs and a row under them, blank unless a page failed.
     let height = rows.saturating_add(4).min(area.height);
     let popup = center(area, width, height);
     let keys = keys(list)[0];
@@ -35,7 +35,7 @@ pub(super) fn draw(
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
-    let [tabs_area, _, rows_area] = Layout::vertical([
+    let [tabs_area, note_area, rows_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
@@ -52,6 +52,10 @@ pub(super) fn draw(
         };
         frame.render_widget(Line::from(format!(" {text}")).fg(colors.muted), rows_area);
         return;
+    }
+    if list.failed() {
+        let note = lang::t("Telegram didn't send the rest · j tries again");
+        frame.render_widget(Line::from(format!(" {note}")).fg(colors.error), note_area);
     }
     let row_w = usize::from(rows_area.width).saturating_sub(2);
     let items: Vec<ListItem> = list
@@ -76,8 +80,15 @@ pub(super) fn draw(
 }
 
 /// What the keys do, for the popup's border and then the status bar: moving
-/// and Enter only with someone listed, Tab only with tabs to go to.
+/// and Enter only with someone listed, Tab only with tabs to go to, and `j`
+/// to ask again for a first page TDLib didn't send.
 pub(super) fn keys(list: &WhoReacted) -> [&'static str; 2] {
+    if list.rows.is_empty() && list.failed() {
+        return [
+            lang::t(" `j` try again · `Esc` close "),
+            lang::t("  `j` try again · `Esc` close"),
+        ];
+    }
     let [border, status] = match (list.rows.is_empty(), list.has_tabs()) {
         (false, true) => [
             lang::key(" `Tab` reaction · `Enter` write to · `Esc` close "),

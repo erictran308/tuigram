@@ -1667,6 +1667,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " `Tab` reaction · `Esc` close " => " `Tab` реакция · `Esc` закрыть ",
         "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` или `h/l` реакция · `Esc` закрыть",
+        " `j` try again · `Esc` close " => " `j` ещё раз · `Esc` закрыть ",
+        "  `j` try again · `Esc` close" => "  `j` ещё раз · `Esc` закрыть",
+        "Telegram didn't send the rest · j tries again" => {
+            "Telegram не прислал остальных · j — ещё раз"
+        }
         "reactions|All" => "Все",
         "Telegram didn't send them · j tries again" => "Telegram их не прислал · j — ещё раз",
         // video.rs

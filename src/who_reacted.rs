@@ -140,18 +140,19 @@ impl WhoReacted {
     }
 
     /// A page TDLib sent for request `request`, and where the next starts,
-    /// empty once there's none; `None` if it couldn't send it.
-    pub fn add_page(&mut self, request: u32, page: Option<(Vec<Added>, String)>) {
+    /// empty once there's none; `None` if it couldn't send it. `false` if
+    /// it wasn't the page awaited.
+    pub fn add_page(&mut self, request: u32, page: Option<(Vec<Added>, String)>) -> bool {
         if self.asking != Some(request) {
-            return;
+            return false;
         }
         self.asking = None;
         let Some((added, next)) = page else {
             self.failed = true;
-            return;
+            return true;
         };
         let Some((message_id, asked)) = self.next.take() else {
-            return;
+            return true;
         };
         // An offset that comes back would go in circles.
         let more = !next.is_empty() && next != asked;
@@ -162,6 +163,7 @@ impl WhoReacted {
                 .part_after(Some(message_id))
                 .map(|id| (id, String::new())),
         };
+        true
     }
 
     /// Another tab: its people are asked for afresh.

@@ -1850,9 +1850,17 @@ impl App {
                 page,
             } => {
                 if let Some(list) = self.who_reacted.as_mut().filter(|r| r.chat_id == chat_id) {
+                    let (page, refused) = match page {
+                        Ok(page) => (Some(page), None),
+                        Err(why) => (None, Some(why)),
+                    };
                     // By the request alone: the photo it's about may have
                     // lost its reactions, and its place in the list, since.
-                    list.add_page(request, page);
+                    if list.add_page(request, page)
+                        && let Some(why) = refused
+                    {
+                        self.status = Some(why);
+                    }
                     // A short page leaves the cursor near its end.
                     self.ask_reacted();
                 }
@@ -10729,7 +10737,7 @@ mod tests {
         let page = |request| TgEvent::AddedReactions {
             chat_id,
             request,
-            page: Some((
+            page: Ok((
                 vec![Added {
                     who: Sender::User(user),
                     kind: heart.clone(),
@@ -10808,7 +10816,7 @@ mod tests {
         app.on_tg(TgEvent::AddedReactions {
             chat_id,
             request,
-            page: Some((added, String::new())),
+            page: Ok((added, String::new())),
         });
     }
 
@@ -10874,6 +10882,85 @@ mod tests {
                 "not the messages' keys: {status}"
             );
         }
+    }
+
+    #[test]
+    fn who_reacted_says_a_refusal_only_while_its_page_is_awaited() {
+        let mut app = test_app("who-reacted-refused");
+        let (chat_id, _) = who_reacted_open(&mut app, vec![reaction("👍", 2)]);
+        let asked = app.who_reacted.as_ref().unwrap().asking.unwrap();
+        let why = "Too Many Requests: retry after 9";
+        let refused = |request| TgEvent::AddedReactions {
+            chat_id,
+            request,
+            page: Err(why.into()),
+        };
+        app.status = None;
+        app.on_tg(refused(asked + 7));
+        assert_eq!(app.status, None, "another request's");
+        app.on_tg(refused(asked));
+        assert_eq!(app.status.as_deref(), Some(why));
+        app.status = None;
+        app.on_tg(refused(asked));
+        assert_eq!(app.status, None, "said once");
+        app.who_reacted = None;
+        app.on_tg(refused(asked));
+        assert_eq!(app.status, None, "the popup is gone");
+    }
+
+    #[test]
+    fn who_reacted_offers_j_and_says_so_when_a_page_is_refused() {
+        let mut app = test_app("who-reacted-refused-hints");
+        let (chat_id, _) = who_reacted_open(&mut app, vec![reaction("👍", 2)]);
+        let refuse = |app: &mut App| {
+            let request = app.who_reacted.as_ref().unwrap().asking.unwrap();
+            app.on_tg(TgEvent::AddedReactions {
+                chat_id,
+                request,
+                page: Err("Too Many Requests: retry after 9".into()),
+            });
+        };
+        // The popup's border, the row under its tabs, and the status bar.
+        let shown = |app: &mut App| {
+            let rows = screen_rows(app, 250);
+            let top = rows.iter().position(|r| r.contains(" Reactions ")).unwrap();
+            let bottom = top + rows[top..].iter().position(|r| r.contains('╯')).unwrap();
+            let status = rows.last().unwrap().clone();
+            (rows[bottom].clone(), rows[top + 2].clone(), status)
+        };
+        refuse(&mut app);
+        let (border, _, status) = shown(&mut app);
+        for hints in [border, status] {
+            assert!(
+                hints.contains("`j` try again") || hints.contains("j try again"),
+                "{hints}"
+            );
+        }
+
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        let request = app
+            .who_reacted
+            .as_ref()
+            .unwrap()
+            .asking
+            .expect("asked again");
+        let user = *app.users.keys().next().unwrap();
+        app.on_tg(TgEvent::AddedReactions {
+            chat_id,
+            request,
+            page: Ok((
+                vec![crate::who_reacted::Added {
+                    who: Sender::User(user),
+                    kind: crate::reactions::ReactionKind::Emoji("👍".into()),
+                    date: 0,
+                }],
+                "more".into(),
+            )),
+        });
+        refuse(&mut app);
+        let (border, note, _) = shown(&mut app);
+        assert!(note.contains("didn't send the rest"), "{note}");
+        assert!(border.contains("Enter"), "{border}");
     }
 
     #[test]
@@ -10999,7 +11086,7 @@ mod tests {
         app.on_tg(TgEvent::AddedReactions {
             chat_id,
             request: asked,
-            page: Some((Vec::new(), String::new())),
+            page: Ok((Vec::new(), String::new())),
         });
         let list = app.who_reacted.as_ref().unwrap();
         assert!(
