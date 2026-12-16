@@ -27,7 +27,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Secret chats.** `:secret` starts an end-to-end encrypted chat with someone, kept only on this computer and their device. `:timer` makes messages self-destruct, with a 🔥 countdown beside them, and `:key` shows the key's picture to compare with theirs. [More below](#secret-chats).
 - **Photos and stickers, inline.** Real images in kitty, Ghostty, WezTerm and iTerm2, and block-character previews in any other terminal. Over SSH, kitty and Ghostty are sent them compressed and with half the pixels each way, which the terminal scales up: about a quarter of the bytes.
 - **React with emoji.** `R` opens the emoji the chat allows, and `/` finds one by name (`heart`, `fire`, `+1`). `X` takes yours back.
-- **Send stickers.** `Tab` while writing opens your recent and favorite stickers and the sets you added, and `/` finds more by emoji or word.
+- **Send stickers.** `Tab` while writing opens your recent and favorite stickers and the sets you added, and `/` finds more by emoji or word. A 🎲 sent on its own rolls a die, as in Telegram's apps, and shows the face it lands on.
 - **Search everything.** `/` in the chat list filters chats as you type. `/` inside a chat searches its entire history, and `n`/`N` jump between matches, highlighted where they appear. Narrow it down with `from:@alice`, `has:photo`, `before:2025-10-01` and `after:`.
 - **Find anyone.** `s` finds a chat by name, or anyone on Telegram by `@username` or `t.me` link: your contacts, public groups and channels, invite links (it asks before joining) and links to a message.
 - **Forward.** `f` sends the selected message, or a whole album, to another chat, with "Forwarded from" as in Telegram.
@@ -172,13 +172,14 @@ The status bar always shows the keys for where you are. The essentials:
 | `j` / `k` | Move down / up |
 | `gg` / `G` | Jump to top / bottom |
 | `Ctrl-d` / `Ctrl-u` | Half a page down / up |
-| `Enter` / `l` | Open a chat, at its first unread message if it has some, with what you left written there in the composer (a forum shows its topics: `Enter` opens one); show a photo as big as the window allows (`h` / `l` the one before / after it, `j` / `k` zoom in / out, up to filling the window, `o` opens it in your default app and `y` copies it, unless the chat doesn't allow saving, `Esc` closes it); or open the file or link in a message (files that could run code, and links that hide their address, ask first: `y` opens). On a message that wasn't sent, `Enter` sends it again; on one with spoilers, it shows them first; on a voice message, it plays it in tuigram, and pauses it; on a poll, it votes; on a bot's message, it lists its buttons, then the message's file and links (`h/j/k/l` choose, `Enter` presses); a `t.me` link opens in tuigram |
+| `Enter` / `l` | Open a chat, at its first unread message if it has some, with what you left written there in the composer (a forum shows its topics: `Enter` opens one); show a photo as big as the window allows (over SSH at half that at first, since every pixel crosses the connection; `h` / `l` the one before / after it, `j` / `k` zoom in / out, up to filling the window, `o` opens it in your default app and `y` copies it, unless the chat doesn't allow saving, `Esc` closes it); or open the file or link in a message (files that could run code, and links that hide their address, ask first: `y` opens). On a message that wasn't sent, `Enter` sends it again; on one with spoilers, it shows them first; on a voice message, it plays it in tuigram, and pauses it; on a poll, it votes; on a bot's message, it lists its buttons, then the message's file and links (`h/j/k/l` choose, `Enter` presses); a `t.me` link opens in tuigram |
 | `Tab` / `Shift-Tab` | In the chat list: your next / previous folder, in Telegram's order, then the archive. With folders, they're tabs over the list, each with its count of unread chats |
 | `h` / `Esc` | Back to the chat list, or from a topic to its forum's topics. To have the list on the right, tick **On the right side of the window** in `?` > **Settings**; `h` and `l` then swap, to follow the screen |
 | `i` | Write a message: `Enter` sends, `Alt-Enter` or `Ctrl-j` starts a new line, `Esc` stops, leaving what you wrote as the chat's draft, on your other devices too. `@name` or `:emoji` shows suggestions, and so does `/` starting a message (the bots' commands); `Tab` puts one in. You stay in Insert mode to write the next one, unless you tick **Back to Normal mode after sending** in `?` > **Settings**. Long lines wrap onto the next row; untick **Wrap long lines onto the next row** there to keep each on one row, scrolled sideways |
 | `Tab` | While writing: stickers. `h/j/k/l` pick one, `H` / `L` switch between Recent, Favorites and your sets, `/` finds stickers by emoji or word, `Enter` sends |
 | `V` | Record a voice message: the status bar counts up while it records, `V` again stops, then `y` sends it (`n` or `Esc` drops it); `Esc` while recording cancels |
-| `y` | Copy the selected message: its text, a link, or the photo or file |
+| `y` | Copy the selected message: its text, a link, or the photo or file. Not in a group that doesn't allow copying its messages, where `Y` still copies a link to it |
+| `Y` | Copy a link to the selected message. In a public channel or group it opens in any browser; elsewhere in Telegram's apps, for people in the chat. Also the way to read a message tuigram shows as `[Unsupported message]`, and it works in groups that don't allow copying their messages. Secret chats have none |
 | `v` | Copy part of the selected message's text: it shows in a popup, where `h/j/k/l`, `w/b/e`, `0/$` and `g/G` move as in vim, `v` starts selecting and `y` copies what's selected. `Esc` stops selecting, then closes |
 | `r` | Reply to the selected message (`Esc` twice cancels the reply) |
 | `f` | Forward the selected message, or its whole album: type part of a chat's name, `Enter` sends it there |
@@ -221,6 +222,16 @@ Write Markdown the way Telegram Desktop takes it, and the message goes out forma
 
 Markup that isn't closed stays as you typed it, so `2*3*4` or `snake_case` are left alone. Captions work the same, and `e` puts a message back in Markdown to edit it.
 
+## Over SSH
+
+tuigram runs well on a server you reach over SSH, with what can't cross the connection handled for you:
+
+- **Links** you open are copied to your own computer's clipboard (through the terminal, OSC 52) instead of opening a browser on the server: paste them into yours. Bots' web apps don't open, since their address signs you in: open those in Telegram's apps.
+- **Files** stay on the server: opening one, or `O`, says where it is, to copy it with `scp`.
+- **Copying** with `y` sends text to your computer's clipboard; files and photos can't go that way. Paste with your terminal's own paste key.
+- **Sound** doesn't play there: no notification sound, voice messages say they'd play on the server, and `V` doesn't record from its microphone.
+- **Images** are sent compressed to kitty and Ghostty, and **notifications** reach your terminal (see below).
+
 ## Notifications
 
 While tuigram's window is in the background, new messages show as notifications from your terminal: messages that arrive together become one, and a busy chat stays quiet for half a minute after each. Chats you muted in Telegram stay silent.
@@ -228,6 +239,8 @@ While tuigram's window is in the background, new messages show as notifications 
 They work in Ghostty, kitty, WezTerm, iTerm2, foot and Konsole. Over SSH, tuigram knows your terminal only from what SSH passes on, its `TERM` (Ghostty, kitty, foot) and `LC_TERMINAL` (iTerm2); for another, set `notifications` as below. In Windows Terminal, turn on `compatibility.allowOSC777` in its settings. Other terminals ring the bell instead. In tmux, add `set -g allow-passthrough on` and `set -g focus-events on` to `~/.tmux.conf`. Where the terminal can't say when you switch away (tmux without `focus-events`, GNU screen), tuigram counts you as away after a minute without a key press: new messages then notify, and aren't marked as read until you're back. Where it can, messages stop being marked as read after five minutes without a key press, in case the screen was left on. Time the computer spent asleep counts as time away.
 
 To turn them off or on, press `?`, go to **Settings**, and press `Space` or `Enter` on **Notifications**; it's saved at once. To pick how they're sent, set `notifications` in `settings.toml` (in [your data folder](#your-data)) to `"bell"`, `"osc9"`, `"osc777"`, `"osc99"` or `"dbus"`; the default `"auto"` picks for your terminal. With `"dbus"` they go to the desktop over D-Bus instead of to the terminal. Either way, inside a tmux session with no client attached — nobody watching the window — new messages notify the desktop over D-Bus instead, unless tuigram runs over SSH, where that desktop would be another computer's.
+
+Your system keeps notifications where anyone at the computer can read them. To show less, change **What they show** under Notifications in `?`: **all** (the chat and the message), **chat** (only which chat, with "New message"), or **none** (just "Telegram: New message"); it's `notification_text = "all"`, `"chat"` or `"nothing"` in `settings.toml`. Secret chats never show either.
 
 ### Notification sound
 

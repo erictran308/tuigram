@@ -32,7 +32,7 @@ use crate::reactions::{self, ReactMenu};
 use crate::search;
 use crate::secret::{self, KeyView, TimerMenu};
 use crate::select::TextSelect;
-use crate::settings::{Settings, Side, VideoNoteSize};
+use crate::settings::{NotificationText, Settings, Side, VideoNoteSize};
 use crate::text;
 use crate::theme::{Colors, Themes};
 use crate::topics::Topic;
@@ -1596,6 +1596,17 @@ fn draw_settings(
         SettingsMenu::NOTIFICATIONS,
         check(settings.notifications != Notifications::Off),
         lang::t("New messages, while tuigram is in the background"),
+    );
+    let shows = match settings.notification_text {
+        NotificationText::All => lang::t(" [all] "),
+        NotificationText::Chat => lang::t(" [chat] "),
+        NotificationText::Nothing => lang::t(" [none] "),
+    };
+    add(
+        &mut lines,
+        SettingsMenu::NOTIFY_TEXT,
+        shows,
+        lang::t("What they show: the message, only its chat, or nothing"),
     );
     lines.push(Line::default());
     lines.push(heading(lang::t(" Chat list")));

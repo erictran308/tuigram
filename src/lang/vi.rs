@@ -371,6 +371,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Copied" => "Đã sao chép",
         "Sent to the terminal's clipboard" => "Đã gửi vào clipboard của terminal",
+        "Link copied: open it on your computer" => {
+            "Đã sao chép liên kết: hãy mở nó trên máy của bạn"
+        }
+        "Web apps don't open over SSH: open it in Telegram's apps" => {
+            "Ứng dụng web không mở qua SSH: hãy mở nó trong ứng dụng Telegram"
+        }
+        "Over SSH, it's on the server: {path}" => "Qua SSH, tệp nằm trên máy chủ: {path}",
+        "Over SSH, voice messages would play on the server" => {
+            "Qua SSH, tin nhắn thoại sẽ phát trên máy chủ"
+        }
+        "Over SSH, the microphone would be the server's" => {
+            "Qua SSH, micrô sẽ là micrô của máy chủ"
+        }
         "Couldn't copy: " => "Không thể sao chép: ",
         "Can't play the sound for new messages: " => "Không thể phát âm thanh tin nhắn mới: ",
         "Can't play this voice message: " => "Không thể phát tin nhắn thoại này: ",
@@ -926,6 +939,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send a message that wasn't sent again, show spoilers, view a photo shown only while open, play or pause a voice message, vote in a poll, list a bot's buttons, show the photo, or open the file or link" => {
             "Gửi lại tin nhắn chưa gửi được, hiện nội dung ẩn, xem ảnh chỉ hiện khi mở, phát hoặc tạm dừng tin nhắn thoại, bỏ phiếu trong bình chọn, liệt kê các nút của bot, hiện ảnh, hoặc mở tệp hay liên kết"
         }
+        "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
+            "Sao chép liên kết tới tin nhắn, mở nó trong ứng dụng Telegram, kể cả tin nhắn tuigram không hiển thị được"
+        }
+        "{why}: Y copies a link to it" => "{why}: Y sao chép liên kết tới nó",
+        "Messages in secret chats have no links" => {
+            "Tin nhắn trong cuộc trò chuyện bí mật không có liên kết"
+        }
+        "No link to this message: " => "Không có liên kết tới tin nhắn này: ",
         "Copy the text, a link, or the photo or file" => "Sao chép văn bản, liên kết, ảnh hoặc tệp",
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
         "Show the text to select part of it and copy that" => {
@@ -1270,6 +1291,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Messages" => " Tin nhắn",
         "A gap between messages in a row from one person" => {
             "Khoảng cách giữa các tin nhắn liên tiếp của cùng một người"
+        }
+        " [all] " => " [tất cả] ",
+        " [chat] " => " [tên chat] ",
+        " [none] " => " [không] ",
+        "What they show: the message, only its chat, or nothing" => {
+            "Nội dung hiển thị: tin nhắn, chỉ tên cuộc trò chuyện, hoặc không gì cả"
         }
         " [small] " => " [nhỏ] ",
         " [medium] " => " [vừa] ",

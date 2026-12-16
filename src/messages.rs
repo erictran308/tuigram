@@ -930,6 +930,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
         C::MessageText(m) => {
             body.editable = Editable::Text;
             body.card = m.link_preview.as_ref().and_then(Card::new);
+            // An emoji Telegram has no animation of comes as text: its apps
+            // draw it big all the same. Not one with formatting or a preview.
+            if m.text.entities.is_empty() && m.link_preview.is_none() {
+                body.preview = crate::big_emoji::preview(&m.text.text);
+            }
         }
         C::MessagePhoto(m) => {
             body.editable = Editable::Caption {
@@ -1082,7 +1087,18 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
                 .map(|preview| Preview {
                     look: Look::Emoji,
                     ..preview
-                });
+                })
+                // Else the font's, in its skin tone; never for a custom emoji,
+                // whose picture is its own.
+                .or_else(|| crate::big_emoji::preview(&m.emoji).filter(|_| !custom));
+        }
+        // Its stickers are animations of the throw, whose stills show it in
+        // the air: a die that landed shows its face. Its text stays.
+        C::MessageDice(m) => {
+            body.preview = crate::chats::rolled(&m.emoji, m.value)
+                .and_then(crate::big_emoji::face)
+                .or_else(|| crate::big_emoji::preview(&m.emoji));
+            body.source_text = text::clean(&m.emoji);
         }
         _ => {}
     }
@@ -2863,6 +2879,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lone_emoji_without_a_sticker_to_draw_is_drawn_from_the_font() {
+        if !crate::big_emoji::tests::with_font() {
+            return;
+        }
+        let font = |emoji: &str| crate::big_emoji::preview(emoji).map(|p| p.file_id);
+        let picture = |body: &Body| body.preview.as_ref().map(|p| (p.file_id, p.look));
+        // Telegram has no animation of it, so it comes as text.
+        let heart = body(&text_message("🫀", Vec::new()));
+        assert_eq!(picture(&heart), Some((font("🫀").unwrap(), Look::Emoji)));
+        assert_eq!(heart.text, "🫀", "where pictures aren't drawn");
+        assert_eq!(heart.editable, Editable::Text);
+        // Words or formatting keep it text.
+        assert!(body(&text_message("🫀 ok", Vec::new())).preview.is_none());
+        let bold = types::TextEntity {
+            offset: 0,
+            length: 2,
+            r#type: TextEntityType::Bold,
+        };
+        assert!(body(&text_message("🫀", vec![bold])).preview.is_none());
+
+        let animated = |emoji: &str, sticker| {
+            body(&MessageContent::MessageAnimatedEmoji(
+                types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker,
+                        sticker_width: 512,
+                        sticker_height: 512,
+                        fitzpatrick_type: 4,
+                        sound: None,
+                    },
+                    emoji: emoji.into(),
+                },
+            ))
+        };
+        let MessageContent::MessageSticker(thumbs_up) =
+            sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Webp))
+        else {
+            unreachable!();
+        };
+        // Its sticker would need recoloring; the font has the tone.
+        let toned = animated("👍🏽", Some(thumbs_up.sticker.clone()));
+        assert_eq!(picture(&toned), Some((font("👍🏽").unwrap(), Look::Emoji)));
+        assert_ne!(font("👍🏽"), font("👍"));
+        // A custom emoji's picture is its own, whatever emoji it stands for.
+        let full_type = StickerFullType::CustomEmoji(types::StickerFullTypeCustomEmoji {
+            custom_emoji_id: 9,
+            needs_repainting: true,
+        });
+        let custom = types::Sticker {
+            full_type,
+            ..thumbs_up.sticker.clone()
+        };
+        assert!(animated("👍", Some(custom)).preview.is_none());
+        assert!(animated("👍", None).preview.is_none(), "not loaded yet");
+
+        // Still rolling, a die is the font's; and other games' values are
+        // codes for how they landed, not faces.
+        for (emoji, value) in [("🎲", 0), ("🎯", 3)] {
+            let game = body(&dice(emoji, value));
+            assert_eq!(picture(&game), Some((font(emoji).unwrap(), Look::Emoji)));
+        }
+    }
+
+    fn dice(emoji: &str, value: i32) -> MessageContent {
+        MessageContent::MessageDice(types::MessageDice {
+            emoji: emoji.into(),
+            value,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_die_that_landed_shows_the_face_it_rolled() {
+        let face = |value| crate::big_emoji::face(value).map(|p| (p.file_id, p.look));
+        let picture = |body: &Body| body.preview.as_ref().map(|p| (p.file_id, p.look));
+        let die = body(&dice("🎲", 4));
+        assert_eq!(picture(&die), face(4), "with no font needed");
+        assert_ne!(face(4), face(5), "a face each");
+        assert_eq!(die.text, "🎲 4", "where pictures aren't drawn");
+
+        // It lands after it's sent.
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page(1..2));
+        open.set_content(1, &dice("🎲", 0));
+        assert!(
+            open.messages[&1].preview.is_none(),
+            "rolling, and no font here"
+        );
+        open.set_content(1, &dice("🎲", 6));
+        let landed = open.messages[&1].preview.as_ref();
+        assert_eq!(landed.map(|p| (p.file_id, p.look)), face(6));
+    }
+
+    #[test]
     fn a_video_sticker_says_it_can_play() {
         let plays = |format| body(&sticker(format, None)).video_sticker;
         assert_eq!(plays(StickerFormat::Webm), Some(8), "its own file");
@@ -2990,7 +3100,7 @@ pub(crate) mod tests {
         assert_eq!(&body.text[range], "x.dev");
     }
 
-    fn text_message(text: &str, entities: Vec<types::TextEntity>) -> MessageContent {
+    pub fn text_message(text: &str, entities: Vec<types::TextEntity>) -> MessageContent {
         MessageContent::MessageText(types::MessageText {
             text: types::FormattedText {
                 text: text.into(),

@@ -48,7 +48,7 @@ use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
 use crate::select::{self, TextSelect};
-use crate::settings::{self, Settings, Side, VideoNoteSize};
+use crate::settings::{self, NotificationText, Settings, Side, VideoNoteSize};
 use crate::stickers::{self, Source, StickerPanel};
 use crate::term::Terminal;
 use crate::text;
@@ -216,6 +216,14 @@ pub enum Target {
     Link(Link),
     /// The whole text or caption; only copied.
     Text(String),
+}
+
+/// What `App::open_externally` hands to another app.
+#[derive(Clone, Copy)]
+enum Outside<'a> {
+    Link(&'a str),
+    /// A downloaded file, by its path.
+    File(&'a str),
 }
 
 impl Target {
@@ -606,8 +614,10 @@ impl SettingsMenu {
     pub const LANGUAGE: usize = 0;
     /// The notifications row.
     pub const NOTIFICATIONS: usize = Self::LANGUAGE + crate::lang::Lang::ALL.len();
+    /// The "what notifications show" row.
+    pub const NOTIFY_TEXT: usize = Self::NOTIFICATIONS + 1;
     /// The "gap between chats" row.
-    pub const CHAT_GAPS: usize = Self::NOTIFICATIONS + 1;
+    pub const CHAT_GAPS: usize = Self::NOTIFY_TEXT + 1;
     /// The "unread chats first" row.
     pub const UNREAD_FIRST: usize = Self::CHAT_GAPS + 1;
     /// The "chat list on the right" row.
@@ -941,6 +951,9 @@ pub struct App {
     clipboard: Clipboard,
     /// Files being downloaded to copy when done, by file id.
     pub copying: HashMap<i32, MediaFile>,
+    /// Copies asked for, counted: a photo still decoding for an older one
+    /// isn't copied.
+    copies: u64,
     /// The clipboard is being read for `p`.
     pub pasting: bool,
     pub toast: Option<Toast>,
@@ -1061,6 +1074,8 @@ pub struct App {
     proxy_changes: BTreeMap<u64, ProxyChange>,
     /// First `g` of `gg` was pressed.
     pending_g: bool,
+    /// The message whose link `Y` asked for, by chat and id, until it comes.
+    linking: Option<(i64, i64)>,
     /// Set once quitting started; we exit at this time even if TDLib never answers.
     pub quit_deadline: Option<Instant>,
     /// The terminal window has focus. Terminals that don't report focus
@@ -1161,6 +1176,7 @@ impl App {
             revealing: HashSet::new(),
             clipboard,
             copying: HashMap::new(),
+            copies: 0,
             pasting: false,
             toast: None,
             menu: None,
@@ -1221,6 +1237,7 @@ impl App {
                 .then(|| lang::t("./.env is ignored: only development builds read it").into()),
             connection: None,
             pending_g: false,
+            linking: None,
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1319,6 +1336,7 @@ impl App {
         }
         // Asked off this thread, before a video sticker asks for it.
         std::thread::spawn(|| crate::video::ffmpeg().is_some());
+        std::thread::spawn(|| crate::big_emoji::font().is_some());
         while !self.exit {
             if self
                 .toast
@@ -1404,7 +1422,7 @@ impl App {
             // A video sticker under the cursor plays; one left behind stops.
             self.update_sticker_focus();
             if failed.is_none()
-                && let Err(e) = terminal.draw(|frame| ui::draw(frame, &mut self))
+                && let Err(e) = crate::term::draw(terminal, |frame| ui::draw(frame, &mut self))
             {
                 failed = Some(e.into());
                 self.hang_up();
@@ -1810,6 +1828,11 @@ impl App {
                 message_id,
                 available,
             } => self.on_available_reactions(chat_id, message_id, available),
+            TgEvent::MessageLink {
+                chat_id,
+                message_id,
+                link,
+            } => self.on_message_link(chat_id, message_id, link),
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -2069,7 +2092,7 @@ impl App {
                 let place = (chat_id, topic);
                 // With no browser to show it, TDLib needn't keep it alive.
                 if let Some(url) = self.web_app_to_open(place, &asked, since, launch_id, &url)
-                    && !self.open_externally(&url)
+                    && !self.open_externally(Outside::Link(&url))
                     && let Some(launch) = self.web_app.take()
                 {
                     self.tg.close_web_app(launch);
@@ -2418,7 +2441,15 @@ impl App {
                 let read_only = group.is_channel && !posts_in_channel(&group.status);
                 self.chats.set_read_only(group.id, read_only);
                 self.chats.set_forum(group.id, group.is_forum);
+                self.chats
+                    .set_status(Peer::Supergroup(group.id), &group.status);
             }
+            Update::BasicGroup(u) => {
+                let group = &u.basic_group;
+                self.chats
+                    .set_status(Peer::BasicGroup(group.id), &group.status);
+            }
+            Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
             // A scheduled message arrives again, as a new one, once it's sent.
             Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
             Update::NewMessage(u) => {
@@ -3232,6 +3263,7 @@ impl App {
             (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
+            (Focus::Messages, KeyCode::Char('Y')) => self.copy_message_link(),
             (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
@@ -3788,6 +3820,10 @@ impl App {
         let Some(open) = &self.open else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, the microphone would be the server's").into());
+            return;
+        }
         if let Some(why) = self.cant_send(open.chat_id) {
             self.status = Some(why);
             return;
@@ -3878,11 +3914,12 @@ impl App {
         };
         let cant_send = self.cant_send(chat_id);
         let secret = self.chats.is_secret(chat_id);
+        let text = self.composer.lines().join("\n");
+        let text = text.trim().to_string();
+        let rolls = self.rolls_die(chat_id, &text);
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let text = self.composer.lines().join("\n");
-        let text = text.trim().to_string();
         if text.is_empty() && open.attachments.is_empty() {
             return;
         }
@@ -3907,7 +3944,11 @@ impl App {
             return;
         }
         let reply_to = open.take_reply();
-        if open.attachments.is_empty() {
+        if rolls && open.attachments.is_empty() {
+            self.tg
+                .send_dice(open.chat_id, open.topic, reply_to, schedule_at);
+            open.draft = (String::new(), None);
+        } else if open.attachments.is_empty() {
             self.tg.send_text(
                 open.chat_id,
                 open.topic,
@@ -3948,12 +3989,24 @@ impl App {
         }
     }
 
+    /// Whether Enter sends what's written in chat `chat_id` as a roll of
+    /// the die: a lone 🎲, as Telegram's apps send it, where you may send
+    /// dice: not in a secret chat, nor a group that keeps them from you
+    /// (they go with stickers and GIFs). Elsewhere it's text.
+    fn rolls_die(&self, chat_id: i64, text: &str) -> bool {
+        crate::dice::rolls(text)
+            && !self.chats.is_secret(chat_id)
+            && self.chats.sends_other(chat_id)
+    }
+
     /// A scheduled message Telegram refused: its text goes back in the
     /// composer, to schedule again, if that's empty and its chat or topic
     /// is open; else only the status bar says it wasn't sent.
     fn give_back_scheduled(&mut self, message: &Message, why: &str) {
-        let MessageContent::MessageText(text) = &message.content else {
-            return;
+        let written = match &message.content {
+            MessageContent::MessageText(m) => m.text.clone(),
+            MessageContent::MessageDice(die) => crate::tg::plain(text::clean(&die.emoji)),
+            _ => return,
         };
         let topic = (self.forum.as_ref())
             .filter(|f| f.chat_id == message.chat_id)
@@ -3966,7 +4019,7 @@ impl App {
         if !here || !self.composer.is_empty() {
             return;
         }
-        let Some(written) = crate::tg::to_markdown(&text.text) else {
+        let Some(written) = crate::tg::to_markdown(&written) else {
             return;
         };
         self.composer.insert_str(written.markdown);
@@ -4398,13 +4451,13 @@ impl App {
                 NotificationType::NewMessage(new) => new,
                 // Someone started one, and this computer took it.
                 NotificationType::NewSecretChat => {
-                    let note = Note {
-                        id: notification.id,
+                    let note = self.note(
+                        notification.id,
                         chat_id,
-                        chat: lang::t("Secret chat").into(),
-                        text: lang::t("Someone started a secret chat with you").into(),
-                        silent: notification.is_silent || no_sound,
-                    };
+                        lang::t("Secret chat").into(),
+                        lang::t("Someone started a secret chat with you").into(),
+                        notification.is_silent || no_sound,
+                    );
                     self.notifier.add(note, Instant::now());
                     continue;
                 }
@@ -4413,13 +4466,13 @@ impl App {
             // Notifications stay in the system's list, so a secret chat's
             // say neither who nor what, as in Telegram's apps.
             if self.chats.is_secret(chat_id) {
-                let note = Note {
-                    id: notification.id,
+                let note = self.note(
+                    notification.id,
                     chat_id,
-                    chat: lang::t("Secret chat").into(),
-                    text: lang::t("New message").into(),
-                    silent: notification.is_silent || no_sound,
-                };
+                    lang::t("Secret chat").into(),
+                    lang::t("New message").into(),
+                    notification.is_silent || no_sound,
+                );
                 self.notifier.add(note, Instant::now());
                 continue;
             }
@@ -4428,18 +4481,36 @@ impl App {
             } else {
                 lang::t("New message").into()
             };
-            let note = Note {
-                id: notification.id,
+            let chat = format!(
+                "{}{}",
+                self.chats.title(chat_id).unwrap_or("Telegram"),
+                self.chats.badge(chat_id).map_or("", Badge::mark)
+            );
+            let note = self.note(
+                notification.id,
                 chat_id,
-                chat: format!(
-                    "{}{}",
-                    self.chats.title(chat_id).unwrap_or("Telegram"),
-                    self.chats.badge(chat_id).map_or("", Badge::mark)
-                ),
+                chat,
                 text,
-                silent: notification.is_silent || no_sound,
-            };
+                notification.is_silent || no_sound,
+            );
             self.notifier.add(note, Instant::now());
+        }
+    }
+
+    /// A notification about `chat` saying `text`, with as much of either as
+    /// `Settings.notification_text` lets out.
+    fn note(&self, id: i32, chat_id: i64, chat: String, text: String, silent: bool) -> Note {
+        let (chat, text) = match self.settings.notification_text {
+            NotificationText::All => (chat, text),
+            NotificationText::Chat => (chat, lang::t("New message").into()),
+            NotificationText::Nothing => ("Telegram".into(), lang::t("New message").into()),
+        };
+        Note {
+            id,
+            chat_id,
+            chat,
+            text,
+            silent,
         }
     }
 
@@ -5532,6 +5603,8 @@ impl App {
         self.recording = None;
         // A web app on its way opens only where its button is.
         self.opening_web_app = None;
+        // A link coming after the chat was left would replace what was copied since.
+        self.linking = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -6593,6 +6666,12 @@ impl App {
         let Some((chat_id, topic)) = self.open.as_ref().map(|o| o.place()) else {
             return;
         };
+        // Its address signs you in, and would reach only the clipboard.
+        if self.over_ssh {
+            self.status =
+                Some(lang::t("Web apps don't open over SSH: open it in Telegram's apps").into());
+            return;
+        }
         let bot = match self.web_app_bot(message_id) {
             Ok(bot) => bot,
             Err(why) => {
@@ -7277,6 +7356,7 @@ impl App {
     /// Shows message `message_id`'s photo in the viewer; one that's no
     /// longer loaded opens in its app, as `o` in the viewer would.
     fn view_photo(&mut self, message_id: i64, file: MediaFile) {
+        let over_ssh = self.over_ssh;
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -7287,7 +7367,7 @@ impl App {
                 return;
             }
         };
-        let Some(view) = view else {
+        let Some(view) = view.map(|v| v.at_first_size(over_ssh)) else {
             self.status = Some(lang::t("This photo can't be shown here").into());
             return;
         };
@@ -7361,7 +7441,7 @@ impl App {
             false => open.messages.range(..id).rev().find_map(photo),
         };
         if next.is_some() {
-            self.photo_view = next;
+            self.photo_view = next.map(|v| v.at_first_size(self.over_ssh));
             return;
         }
         match (newer, open.all_loaded, open.at_newest) {
@@ -7729,10 +7809,22 @@ impl App {
             ));
             return;
         }
+        if self.over_ssh {
+            self.say_on_the_server(path);
+            return;
+        }
         if let Some(tell) = self.reveal_tx.clone() {
             let path = path.to_string();
             std::thread::spawn(move || tell.send(reveal_in_file_manager(&path)));
         }
+    }
+
+    /// Where a file is on the server, for one opened or shown over SSH.
+    fn say_on_the_server(&mut self, path: &str) {
+        self.status = Some(lang::f(
+            "Over SSH, it's on the server: {path}",
+            &[("path", &one_line(path))],
+        ));
     }
 
     fn on_revealed(&mut self, shown: std::io::Result<()>) {
@@ -7751,6 +7843,10 @@ impl App {
         let Some(open) = self.open.as_ref() else {
             return;
         };
+        if self.over_ssh {
+            self.status = Some(lang::t("Over SSH, voice messages would play on the server").into());
+            return;
+        }
         if self.player.is_on(open.chat_id, message_id) {
             self.player.toggle();
             return;
@@ -7792,7 +7888,7 @@ impl App {
                 self.confirm = Some(confirm);
             }
             link => {
-                self.open_externally(&link.url);
+                self.open_externally(Outside::Link(&link.url));
             }
         }
     }
@@ -7802,7 +7898,7 @@ impl App {
     fn open_downloaded(&mut self, path: String) {
         mark_downloaded(&path);
         if safe_to_open(&path) {
-            self.open_externally(&path);
+            self.open_externally(Outside::File(&path));
             return;
         }
         let name = file_name(&path);
@@ -7867,7 +7963,26 @@ impl App {
     }
 
     /// `false` if nothing could be started to open it, which is then said.
-    fn open_externally(&mut self, target: &str) -> bool {
+    /// Over SSH this computer is the server: a link goes to the clipboard
+    /// of the one you're at, through the terminal, and a file stays put.
+    fn open_externally(&mut self, outside: Outside) -> bool {
+        let (Outside::Link(target) | Outside::File(target)) = outside;
+        if self.over_ssh {
+            let Outside::Link(url) = outside else {
+                self.say_on_the_server(target);
+                return false;
+            };
+            return match self.clipboard.copy_text(url) {
+                Ok(_) => {
+                    self.show_toast(lang::t("Link copied: open it on your computer"), url);
+                    true
+                }
+                Err(e) => {
+                    self.status = Some(format!("{}{e}", lang::t("Couldn't copy: ")));
+                    false
+                }
+            };
+        }
         let opened = open_externally(target);
         if let Err(e) = &opened {
             self.status = Some(format!("{}{e}", lang::t("Couldn't open it: ")));
@@ -7887,8 +8002,11 @@ impl App {
             {
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
-                        Confirmed::OpenFile(target) | Confirmed::OpenLink(target) => {
-                            self.open_externally(&target);
+                        Confirmed::OpenFile(path) => {
+                            self.open_externally(Outside::File(&path));
+                        }
+                        Confirmed::OpenLink(url) => {
+                            self.open_externally(Outside::Link(&url));
                         }
                         Confirmed::Edit { id, text } => self.start_edit(id, text),
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
@@ -7970,7 +8088,14 @@ impl App {
             return;
         };
         if let Some(why) = viewer::cant_copy(msg).or_else(|| viewer::cant_copy(captioned)) {
-            self.status = Some(why.into());
+            // `Y` still copies a link to it, as Telegram's apps let one be.
+            let linked = msg.destruct.is_none()
+                && captioned.destruct.is_none()
+                && self.chats.has_message_links(open.chat_id);
+            self.status = Some(match linked {
+                true => lang::f("{why}: Y copies a link to it", &[("why", &why)]),
+                false => why.into(),
+            });
             return;
         }
         let mut targets = Vec::new();
@@ -7993,6 +8118,49 @@ impl App {
                     targets,
                     selected: 0,
                 })
+            }
+        }
+    }
+
+    /// `Y`: asks Telegram for a link to the message under the cursor, to
+    /// copy once it comes. A public chat's opens in any browser; others'
+    /// open in Telegram's apps, for people in the chat.
+    fn copy_message_link(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(id) = open.cursor_id() else {
+            return;
+        };
+        if self.chats.is_secret(open.chat_id) {
+            self.status = Some(lang::t("Messages in secret chats have no links").into());
+            return;
+        }
+        let unsent = match open.messages.get(&id).map(|m| &m.state) {
+            Some(SendState::Pending) => Some(lang::t("Wait until it's sent")),
+            Some(SendState::Failed { .. }) => Some(lang::t("This message wasn't sent")),
+            _ => None,
+        };
+        if let Some(why) = unsent {
+            self.status = Some(why.into());
+            return;
+        }
+        let chat_id = open.chat_id;
+        self.drop_copies_on_their_way();
+        self.linking = Some((chat_id, id));
+        self.tg.message_link(chat_id, id);
+    }
+
+    /// The link `Y` asked for: copied if it's still the one wanted.
+    fn on_message_link(&mut self, chat_id: i64, message_id: i64, link: Result<String, String>) {
+        if self.linking != Some((chat_id, message_id)) {
+            return;
+        }
+        self.linking = None;
+        match link {
+            Ok(link) => self.copy_target(Target::Text(link)),
+            Err(why) => {
+                self.status = Some(format!("{}{why}", lang::t("No link to this message: ")));
             }
         }
     }
@@ -8069,9 +8237,18 @@ impl App {
         }
     }
 
+    /// A new copy: one still on its way, a link `Y` asked for or a file
+    /// downloading or decoding, would replace it once it came.
+    fn drop_copies_on_their_way(&mut self) {
+        self.linking = None;
+        self.copying.clear();
+        self.copies += 1;
+    }
+
     /// Text and links are copied at once. Media is downloaded first (TDLib
     /// answers at once if it already is), then copied by `copy_downloaded`.
     fn copy_target(&mut self, target: Target) {
+        self.drop_copies_on_their_way();
         let text = match target {
             Target::Text(text) => text,
             Target::Link(link) => link.url,
@@ -8106,7 +8283,8 @@ impl App {
     /// files as files, so pasting attaches them.
     fn copy_downloaded(&mut self, file: MediaFile, path: &str) {
         if file.photo {
-            self.clipboard.decode_image(path.to_string(), file.label);
+            self.clipboard
+                .decode_image(path.to_string(), file.label, self.copies);
             return;
         }
         match self.clipboard.copy_file(Path::new(path)) {
@@ -8327,6 +8505,9 @@ impl App {
     }
 
     fn on_decoded(&mut self, decoded: Decoded) {
+        if decoded.copy != self.copies {
+            return;
+        }
         let result = decoded
             .image
             .and_then(|image| self.clipboard.copy_image(image).map_err(|e| e.to_string()));
@@ -8514,6 +8695,9 @@ impl App {
                     _ => Notifications::Off,
                 };
                 self.set_notifications(next);
+            }
+            SettingsMenu::NOTIFY_TEXT => {
+                settings.notification_text = settings.notification_text.next();
             }
             SettingsMenu::CHAT_GAPS => settings.chat_gaps = !settings.chat_gaps,
             SettingsMenu::UNREAD_FIRST => {
@@ -10198,6 +10382,159 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_on_its_way_never_replaces_one_asked_for_since() {
+        let mut app = test_app("copy-since");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let msg = open.messages.get_mut(&id).unwrap();
+        (msg.links, msg.file, msg.keyboard) = (Vec::new(), None, None);
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+        let set = |app: &mut App, text: &str, file: Option<MediaFile>| {
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.source_text, msg.file) = (text.into(), file);
+        };
+        let copy_the_words = |app: &mut App| {
+            set(app, "the words", None);
+            (app.toast, app.status) = (None, None);
+            press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert_eq!(copied(app).as_deref(), Some("the words"));
+        };
+
+        // The link `Y` asked for.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        copy_the_words(&mut app);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Ok("https://t.me/c/1/7".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the link");
+
+        // A file being downloaded to copy.
+        let file = MediaFile {
+            id: 31,
+            label: "report.pdf".into(),
+            photo: false,
+            downloaded: false,
+        };
+        set(&mut app, "", Some(file));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.copying.contains_key(&31), "downloading it");
+        copy_the_words(&mut app);
+        assert!(app.copying.is_empty());
+        app.on_tg(TgEvent::Downloaded {
+            file_id: 31,
+            path: Some("/nowhere/report.pdf".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the file");
+        assert_eq!(app.status, None);
+
+        // A photo decoding to copy.
+        let decoded = |copy| {
+            ClipboardEvent::Decoded(Decoded {
+                copy,
+                label: "Photo".into(),
+                image: Err("no pixels".into()),
+            })
+        };
+        let asked = app.copies;
+        copy_the_words(&mut app);
+        app.on_clipboard(decoded(asked));
+        assert_eq!(app.status, None, "not the photo");
+        app.on_clipboard(decoded(app.copies));
+        assert!(app.status.is_some(), "the newest copy's is");
+    }
+
+    #[test]
+    fn shift_y_copies_the_link_to_the_message_under_the_cursor() {
+        let mut app = test_app("message-link");
+        app.focus = Focus::Messages;
+        app.toast = None;
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let id = *open.messages.keys().next().unwrap();
+        open.selected = Some(id);
+        let answer = |message_id, link: &str| TgEvent::MessageLink {
+            chat_id,
+            message_id,
+            link: Ok(link.into()),
+        };
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(answer(id + 1000, "https://t.me/c/1/999"));
+        assert_eq!(copied(&app), None, "another message's link");
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+
+        // Once only, and never after leaving the chat.
+        app.toast = None;
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "a second answer");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.leave_messages();
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app), None, "the chat was left");
+
+        // A group that doesn't allow copying: `y` copies nothing, not even
+        // its web links, and says `Y` copies a link to it, which it does.
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(5));
+        let open = app.open.as_mut().unwrap();
+        let msg = open.messages.get_mut(&id).unwrap();
+        msg.saveable = false;
+        msg.links = vec![Link {
+            url: "https://vnexpress.net/".into(),
+            disguise: None,
+        }];
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(copied(&app), None, "neither its words nor its link");
+        assert!(app.menu.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Y copies a link to it"), "{said}");
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        assert!(app.menu.is_none(), "only ever the message's link");
+        app.on_tg(answer(id, "https://t.me/c/1/7"));
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+        // Telegram makes no links to messages in other chats, nor to one
+        // that destroys itself.
+        let destruct = crate::secret::Destruct {
+            after: 30,
+            on_open: false,
+            ends: None,
+        };
+        for (peer, destruct) in [
+            (Peer::User(5), None),
+            (Peer::BasicGroup(5), None),
+            (Peer::Supergroup(5), Some(destruct)),
+        ] {
+            app.chats.add_local(chat_id, "Hiking", None).peer = Some(peer);
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().destruct = destruct;
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            let said = app.status.take().unwrap_or_default();
+            assert!(!said.is_empty() && !said.contains("Y copies"), "{said}");
+        }
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&id).unwrap().destruct = None;
+
+        // Telegram's refusal is said.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Err("Public message links are available only for messages in supergroups and channel chats".into()),
+        });
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("supergroups"))
+        );
+    }
+
+    #[test]
     fn the_wheel_down_to_the_last_loaded_message_asks_for_newer_ones() {
         let mut app = test_app("wheel-newer");
         let open = app.open.as_mut().unwrap();
@@ -10496,6 +10833,18 @@ mod tests {
         app.composer.insert_str("something else");
         app.on_update(refused("see you at 9"));
         assert_eq!(app.composer.lines(), ["something else"]);
+
+        // A die rolled for later, as the emoji that rolls it.
+        app.composer = new_composer();
+        let mut die = refused("");
+        if let Update::MessageSendFailed(u) = &mut die {
+            u.message.content = MessageContent::MessageDice(types::MessageDice {
+                emoji: "🎲".into(),
+                ..Default::default()
+            });
+        }
+        app.on_update(die);
+        assert_eq!(app.composer.lines(), ["🎲"]);
     }
 
     #[cfg(unix)]
@@ -11498,6 +11847,18 @@ mod tests {
         app.button_menu.as_mut().expect("the buttons").shown = Instant::now() - CONFIRM_GRACE;
         press(app, KeyCode::Enter, KeyModifiers::NONE);
         id
+    }
+
+    #[test]
+    fn over_ssh_a_web_app_doesnt_open_since_its_address_signs_you_in() {
+        let mut app = test_app("web-app-ssh");
+        open_with_bot(&mut app, 7_700_001, "Shop Bot");
+        app.over_ssh = true;
+        app.toast = None;
+        press_a_button(&mut app, Press::WebApp("https://shop.example/app".into()));
+        assert!(app.confirm.is_none() && app.toast.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("SSH"), "{said}");
     }
 
     #[test]
@@ -14250,6 +14611,110 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_die_rolls_where_telegram_takes_one_and_goes_as_text_elsewhere() {
+        use crate::secret::SecretState;
+        use tdlib_rs::types;
+        let mut app = test_app("dice-send");
+        let chardy = chat_with_chardy(&mut app, None);
+        for (written, rolls) in [
+            ("🎲", true),
+            ("🎲\u{fe0f}", true),
+            ("🎲🎲", false),
+            ("🎲 ok", false),
+            ("**🎲**", false),
+            ("🎯", false),
+            ("hi", false),
+        ] {
+            assert_eq!(app.rolls_die(chardy, written), rolls, "{written:?}");
+        }
+        let secret = chat_with_chardy(&mut app, Some(SecretState::Ready));
+        assert!(!app.rolls_die(secret, "🎲"), "a secret chat's stays text");
+
+        // A group can keep stickers, GIFs and dice from its members.
+        let group = 700;
+        app.chats.add_local(group, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        assert!(app.rolls_die(group, "🎲"));
+        let permissions = |extras| {
+            Update::ChatPermissions(types::UpdateChatPermissions {
+                chat_id: group,
+                permissions: types::ChatPermissions {
+                    can_send_basic_messages: true,
+                    can_send_other_messages: extras,
+                    ..Default::default()
+                },
+            })
+        };
+        app.on_update(permissions(false));
+        assert!(!app.rolls_die(group, "🎲"));
+        let status = |status| {
+            Update::Supergroup(types::UpdateSupergroup {
+                supergroup: types::Supergroup {
+                    id: 9,
+                    usernames: None,
+                    date: 0,
+                    status,
+                    member_count: 3,
+                    boost_level: 0,
+                    has_automatic_translation: false,
+                    has_linked_chat: false,
+                    has_location: false,
+                    sign_messages: false,
+                    show_message_sender: false,
+                    join_to_send_messages: false,
+                    join_by_request: false,
+                    is_slow_mode_enabled: false,
+                    is_channel: false,
+                    is_broadcast_group: false,
+                    is_forum: false,
+                    is_direct_messages_group: false,
+                    is_administered_direct_messages_group: false,
+                    verification_status: None,
+                    has_direct_messages_group: false,
+                    has_forum_tabs: false,
+                    restriction_info: None,
+                    paid_message_star_count: 0,
+                    active_story_state: None,
+                },
+            })
+        };
+        let admin = ChatMemberStatus::Administrator(Default::default());
+        app.on_update(status(admin));
+        assert!(app.rolls_die(group, "🎲"), "not from its admins");
+        app.on_update(status(ChatMemberStatus::Member(Default::default())));
+        assert!(!app.rolls_die(group, "🎲"));
+        // Or from you alone.
+        app.on_update(permissions(true));
+        assert!(app.rolls_die(group, "🎲"));
+        let restricted = ChatMemberStatus::Restricted(types::ChatMemberStatusRestricted {
+            is_member: true,
+            permissions: types::ChatPermissions {
+                can_send_basic_messages: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        app.on_update(status(restricted));
+        assert!(!app.rolls_die(group, "🎲"));
+
+        // A basic group's owner sends them whatever members may.
+        let basic = 701;
+        app.chats.add_local(basic, "Family", None).peer = Some(Peer::BasicGroup(5));
+        app.chats
+            .set_permissions(basic, &types::ChatPermissions::default());
+        assert!(!app.rolls_die(basic, "🎲"));
+        app.on_update(Update::BasicGroup(types::UpdateBasicGroup {
+            basic_group: types::BasicGroup {
+                id: 5,
+                member_count: 3,
+                status: ChatMemberStatus::Creator(Default::default()),
+                is_active: true,
+                upgraded_to_supergroup_id: 0,
+            },
+        }));
+        assert!(app.rolls_die(basic, "🎲"));
+    }
+
+    #[test]
     fn r_wont_read_a_secret_chat_from_the_list() {
         let mut app = test_app("mark-read-secret");
         let chat_id = 600;
@@ -14975,6 +15440,51 @@ mod tests {
     }
 
     #[test]
+    fn y_e_and_v_take_a_lone_emoji_or_a_die_as_its_emoji_though_drawn_as_a_picture() {
+        use tdlib_rs::{enums::MessageContent as C, types};
+        let font = crate::big_emoji::tests::with_font();
+        let none = KeyModifiers::NONE;
+        let heart = crate::messages::tests::text_message("🫀", Vec::new());
+        // Copied as Telegram copies it: the emoji, which sent rolls again.
+        let die = C::MessageDice(types::MessageDice {
+            emoji: "🎲".into(),
+            value: 4,
+            ..Default::default()
+        });
+        for (content, emoji, edits) in [(heart, "🫀", true), (die, "🎲", false)] {
+            let mut app = test_app("emoji-keys");
+            app.focus = Focus::Messages;
+            let id = plain_message(&mut app);
+            let open = app.open.as_mut().unwrap();
+            open.set_content(id, &content);
+            let chat_id = open.chat_id;
+            let drawn = open.messages[&id].preview.is_some();
+            assert!(drawn || (!font && edits), "{emoji} drawn as a picture");
+
+            press(&mut app, KeyCode::Char('y'), none);
+            assert_eq!(app.status, None, "{emoji}");
+            assert_eq!(app.toast.as_ref().expect("copied").detail, emoji);
+
+            press(&mut app, KeyCode::Char('v'), none);
+            let select = app.text_select.as_ref().expect("v opens");
+            assert_eq!(select.source, emoji);
+            press(&mut app, KeyCode::Esc, none);
+            assert!(app.text_select.is_none());
+
+            press(&mut app, KeyCode::Char('e'), none);
+            if edits {
+                assert_eq!(app.status, None, "asks TDLib");
+                app.on_editable(chat_id, id, Some(true), None);
+                assert_eq!(app.composer.lines(), [emoji]);
+            } else {
+                // Telegram can't edit a die.
+                let status = app.status.as_deref();
+                assert_eq!(status, Some("This message has no text to edit"));
+            }
+        }
+    }
+
+    #[test]
     fn v_shows_the_text_to_pick_out_part_of_it_with_vim_motions() {
         let mut app = test_app("select");
         app.focus = Focus::Messages;
@@ -15333,6 +15843,42 @@ mod tests {
     }
 
     #[test]
+    fn over_ssh_the_viewer_opens_at_half_the_window_and_j_still_fills_it() {
+        let mut app = test_app("viewer-ssh");
+        let none = KeyModifiers::NONE;
+        let open = app.open.as_mut().unwrap();
+        open.all_loaded = true;
+        open.at_newest = true;
+        let ids = open.messages.keys().copied().collect::<Vec<_>>();
+        let (older, newer) = (ids[1], ids[ids.len() - 1]);
+        make_photo(&mut app, older, 50);
+        make_photo(&mut app, newer, 60);
+        let file = |app: &App, id| {
+            app.open.as_ref().unwrap().messages[&id]
+                .file
+                .clone()
+                .unwrap()
+        };
+        let share = |app: &App| app.photo_view.as_ref().map(PhotoView::share);
+
+        // Here, it fills the window as before.
+        app.view_photo(newer, file(&app, newer));
+        assert_eq!(share(&app), Some(1.0));
+        app.photo_view = None;
+
+        // Over SSH, every pixel crosses the connection: a quarter of them.
+        app.over_ssh = true;
+        app.view_photo(newer, file(&app, newer));
+        assert_eq!(share(&app), Some(0.5));
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.photo_view.as_ref().map(|v| v.message_id), Some(older));
+        assert_eq!(share(&app), Some(0.5), "the next photo too");
+        press(&mut app, KeyCode::Char('j'), none);
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(share(&app), Some(1.0), "j still fills the window");
+    }
+
+    #[test]
     fn j_and_k_in_the_viewer_zoom_out_and_back_in_never_past_filling_the_window() {
         let mut app = test_app("viewer-zoom");
         app.focus = Focus::Messages;
@@ -15596,6 +16142,63 @@ mod tests {
             Some("Over SSH, only text reaches your computer's clipboard")
         );
         assert!(app.copying.is_empty(), "nothing downloaded for it");
+    }
+
+    #[test]
+    fn over_ssh_links_are_copied_and_files_said_to_be_on_the_server() {
+        let mut app = test_app("ssh-open");
+        app.over_ssh = true;
+        app.clipboard.remote = true;
+        app.toast = None;
+        let url = "https://example.com/page";
+        app.open_link_outside(Link {
+            url: url.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take().expect("copied rather than opened");
+        assert_eq!(toast.detail, url);
+        assert!(
+            toast.title.contains("open it on your computer"),
+            "{}",
+            toast.title
+        );
+        // So is one only Telegram's apps open, which a bot's button can give.
+        let telegram = "tg://resolve?domain=somebot&start=go";
+        app.open_link_outside(Link {
+            url: telegram.into(),
+            disguise: None,
+        });
+        let toast = app.toast.take();
+        assert_eq!(
+            toast.map(|t| t.detail).as_deref(),
+            Some(telegram),
+            "{:?}",
+            app.status
+        );
+
+        // A file stays on the server: where it is is said, nothing is run.
+        let dir = std::env::temp_dir().join("tuigram-ssh-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "hi").unwrap();
+        let path = path.to_string_lossy().to_string();
+        app.open_downloaded(path.clone());
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "{status}");
+        assert!(app.confirm.is_none());
+        app.reveal_downloaded(&path);
+        let status = app.status.take().unwrap_or_default();
+        assert!(status.contains(&path), "O too: {status}");
+
+        // Sound would play, and the microphone listen, on the server.
+        let open = app.open.as_ref().unwrap();
+        let id = *open.messages.keys().next().unwrap();
+        app.play_voice(id, 1);
+        assert!(!app.player.is_on(app.open.as_ref().unwrap().chat_id, id));
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
+        app.toggle_recording();
+        assert!(app.recording.is_none());
+        assert!(app.status.take().is_some_and(|s| s.contains("server")));
     }
 
     #[test]
@@ -15917,6 +16520,46 @@ mod tests {
                 |b| matches!(&b.press, crate::buttons::Press::Open(l) if l.url == "https://x.dev")
             ),
             "the caption's link is among them"
+        );
+    }
+
+    #[test]
+    fn notifications_show_only_what_the_setting_lets_out() {
+        use crate::settings::NotificationText;
+        let mut app = test_app("notify-text");
+        let note = |app: &App| app.note(1, 7, "Alice".into(), "see you at 5".into(), false);
+        let shown = |app: &App| {
+            let n = note(app);
+            (n.chat, n.text)
+        };
+        assert_eq!(
+            shown(&app),
+            ("Alice".into(), "see you at 5".into()),
+            "all of it at first"
+        );
+
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::NOTIFY_TEXT;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.notification_text, NotificationText::Chat);
+        assert_eq!(shown(&app), ("Alice".into(), "New message".into()));
+        assert_eq!(
+            Settings::load(&app.settings_path)
+                .unwrap()
+                .notification_text,
+            NotificationText::Chat,
+            "saved"
+        );
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(shown(&app), ("Telegram".into(), "New message".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.settings.notification_text,
+            NotificationText::All,
+            "round again"
         );
     }
 

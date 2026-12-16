@@ -117,6 +117,12 @@ pub enum TgEvent {
         editable: Option<bool>,
         text: Option<EditText>,
     },
+    /// A link to a message, or why Telegram has none for it.
+    MessageLink {
+        chat_id: i64,
+        message_id: i64,
+        link: Result<String, String>,
+    },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
         chat_id: i64,
@@ -1272,6 +1278,24 @@ impl Tg {
         });
     }
 
+    /// A link to a message: `t.me/<username>/<id>` in a public chat, which
+    /// opens in a browser, else one that opens in Telegram's apps.
+    pub fn message_link(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let link = functions::get_message_link(chat_id, message_id, 0, false, false, client_id)
+                .await
+                .map(|enums::MessageLink::MessageLink(l)| l.link)
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::MessageLink {
+                chat_id,
+                message_id,
+                link,
+            });
+        });
+    }
+
     /// Replaces a text message's text, with its Markdown made formatting.
     /// TDLib then sends `updateMessageContent` and `updateMessageEdited`.
     pub fn edit_text(&self, chat_id: i64, message_id: i64, text: String) {
@@ -1314,10 +1338,9 @@ impl Tg {
     /// Sends a message, its Markdown made formatting (see [`markdown`]), as
     /// a reply to message `reply_to` if given. TDLib first reports it with a
     /// temporary id (`updateNewMessage`), then `updateMessageSendSucceeded`
-    /// or `…Failed`. In a `secret` chat, links go without a preview: it
-    /// would be made on Telegram's servers, which would see the link. Given
-    /// `schedule_at` (a unix time), it's a scheduled message instead, sent
-    /// by Telegram when that time comes.
+    /// or `…Failed`. In a `secret` chat, links go without a preview (see
+    /// [`text_content`]). Given `schedule_at` (a unix time), it's a
+    /// scheduled message instead, sent by Telegram when that time comes.
     pub fn send_text(
         &self,
         chat_id: i64,
@@ -1327,14 +1350,24 @@ impl Tg {
         secret: bool,
         schedule_at: Option<i32>,
     ) {
-        self.send_formatted(
-            chat_id,
-            topic,
-            markdown(text),
-            reply_to,
-            secret,
-            schedule_at,
-        );
+        let content = text_content(markdown(text), secret);
+        self.send_content(chat_id, topic, content, reply_to, schedule_at);
+    }
+
+    /// Rolls a die: Telegram picks the value, which TDLib brings once it
+    /// lands (`updateMessageContent`). Otherwise as [`Self::send_text`].
+    pub fn send_dice(
+        &self,
+        chat_id: i64,
+        topic: Option<i32>,
+        reply_to: Option<i64>,
+        schedule_at: Option<i32>,
+    ) {
+        let content = enums::InputMessageContent::InputMessageDice(types::InputMessageDice {
+            emoji: crate::dice::EMOJI.into(),
+            clear_draft: true,
+        });
+        self.send_content(chat_id, topic, content, reply_to, schedule_at);
     }
 
     /// Sends text as it is, without making its Markdown formatting: a
@@ -1346,27 +1379,18 @@ impl Tg {
         text: String,
         reply_to: Option<i64>,
     ) {
-        self.send_formatted(chat_id, topic, plain(text), reply_to, false, None);
+        let content = text_content(plain(text), false);
+        self.send_content(chat_id, topic, content, reply_to, None);
     }
 
-    fn send_formatted(
+    fn send_content(
         &self,
         chat_id: i64,
         topic: Option<i32>,
-        text: types::FormattedText,
+        content: enums::InputMessageContent,
         reply_to: Option<i64>,
-        no_preview: bool,
         schedule_at: Option<i32>,
     ) {
-        let link_preview_options = no_preview.then(|| types::LinkPreviewOptions {
-            is_disabled: true,
-            ..Default::default()
-        });
-        let content = enums::InputMessageContent::InputMessageText(types::InputMessageText {
-            text,
-            link_preview_options,
-            clear_draft: true,
-        });
         let options = schedule_at.map(|send_date| types::MessageSendOptions {
             scheduling_state: Some(enums::MessageSchedulingState::SendAtDate(
                 types::MessageSchedulingStateSendAtDate {
@@ -1404,15 +1428,7 @@ impl Tg {
             height: sticker.height,
             emoji: sticker.emoji.clone(),
         });
-        let reply_to = reply_to.map(reply_to_message);
-        self.spawn(functions::send_message(
-            chat_id,
-            forum_topic(topic),
-            reply_to,
-            None,
-            content,
-            self.client_id,
-        ));
+        self.send_content(chat_id, topic, content, reply_to, None);
     }
 
     /// Sends a recorded voice message: Opus in an Ogg file at `temp`, with
@@ -2719,6 +2735,20 @@ pub fn reply_to_message(message_id: i64) -> enums::InputMessageReplyTo {
         message_id,
         quote: None,
         checklist_task_id: 0,
+    })
+}
+
+/// A text message. With `no_preview`, as in a secret chat, links go without
+/// a preview: it would be made on Telegram's servers, which would see the link.
+fn text_content(text: types::FormattedText, no_preview: bool) -> enums::InputMessageContent {
+    let link_preview_options = no_preview.then(|| types::LinkPreviewOptions {
+        is_disabled: true,
+        ..Default::default()
+    });
+    enums::InputMessageContent::InputMessageText(types::InputMessageText {
+        text,
+        link_preview_options,
+        clear_draft: true,
     })
 }
 

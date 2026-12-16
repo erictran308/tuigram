@@ -9,12 +9,12 @@
 use std::collections::{HashMap, HashSet};
 
 use tdlib_rs::enums::{
-    ChatAction, ChatList, ChatSource, ChatType, MessageContent, MessageSender,
+    ChatAction, ChatList, ChatMemberStatus, ChatSource, ChatType, MessageContent, MessageSender,
     NotificationSettingsScope, UserStatus,
 };
 use tdlib_rs::types::{
-    self, AccentColor, ChatFolderInfo, ChatNotificationSettings, ChatPhotoInfo, ChatPosition,
-    DraftMessage, FormattedText, Message,
+    self, AccentColor, ChatFolderInfo, ChatNotificationSettings, ChatPermissions, ChatPhotoInfo,
+    ChatPosition, DraftMessage, FormattedText, Message,
 };
 
 use crate::draft::Draft;
@@ -71,6 +71,9 @@ pub struct Chat {
     /// Seconds messages last: once seen in a secret chat, once sent in
     /// others; 0 for as long as anyone keeps them.
     auto_delete: i32,
+    /// In a group, its members may send stickers, GIFs and dice (TDLib's
+    /// `can_send_other_messages`).
+    members_send_other: bool,
 }
 
 /// A list of chats: the main one, the archive, or one of your folders.
@@ -281,6 +284,10 @@ pub struct Chats {
     /// Channels you only read, by supergroup id: not their owner, nor an
     /// admin who may post.
     read_only: HashSet<i64>,
+    /// Groups where your status, not what members may do, decides whether
+    /// you send stickers, GIFs and dice: yes as the owner or an admin, no
+    /// when restricted from them.
+    own_rights: HashMap<Peer, bool>,
     /// Groups split into topics, by supergroup id.
     forums: HashSet<i64>,
     /// How long chats of each kind are muted for unless they say
@@ -365,6 +372,7 @@ impl Chats {
             notifications: chat.notification_settings,
             secret_id,
             auto_delete: chat.message_auto_delete_time,
+            members_send_other: chat.permissions.can_send_other_messages,
         };
         let entry = self.by_id.entry(chat.id).insert_entry(entry).into_mut();
         for position in &chat.positions {
@@ -899,6 +907,49 @@ impl Chats {
         }
     }
 
+    /// What a group lets its members do, from `updateChatPermissions`.
+    pub fn set_permissions(&mut self, chat_id: i64, permissions: &ChatPermissions) {
+        if let Some(chat) = self.by_id.get_mut(&chat_id) {
+            chat.members_send_other = permissions.can_send_other_messages;
+        }
+    }
+
+    /// Your status in a group, from `updateSupergroup` or `updateBasicGroup`.
+    pub fn set_status(&mut self, group: Peer, status: &ChatMemberStatus) {
+        let rights = match status {
+            ChatMemberStatus::Creator(_) | ChatMemberStatus::Administrator(_) => Some(true),
+            ChatMemberStatus::Restricted(r) if !r.permissions.can_send_other_messages => {
+                Some(false)
+            }
+            _ => None,
+        };
+        match rights {
+            Some(rights) => self.own_rights.insert(group, rights),
+            None => self.own_rights.remove(&group),
+        };
+    }
+
+    /// Whether you may send stickers, GIFs and dice in the chat: anywhere
+    /// but a group that keeps them from its members, unless you're its
+    /// owner or an admin, or one that keeps them from you.
+    pub fn sends_other(&self, chat_id: i64) -> bool {
+        let Some(chat) = self.by_id.get(&chat_id) else {
+            return true;
+        };
+        match chat.peer {
+            Some(group @ (Peer::BasicGroup(_) | Peer::Supergroup(_))) => {
+                (self.own_rights.get(&group).copied()).unwrap_or(chat.members_send_other)
+            }
+            _ => true,
+        }
+    }
+
+    /// Telegram makes links to messages only in supergroups and channels.
+    pub fn has_message_links(&self, chat_id: i64) -> bool {
+        let peer = self.by_id.get(&chat_id).and_then(|c| c.peer);
+        matches!(peer, Some(Peer::Supergroup(_)))
+    }
+
     /// The chat is a channel you only read; posting is refused.
     pub fn read_only(&self, chat_id: i64) -> bool {
         match self.by_id.get(&chat_id).and_then(|c| c.peer) {
@@ -1094,6 +1145,7 @@ impl Chat {
             notifications: ChatNotificationSettings::default(),
             secret_id: None,
             auto_delete: 0,
+            members_send_other: true,
         }
     }
 }
@@ -1297,14 +1349,18 @@ pub fn caption(content: &MessageContent) -> Option<&FormattedText> {
     }
 }
 
-/// A die's emoji, with what it rolled once that's known (0 until then).
-/// Other games' values are codes for how they landed, not scores.
+/// A die's emoji, with what it rolled once that's known.
 fn dice(emoji: &str, value: i32) -> String {
-    match value {
-        0 => emoji.to_string(),
-        value if emoji == "🎲" => format!("{emoji} {value}"),
-        _ => emoji.to_string(),
+    match rolled(emoji, value) {
+        Some(value) => format!("{emoji} {value}"),
+        None => emoji.to_string(),
     }
+}
+
+/// What a die rolled, once that's known (0 until then). Other games'
+/// values are codes for how they landed, not scores.
+pub fn rolled(emoji: &str, value: i32) -> Option<i32> {
+    (emoji == crate::dice::EMOJI && value != 0).then_some(value)
 }
 
 /// A call, as Telegram's apps name it: one you got missed or declined, one
