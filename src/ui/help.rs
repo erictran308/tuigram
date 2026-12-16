@@ -131,8 +131,19 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "y",
                 lang::key("Copy the text, a link, or the photo or file"),
             ),
+            (
+                "Y",
+                lang::key(
+                    "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show",
+                ),
+            ),
             ("O", lang::key("Show the file in the file manager")),
-            ("c", lang::key("Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes")),
+            (
+                "c",
+                lang::key(
+                    "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes",
+                ),
+            ),
             (
                 "v",
                 lang::key("Show the text to select part of it and copy that"),

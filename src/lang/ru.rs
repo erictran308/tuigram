@@ -381,6 +381,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Copied" => "Скопировано",
         "Sent to the terminal's clipboard" => "Отправлено в буфер обмена терминала",
+        "Link copied: open it on your computer" => {
+            "Ссылка скопирована: откройте её на своём компьютере"
+        }
+        "Web apps don't open over SSH: open it in Telegram's apps" => {
+            "Веб-приложения не открываются через SSH: откройте его в приложениях Telegram"
+        }
+        "Over SSH, it's on the server: {path}" => "По SSH файл остаётся на сервере: {path}",
+        "Over SSH, voice messages would play on the server" => {
+            "По SSH голосовые сообщения играли бы на сервере"
+        }
+        "Over SSH, the microphone would be the server's" => {
+            "По SSH микрофон был бы микрофоном сервера"
+        }
         "Couldn't copy: " => "Не удалось скопировать: ",
         "Can't play the sound for new messages: " => {
             "Не удаётся воспроизвести звук новых сообщений: "
@@ -979,8 +992,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send a message that wasn't sent again, show spoilers, view a photo shown only while open, play or pause a voice message, vote in a poll, list a bot's buttons, show the photo, or open the file or link" => {
             "Отправить неотправленное заново, показать спойлеры, открыть фото «на один раз», играть/пауза голосового, голосовать в опросе, кнопки бота, показать фото, открыть файл или ссылку"
         }
+        "Copy a link to the message, which opens it in Telegram's apps, even one tuigram can't show" => {
+            "Скопировать ссылку на сообщение: она открывает его в приложениях Telegram, даже то, что tuigram не может показать"
+        }
+        "{why}: Y copies a link to it" => "{why}: Y копирует ссылку на него",
+        "Messages in secret chats have no links" => "У сообщений в секретных чатах нет ссылок",
+        "No link to this message: " => "Нет ссылки на это сообщение: ",
         "Copy the text, a link, or the photo or file" => "Скопировать текст, ссылку, фото или файл",
-        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes" => "Показать комментарии к посту канала (💬 у времени): `j`/`k` двигаться, `i` написать, `y` скопировать, `Esc` закрыть",
+        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `y` copies one, `Esc` closes" => {
+            "Показать комментарии к посту канала (💬 у времени): `j`/`k` двигаться, `i` написать, `y` скопировать, `Esc` закрыть"
+        }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
         "Show the text to select part of it and copy that" => {
             "Выделить часть текста и скопировать её"
@@ -1324,6 +1345,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "A gap between messages in a row from one person" => {
             "Промежуток между подряд идущими сообщениями одного человека"
         }
+        " [all] " => " [всё] ",
+        " [chat] " => " [чат] ",
+        " [none] " => " [ничего] ",
+        "What they show: the message, only its chat, or nothing" => {
+            "Что в них видно: сообщение, только чат или ничего"
+        }
         " [small] " => " [маленький] ",
         " [medium] " => " [средний] ",
         " [large] " => " [большой] ",
@@ -1427,7 +1454,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `Enter` send it · `Esc` cancel " => "  `Enter` отправить · `Esc` отмена ",
         " COMMENT " => " КОММЕНТАРИЙ ",
         "No comments: " => "Нет комментариев: ",
-        "Only channel posts that take comments have them" => "Комментарии есть только у постов каналов, где они включены",
+        "Only channel posts that take comments have them" => {
+            "Комментарии есть только у постов каналов, где они включены"
+        }
         " SCHEDULE " => " ОТЛОЖЕННОЕ ",
         "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
             "  ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут · `Enter` запланировать · `Esc` отмена "

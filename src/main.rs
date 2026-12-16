@@ -1,5 +1,6 @@
 mod app;
 mod attach;
+mod big_emoji;
 mod buttons;
 mod chats;
 mod chime;
@@ -8,6 +9,7 @@ mod comments;
 mod complete;
 mod config;
 mod demo;
+mod dice;
 mod draft;
 mod images;
 mod info;
@@ -106,7 +108,7 @@ async fn main() -> Result<()> {
             DisableMouseCapture
         );
         notify::send(notify::RESTORE_TITLE);
-        let _ = ratatui::try_restore();
+        term::restore();
         tmux::restore();
         let _ = writeln!(
             std::io::stderr(),
@@ -119,40 +121,22 @@ async fn main() -> Result<()> {
     // Ask the terminal which image protocol it speaks (Kitty on Ghostty) and its
     // cell size in pixels. Must happen before key reading starts.
     tmux::save();
-    let showing = tmux::clients();
-    // Over SSH, kitty images go compressed: deflating costs less than the
-    // link, which carries every photo's pixels.
-    let options = QueryStdioOptions {
-        kitty_compression: chime::over_ssh(|name| std::env::var(name).ok()),
-        ..QueryStdioOptions::default()
-    };
-    let picker =
-        Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks());
-    let tmux_asked = tmux::asked(showing, tmux::clients());
+    let over_ssh = chime::over_ssh(|name| std::env::var(name).ok());
+    let (picker, tmux_asked) = ask_terminal(over_ssh);
     // The protocol found, for the tmux client-attached hook that re-runs
     // tuigram when it started detached and no terminal answered the query.
     let _ = config::write_whole(
         &data_dir.join("terminal-protocol"),
         format!("{:?}", picker.protocol_type()).as_bytes(),
     );
-    // Pasted text arrives as one event instead of keystrokes, so a pasted line
-    // break can't send a half-written message.
-    execute!(stdout(), EnableBracketedPaste)?;
-    // Read receipts wait while the terminal window is in the background, on
-    // terminals that report focus changes.
-    execute!(stdout(), EnableFocusChange)?;
-    // Clicks and the wheel work the panes; selecting text with the mouse
-    // still works, over Shift, as in every terminal app that reads the mouse.
-    execute!(stdout(), EnableMouseCapture)?;
-    // Terminals with the kitty keyboard protocol (kitty, Ghostty, WezTerm…)
-    // can then report Shift-Enter separately from Enter.
-    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    if enhanced {
-        execute!(
-            stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-    }
+    // Until `put_back`, an error printed goes nowhere (`term::init`).
+    let enhanced = match take_input() {
+        Ok(enhanced) => enhanced,
+        Err(e) => {
+            put_back(false);
+            return Err(e.into());
+        }
+    };
 
     let (image_tx, image_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut images = images::Images::new(picker, image_tx);
@@ -173,6 +157,7 @@ async fn main() -> Result<()> {
         settings_path,
         env_keys,
         video_tx,
+        over_ssh,
     );
     let result = app
         .run(
@@ -186,6 +171,70 @@ async fn main() -> Result<()> {
         )
         .await;
 
+    put_back(enhanced);
+    result
+}
+
+/// How long the startup query waits for the terminal over SSH, in ms, where
+/// its answer takes the link's round trip. ratatui-image waits 2 s in all.
+const QUERY_OVER_SSH: i32 = 6_000;
+
+/// Asks the terminal which image protocol it speaks and its cells' size in
+/// pixels, as [`query_options`] says, and inside tmux the one kind of
+/// terminal the query reached (`tmux::asked`), from the clients showing the
+/// pane just before and after it.
+fn ask_terminal(over_ssh: bool) -> (Picker, Option<String>) {
+    let showing = tmux::clients();
+    let shown = showing.as_ref().is_none_or(|clients| !clients.is_empty());
+    let picker = Picker::from_query_stdio_with_options(query_options(over_ssh, shown))
+        .unwrap_or_else(|_| Picker::halfblocks());
+    (picker, tmux::asked(showing, tmux::clients()))
+}
+
+/// What the startup query asks the terminal: over SSH, also whether kitty
+/// images can go compressed, since deflating costs less than the link,
+/// which carries every photo's pixels. It waits longer there, if a terminal
+/// is `shown` the pane: an answer that comes after it gave up would be read
+/// as keys. A detached tmux pane's query reaches none.
+fn query_options(over_ssh: bool, shown: bool) -> QueryStdioOptions {
+    let usual = QueryStdioOptions::default();
+    QueryStdioOptions {
+        kitty_compression: over_ssh,
+        timeout_ms: match over_ssh && shown {
+            true => QUERY_OVER_SSH,
+            false => usual.timeout_ms,
+        },
+        ..usual
+    }
+}
+
+/// Asks the terminal for what tuigram reads, and says whether it reports
+/// Shift-Enter apart from Enter.
+fn take_input() -> std::io::Result<bool> {
+    // Pasted text arrives as one event instead of keystrokes, so a pasted line
+    // break can't send a half-written message.
+    execute!(stdout(), EnableBracketedPaste)?;
+    // Read receipts wait while the terminal window is in the background, on
+    // terminals that report focus changes.
+    execute!(stdout(), EnableFocusChange)?;
+    // Clicks and the wheel work the panes; selecting text with the mouse
+    // still works, over Shift, as in every terminal app that reads the mouse.
+    execute!(stdout(), EnableMouseCapture)?;
+    // Terminals with the kitty keyboard protocol (kitty, Ghostty, WezTerm…)
+    // can then report Shift-Enter separately from Enter.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
+    Ok(enhanced)
+}
+
+/// Gives the terminal back as tuigram found it, `enhanced` with the keyboard
+/// flags [`take_input`] pushed, so what's printed next shows.
+fn put_back(enhanced: bool) {
     if enhanced {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
@@ -196,12 +245,8 @@ async fn main() -> Result<()> {
         DisableMouseCapture
     );
     notify::send(notify::RESTORE_TITLE);
-    // The terminal may be gone already (its window closed with tuigram in
-    // it): restoring then fails, and ratatui's `restore()` would panic
-    // printing that.
-    let _ = ratatui::try_restore();
+    term::restore();
     tmux::restore();
-    result
 }
 
 /// Writes to stdout. A reader that stops early (`tuigram --help | head -1`,
@@ -254,4 +299,17 @@ Environment:
         version = env!("CARGO_PKG_VERSION"),
         data = config::shown(&config::data_dir()?),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_ssh_the_startup_query_waits_longer_for_its_answer() {
+        let usual = QueryStdioOptions::default().timeout_ms;
+        assert!(query_options(true, true).timeout_ms > usual);
+        assert_eq!(query_options(false, true).timeout_ms, usual, "locally");
+        assert_eq!(query_options(true, false).timeout_ms, usual, "detached");
+    }
 }
