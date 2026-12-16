@@ -944,6 +944,12 @@ impl Chats {
         }
     }
 
+    /// Telegram makes links to messages only in supergroups and channels.
+    pub fn has_message_links(&self, chat_id: i64) -> bool {
+        let peer = self.by_id.get(&chat_id).and_then(|c| c.peer);
+        matches!(peer, Some(Peer::Supergroup(_)))
+    }
+
     /// The chat is a channel you only read; posting is refused.
     pub fn read_only(&self, chat_id: i64) -> bool {
         match self.by_id.get(&chat_id).and_then(|c| c.peer) {

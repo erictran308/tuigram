@@ -941,6 +941,9 @@ pub struct App {
     clipboard: Clipboard,
     /// Files being downloaded to copy when done, by file id.
     pub copying: HashMap<i32, MediaFile>,
+    /// Copies asked for, counted: a photo still decoding for an older one
+    /// isn't copied.
+    copies: u64,
     /// The clipboard is being read for `p`.
     pub pasting: bool,
     pub toast: Option<Toast>,
@@ -1163,6 +1166,7 @@ impl App {
             revealing: HashSet::new(),
             clipboard,
             copying: HashMap::new(),
+            copies: 0,
             pasting: false,
             toast: None,
             menu: None,
@@ -8010,7 +8014,7 @@ impl App {
             // `Y` still copies a link to it, as Telegram's apps let one be.
             let linked = msg.destruct.is_none()
                 && captioned.destruct.is_none()
-                && !self.chats.is_secret(open.chat_id);
+                && self.chats.has_message_links(open.chat_id);
             self.status = Some(match linked {
                 true => lang::f("{why}: Y copies a link to it", &[("why", &why)]),
                 false => why.into(),
@@ -8064,8 +8068,10 @@ impl App {
             self.status = Some(why.into());
             return;
         }
-        self.linking = Some((open.chat_id, id));
-        self.tg.message_link(open.chat_id, id);
+        let chat_id = open.chat_id;
+        self.drop_copies_on_their_way();
+        self.linking = Some((chat_id, id));
+        self.tg.message_link(chat_id, id);
     }
 
     /// The link `Y` asked for: copied if it's still the one wanted.
@@ -8154,9 +8160,18 @@ impl App {
         }
     }
 
+    /// A new copy: one still on its way, a link `Y` asked for or a file
+    /// downloading or decoding, would replace it once it came.
+    fn drop_copies_on_their_way(&mut self) {
+        self.linking = None;
+        self.copying.clear();
+        self.copies += 1;
+    }
+
     /// Text and links are copied at once. Media is downloaded first (TDLib
     /// answers at once if it already is), then copied by `copy_downloaded`.
     fn copy_target(&mut self, target: Target) {
+        self.drop_copies_on_their_way();
         let text = match target {
             Target::Text(text) => text,
             Target::Link(link) => link.url,
@@ -8191,7 +8206,8 @@ impl App {
     /// files as files, so pasting attaches them.
     fn copy_downloaded(&mut self, file: MediaFile, path: &str) {
         if file.photo {
-            self.clipboard.decode_image(path.to_string(), file.label);
+            self.clipboard
+                .decode_image(path.to_string(), file.label, self.copies);
             return;
         }
         match self.clipboard.copy_file(Path::new(path)) {
@@ -8412,6 +8428,9 @@ impl App {
     }
 
     fn on_decoded(&mut self, decoded: Decoded) {
+        if decoded.copy != self.copies {
+            return;
+        }
         let result = decoded
             .image
             .and_then(|image| self.clipboard.copy_image(image).map_err(|e| e.to_string()));
@@ -10283,6 +10302,72 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_on_its_way_never_replaces_one_asked_for_since() {
+        let mut app = test_app("copy-since");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let msg = open.messages.get_mut(&id).unwrap();
+        (msg.links, msg.file, msg.keyboard) = (Vec::new(), None, None);
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+        let set = |app: &mut App, text: &str, file: Option<MediaFile>| {
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.source_text, msg.file) = (text.into(), file);
+        };
+        let copy_the_words = |app: &mut App| {
+            set(app, "the words", None);
+            (app.toast, app.status) = (None, None);
+            press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert_eq!(copied(app).as_deref(), Some("the words"));
+        };
+
+        // The link `Y` asked for.
+        press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
+        copy_the_words(&mut app);
+        app.on_tg(TgEvent::MessageLink {
+            chat_id,
+            message_id: id,
+            link: Ok("https://t.me/c/1/7".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the link");
+
+        // A file being downloaded to copy.
+        let file = MediaFile {
+            id: 31,
+            label: "report.pdf".into(),
+            photo: false,
+            downloaded: false,
+        };
+        set(&mut app, "", Some(file));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.copying.contains_key(&31), "downloading it");
+        copy_the_words(&mut app);
+        assert!(app.copying.is_empty());
+        app.on_tg(TgEvent::Downloaded {
+            file_id: 31,
+            path: Some("/nowhere/report.pdf".into()),
+        });
+        assert_eq!(copied(&app).as_deref(), Some("the words"), "not the file");
+        assert_eq!(app.status, None);
+
+        // A photo decoding to copy.
+        let decoded = |copy| {
+            ClipboardEvent::Decoded(Decoded {
+                copy,
+                label: "Photo".into(),
+                image: Err("no pixels".into()),
+            })
+        };
+        let asked = app.copies;
+        copy_the_words(&mut app);
+        app.on_clipboard(decoded(asked));
+        assert_eq!(app.status, None, "not the photo");
+        app.on_clipboard(decoded(app.copies));
+        assert!(app.status.is_some(), "the newest copy's is");
+    }
+
+    #[test]
     fn shift_y_copies_the_link_to_the_message_under_the_cursor() {
         let mut app = test_app("message-link");
         app.focus = Focus::Messages;
@@ -10315,6 +10400,7 @@ mod tests {
 
         // A group that doesn't allow copying: `y` copies nothing, not even
         // its web links, and says `Y` copies a link to it, which it does.
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(5));
         let open = app.open.as_mut().unwrap();
         let msg = open.messages.get_mut(&id).unwrap();
         msg.saveable = false;
@@ -10332,6 +10418,27 @@ mod tests {
         assert!(app.menu.is_none(), "only ever the message's link");
         app.on_tg(answer(id, "https://t.me/c/1/7"));
         assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/1/7"));
+        // Telegram makes no links to messages in other chats, nor to one
+        // that destroys itself.
+        let destruct = crate::secret::Destruct {
+            after: 30,
+            on_open: false,
+            ends: None,
+        };
+        for (peer, destruct) in [
+            (Peer::User(5), None),
+            (Peer::BasicGroup(5), None),
+            (Peer::Supergroup(5), Some(destruct)),
+        ] {
+            app.chats.add_local(chat_id, "Hiking", None).peer = Some(peer);
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().destruct = destruct;
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            let said = app.status.take().unwrap_or_default();
+            assert!(!said.is_empty() && !said.contains("Y copies"), "{said}");
+        }
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&id).unwrap().destruct = None;
 
         // Telegram's refusal is said.
         press(&mut app, KeyCode::Char('Y'), KeyModifiers::NONE);
