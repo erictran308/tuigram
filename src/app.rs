@@ -10728,6 +10728,11 @@ mod tests {
             .map(|r| r.into_iter().collect())
             .collect();
         assert!(screen.iter().any(|r| r.contains(&name)), "{screen:#?}");
+        let status = screen.last().unwrap();
+        assert!(
+            status.contains("Tab next reaction"),
+            "its own keys: {status}"
+        );
 
         // A tab per reaction asks for its own people.
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);

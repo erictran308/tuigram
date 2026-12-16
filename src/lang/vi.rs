@@ -1482,6 +1482,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
         }
         "  `Esc` close" => "  `Esc` đóng",
+        "  `Tab` next reaction · `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `Tab` biểu cảm tiếp theo · `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
+        }
         " VISUAL " => " CHỌN ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
             "  `y` sao chép · `h/j/k/l` `w/b/e` `0/$` `g/G` dời điểm cuối · `v` hoặc `Esc` thôi chọn"

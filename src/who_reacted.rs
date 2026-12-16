@@ -39,14 +39,12 @@ pub struct WhoReacted {
 }
 
 impl WhoReacted {
-    /// For message `message_id` with `reactions`; paid ones are left out of
-    /// the tabs, as TDLib can't list them alone.
+    /// For message `message_id` with `reactions`; paid ones are left out, as
+    /// `getMessageAddedReactions` doesn't support them.
     pub fn new(chat_id: i64, message_id: i64, reactions: &[Reaction]) -> Self {
-        let total = reactions.iter().map(|r| r.count).sum();
-        let each = reactions
-            .iter()
-            .filter(|r| r.kind != ReactionKind::Paid)
-            .map(|r| (Some(r.kind.clone()), r.count));
+        let listed = reactions.iter().filter(|r| r.kind != ReactionKind::Paid);
+        let total = listed.clone().map(|r| r.count).sum();
+        let each = listed.map(|r| (Some(r.kind.clone()), r.count));
         Self {
             chat_id,
             message_id,
@@ -146,8 +144,8 @@ mod tests {
         let mut list = WhoReacted::new(-100, 7, &reactions);
         assert_eq!(
             list.tabs,
-            [(None, 32), (Some(heart()), 30)],
-            "no tab for paid"
+            [(None, 30), (Some(heart()), 30)],
+            "paid ones aren't listed, so they're neither a tab nor counted"
         );
         assert!(list.loading());
         assert_eq!(list.page_to_ask(1), Some((None, String::new())));

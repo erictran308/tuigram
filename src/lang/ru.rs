@@ -1536,6 +1536,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
         }
         "  `Esc` close" => "  `Esc` закрыть",
+        "  `Tab` next reaction · `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `Tab` следующая реакция · `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
+        }
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
             "  `y` скопировать · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
