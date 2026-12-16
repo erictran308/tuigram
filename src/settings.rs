@@ -33,6 +33,11 @@ pub struct Settings {
     /// How new messages are announced: "auto" picks what the terminal
     /// supports; also "off", "bell", "osc9", "osc777", "osc99" or "dbus".
     pub notifications: Notifications,
+    /// What a notification shows of a new message: "all" (its chat and
+    /// words), "chat" (only which chat it's in) or "nothing" (not even
+    /// that). The system keeps notifications where anyone at the computer
+    /// can read them.
+    pub notification_text: NotificationText,
     /// The sound tuigram plays for them, by name: a built-in one, or a file
     /// in the sounds folder without its extension. None if not set.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +96,7 @@ impl Default for Settings {
             animations: true,
             highlighted_chats: Vec::new(),
             notifications: Notifications::default(),
+            notification_text: NotificationText::All,
             notification_sound: None,
             sound_when_focused: false,
             normal_after_send: false,
@@ -138,6 +144,27 @@ impl VideoNoteSize {
             Self::Small => Self::Medium,
             Self::Medium => Self::Large,
             Self::Large => Self::Small,
+        }
+    }
+}
+
+/// What a notification shows of a new message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationText {
+    #[default]
+    All,
+    Chat,
+    Nothing,
+}
+
+impl NotificationText {
+    /// The next choice, wrapping: all → chat → nothing → all.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Chat,
+            Self::Chat => Self::Nothing,
+            Self::Nothing => Self::All,
         }
     }
 }
@@ -239,6 +266,7 @@ mod tests {
             animations: false,
             highlighted_chats: vec![-1001234567890, 42],
             notifications: Notifications::Off,
+            notification_text: NotificationText::Chat,
             notification_sound: Some("chime".into()),
             sound_when_focused: true,
             normal_after_send: true,
@@ -258,7 +286,7 @@ mod tests {
         settings.save(&file).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap().trim(),
-            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nunread_first = true\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
+            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_text = \"chat\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nunread_first = true\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
         );
         assert_eq!(Settings::load(&file).unwrap(), settings);
 
