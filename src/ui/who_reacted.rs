@@ -41,7 +41,7 @@ pub(super) fn draw(
         Constraint::Fill(1),
     ])
     .areas(inner);
-    frame.render_widget(tabs(list, colors), tabs_area);
+    frame.render_widget(tabs(list, usize::from(tabs_area.width), colors), tabs_area);
     if list.rows.is_empty() {
         let text = match list.loading() {
             true => lang::t("Loading…"),
@@ -61,7 +61,7 @@ pub(super) fn draw(
                 false => Span::from(" "),
             };
             let mut spans = vec![bar];
-            spans.extend(row(added, names, row_w, colors));
+            spans.extend(row(list, added, names, row_w, colors));
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -72,34 +72,51 @@ pub(super) fn draw(
     );
 }
 
-/// "All 12  ❤️ 8  👍 4", the one picked in the accent.
-fn tabs(list: &WhoReacted, colors: &Colors) -> Line<'static> {
-    let mut spans = vec![Span::from(" ")];
-    for (i, (kind, count)) in list.tabs.iter().enumerate() {
-        let label = match kind {
-            None => format!("{} {count}", lang::t("All")),
-            Some(kind) => format!("{} {count}", kind.label()),
-        };
-        let span = match i == list.tab {
+/// " All 12  ❤️ 8  👍 4 ", the one picked in the accent. When they don't all
+/// fit, they scroll so it does, with `‹` / `›` where more are hidden.
+fn tabs(list: &WhoReacted, width: usize, colors: &Colors) -> Line<'static> {
+    let labels: Vec<String> = list
+        .tabs
+        .iter()
+        .map(|(kind, count)| match kind {
+            None => format!(" {} {count} ", lang::tc("reactions", "All")),
+            Some(kind) => format!(" {} {count} ", list.label(kind)),
+        })
+        .collect();
+    let widths: Vec<usize> = labels.iter().map(|l| l.width()).collect();
+    let (first, last) = super::tabs_in_view(&widths, list.tab, 0, width);
+    let mut spans = Vec::new();
+    if first > 0 {
+        spans.push(Span::from("‹").fg(colors.muted));
+    }
+    for (i, label) in labels.into_iter().enumerate().take(last + 1).skip(first) {
+        spans.push(match i == list.tab {
             true => Span::from(label).fg(colors.accent).bold(),
             false => Span::from(label).fg(colors.muted),
-        };
-        spans.push(span);
-        spans.push(Span::from("  "));
+        });
+    }
+    if last + 1 < list.tabs.len() {
+        spans.push(Span::from("›").fg(colors.muted));
     }
     Line::from(spans)
 }
 
 /// Their reaction, their name with Telegram's verdict, and when, on the
 /// right. You're in your own color, with "(me)" apart, as in the members.
-fn row(added: &Added, names: &Names, width: usize, colors: &Colors) -> Vec<Span<'static>> {
+fn row(
+    list: &WhoReacted,
+    added: &Added,
+    names: &Names,
+    width: usize,
+    colors: &Colors,
+) -> Vec<Span<'static>> {
     let chats = names.chats;
     let me = matches!(added.who, Sender::User(id) if chats.my_id() == Some(id));
     let badge = match added.who {
         Sender::User(id) => chats.user_badge(id),
         Sender::Chat(id) => chats.badge(id),
     };
-    let emoji = format!("{} ", added.kind.label());
+    let emoji = format!("{} ", list.label(&added.kind));
     let when = when(added.date);
     let mine = if me { lang::t(" (me)") } else { "" };
     let badge_w = badge.map_or(0, |b| b.mark().width());

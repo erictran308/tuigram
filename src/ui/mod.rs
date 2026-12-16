@@ -283,6 +283,30 @@ pub(crate) fn pill(span: Span<'static>, around: Style, colors: &Colors) -> Vec<S
     vec![end(PILL_ENDS[0]), inner, end(PILL_ENDS[1])]
 }
 
+/// The tabs `first..=last` that fit in `width` columns with tab `current`
+/// among them, given how wide each is and the gap between them; where some
+/// are hidden, a `‹` or `›` at that end takes a column.
+pub(super) fn tabs_in_view(
+    widths: &[usize],
+    current: usize,
+    gap: usize,
+    width: usize,
+) -> (usize, usize) {
+    let span = |from: usize, to: usize| {
+        let marks = usize::from(from > 0) + usize::from(to + 1 < widths.len());
+        widths[from..=to].iter().sum::<usize>() + (to - from) * gap + marks
+    };
+    let mut first = 0;
+    while first < current && span(first, current) > width {
+        first += 1;
+    }
+    let mut last = current;
+    while last + 1 < widths.len() && span(first, last + 1) <= width {
+        last += 1;
+    }
+    (first, last)
+}
+
 /// Focused pane gets a bright border.
 fn border(focused: bool, colors: &Colors) -> Style {
     Style::new().fg(if focused {
@@ -3299,6 +3323,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             )
         }
         _ if app.chat_info.is_some() => (normal, lang::t("  `Esc` close")),
+        _ if app.who_reacted.is_some() => (
+            normal,
+            lang::t(
+                "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close",
+            ),
+        ),
         _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
             Span::from(lang::t(" VISUAL "))
                 .fg(colors.bg)
@@ -3416,7 +3446,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (

@@ -1700,6 +1700,27 @@ impl OpenChat {
             .map(|&(id, _)| id)
     }
 
+    /// What `gr` lists for the bubble with message `id`: the reactions on
+    /// each of its messages that has some, oldest first, or why there's
+    /// nothing to list.
+    pub fn reactions_to_list(&self, id: i64) -> Result<Vec<(i64, Vec<Reaction>)>, &'static str> {
+        let reacted: Vec<(i64, &Msg)> = self
+            .bubble(id)
+            .into_iter()
+            .filter(|(_, m)| !m.reactions.is_empty())
+            .collect();
+        if reacted.is_empty() {
+            return Err(lang::t("No reactions on this message"));
+        }
+        if !reacted.iter().all(|(_, m)| m.can_list_reactions) {
+            return Err(lang::t("Telegram doesn't show who reacted here"));
+        }
+        Ok(reacted
+            .into_iter()
+            .map(|(id, m)| (id, m.reactions.clone()))
+            .collect())
+    }
+
     /// What `X` takes back: your reactions on the message under the cursor,
     /// or on any photo of its album.
     pub fn your_reactions(&self) -> Vec<(i64, ReactionKind)> {
@@ -3644,6 +3665,45 @@ pub(crate) mod tests {
         };
         open.set_reactions(2, Some(&info));
         assert!(open.messages[&2].reactions.is_empty());
+    }
+
+    #[test]
+    fn g_r_in_an_album_lists_every_photo_with_reactions() {
+        let mut open = OpenChat::new(1);
+        open.messages = page([1, 2, 3, 4]).into_iter().collect();
+        for id in [1, 2, 3] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            msg.album = 9;
+            msg.preview = Some(Preview {
+                file_id: id as i32,
+                width: 10,
+                height: 10,
+                thumbnail: None,
+                look: Look::Photo,
+            });
+        }
+        let none = Err("No reactions on this message");
+        assert_eq!(open.reactions_to_list(2), none);
+        let heart = Reaction {
+            kind: ReactionKind::Emoji("❤".into()),
+            count: 1,
+            chosen: false,
+        };
+        for id in [1, 3] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.reactions, msg.can_list_reactions) = (vec![heart.clone()], true);
+        }
+        assert_eq!(
+            open.reactions_to_list(2),
+            Ok(vec![(1, vec![heart.clone()]), (3, vec![heart])]),
+            "from a photo that has none, as the bubble adds them all up"
+        );
+        assert_eq!(open.reactions_to_list(4), none, "not in the album");
+        open.messages.get_mut(&3).unwrap().can_list_reactions = false;
+        assert_eq!(
+            open.reactions_to_list(2),
+            Err("Telegram doesn't show who reacted here")
+        );
     }
 
     /// A chat whose newest message, 3, is a photo shown only while open,

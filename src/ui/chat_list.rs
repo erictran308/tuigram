@@ -339,21 +339,7 @@ fn tab_line(tabs: &[Tab], shown: chats::List, width: usize, colors: &Colors) -> 
     let labels: Vec<String> = tabs.iter().map(label).collect();
     let widths: Vec<usize> = labels.iter().map(|l| l.width()).collect();
     let current = tabs.iter().position(|t| t.list == shown).unwrap_or(0);
-    // Columns tabs `from..=to` take, with a space between them and room for
-    // the marks at both ends.
-    let span = |from: usize, to: usize| {
-        let gaps = to - from;
-        let marks = usize::from(from > 0) + usize::from(to + 1 < tabs.len());
-        widths[from..=to].iter().sum::<usize>() + gaps + marks
-    };
-    let mut first = 0;
-    while first < current && span(first, current) > width {
-        first += 1;
-    }
-    let mut last = current;
-    while last + 1 < tabs.len() && span(first, last + 1) <= width {
-        last += 1;
-    }
+    let (first, last) = super::tabs_in_view(&widths, current, 1, width);
     let mut spans = Vec::new();
     if first > 0 {
         spans.push(Span::from("‹").fg(colors.muted));
