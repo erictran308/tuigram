@@ -8290,13 +8290,16 @@ impl App {
                 return;
             }
             KeyCode::Char('y') => {
-                let text = comments
-                    .open
-                    .cursor_id()
-                    .and_then(|id| comments.open.messages.get(&id))
-                    .map(|m| m.source_text.clone())
-                    .filter(|t| !t.is_empty());
-                if let Some(text) = text {
+                let open = &comments.open;
+                let Some(msg) = open.cursor_id().and_then(|id| open.messages.get(&id)) else {
+                    return;
+                };
+                if let Some(why) = viewer::cant_copy(msg) {
+                    self.status = Some(why.into());
+                } else if msg.source_text.is_empty() {
+                    self.status = Some(lang::t("Nothing to copy in this message").into());
+                } else {
+                    let text = msg.source_text.clone();
                     self.copy_target(Target::Text(text));
                 }
                 return;
@@ -10698,6 +10701,33 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("supergroups"))
         );
+    }
+
+    #[test]
+    fn y_copies_a_comment_unless_its_group_doesnt_allow_copying() {
+        let mut app = test_app("comments-copy");
+        app.focus = Focus::Messages;
+        let mut comments = crate::comments::Comments::new((-100, 7));
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        comments
+            .open
+            .add_page(Page::Latest, crate::messages::tests::page(1..=3));
+        app.comments = Some(comments);
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let copied = app.toast.take().map(|t| t.detail);
+        assert_eq!(copied.as_deref(), Some("message 3"));
+
+        let comments = app.comments.as_mut().unwrap();
+        comments.open.messages.get_mut(&3).unwrap().saveable = false;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.toast.is_none(), "nothing copied");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This chat doesn't allow copying its messages")
+        );
+        assert!(app.comments.is_some(), "the comments stay up");
     }
 
     #[test]

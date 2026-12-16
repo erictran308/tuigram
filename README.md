@@ -180,7 +180,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `V` | Record a voice message: the status bar counts up while it records, `V` again stops, then `y` sends it (`n` or `Esc` drops it); `Esc` while recording cancels |
 | `y` | Copy the selected message: its text, a link, or the photo or file. Not in a group that doesn't allow copying its messages, where `Y` still copies a link to it |
 | `Y` | Copy a link to the selected message. In a public channel or group it opens in any browser; elsewhere in Telegram's apps, for people in the chat. Also the way to read a message tuigram shows as `[Unsupported message]`, and it works in groups that don't allow copying their messages. Secret chats have none |
-| `c` | Show a channel post's comments, over the chat: a post that takes them shows 💬 and their count by its time. `j` / `k` move, `i` writes a comment, `y` copies one, `Esc` closes. Reading them doesn't mark them as read |
+| `c` | Show a channel post's comments, over the chat: a post that takes them shows 💬 and their count by its time. `j` / `k` move, `i` writes a comment, `y` copies one (not in a group that doesn't allow copying), `Esc` closes. Reading them doesn't mark them as read |
 | `v` | Copy part of the selected message's text: it shows in a popup, where `h/j/k/l`, `w/b/e`, `0/$` and `g/G` move as in vim, `v` starts selecting and `y` copies what's selected. `Esc` stops selecting, then closes |
 | `r` | Reply to the selected message (`Esc` twice cancels the reply) |
 | `f` | Forward the selected message, or its whole album: type part of a chat's name, `Enter` sends it there |
