@@ -374,6 +374,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Link copied: open it on your computer" => {
             "Đã sao chép liên kết: hãy mở nó trên máy của bạn"
         }
+        "Web apps don't open over SSH: open it in Telegram's apps" => {
+            "Ứng dụng web không mở qua SSH: hãy mở nó trong ứng dụng Telegram"
+        }
         "Over SSH, it's on the server: {path}" => "Qua SSH, tệp nằm trên máy chủ: {path}",
         "Over SSH, voice messages would play on the server" => {
             "Qua SSH, tin nhắn thoại sẽ phát trên máy chủ"

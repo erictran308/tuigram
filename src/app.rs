@@ -6631,6 +6631,12 @@ impl App {
         let Some((chat_id, topic)) = self.open.as_ref().map(|o| o.place()) else {
             return;
         };
+        // Its address signs you in, and would reach only the clipboard.
+        if self.over_ssh {
+            self.status =
+                Some(lang::t("Web apps don't open over SSH: open it in Telegram's apps").into());
+            return;
+        }
         let bot = match self.web_app_bot(message_id) {
             Ok(bot) => bot,
             Err(why) => {
@@ -11586,6 +11592,18 @@ mod tests {
         app.button_menu.as_mut().expect("the buttons").shown = Instant::now() - CONFIRM_GRACE;
         press(app, KeyCode::Enter, KeyModifiers::NONE);
         id
+    }
+
+    #[test]
+    fn over_ssh_a_web_app_doesnt_open_since_its_address_signs_you_in() {
+        let mut app = test_app("web-app-ssh");
+        open_with_bot(&mut app, 7_700_001, "Shop Bot");
+        app.over_ssh = true;
+        app.toast = None;
+        press_a_button(&mut app, Press::WebApp("https://shop.example/app".into()));
+        assert!(app.confirm.is_none() && app.toast.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("SSH"), "{said}");
     }
 
     #[test]

@@ -225,7 +225,7 @@ Markup that isn't closed stays as you typed it, so `2*3*4` or `snake_case` are l
 
 tuigram runs well on a server you reach over SSH, with what can't cross the connection handled for you:
 
-- **Links** you open are copied to your own computer's clipboard (through the terminal, OSC 52) instead of opening a browser on the server: paste them into yours.
+- **Links** you open are copied to your own computer's clipboard (through the terminal, OSC 52) instead of opening a browser on the server: paste them into yours. Bots' web apps don't open, since their address signs you in: open those in Telegram's apps.
 - **Files** stay on the server: opening one, or `O`, says where it is, to copy it with `scp`.
 - **Copying** with `y` sends text to your computer's clipboard; files and photos can't go that way. Paste with your terminal's own paste key.
 - **Sound** doesn't play there: no notification sound, voice messages say they'd play on the server, and `V` doesn't record from its microphone.
