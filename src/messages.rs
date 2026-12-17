@@ -336,6 +336,8 @@ pub struct Msg {
     pub album: i64,
     /// Reactions people added, most added first.
     pub reactions: Vec<Reaction>,
+    /// Telegram shows who added them (`gr`).
+    pub can_list_reactions: bool,
     /// A bot's buttons, which Enter lists to press.
     pub keyboard: Option<Keyboard>,
     /// The bot whose inline results it was sent through, else 0: the buttons
@@ -369,6 +371,9 @@ pub struct Msg {
     /// A voice or video message nobody has played here: seeing it isn't
     /// playing it, so its mention isn't read until it's played.
     pub unplayed: bool,
+    /// A voice or video message, whatever its format: those who've seen it
+    /// are those who played it.
+    pub voice_or_video_note: bool,
 }
 
 /// A photo or video its sender wants seen only while it's open (view once,
@@ -822,6 +827,7 @@ struct Body {
     video: Option<crate::video::Note>,
     /// A video (WebM) sticker's own file: see [`Msg::video_sticker`].
     video_sticker: Option<i32>,
+    voice_or_video_note: bool,
 }
 
 /// The message as the bubble shows it, `outgoing` if you sent it. A photo or
@@ -890,6 +896,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
         video: None,
         video_sticker: None,
         image_file: None,
+        voice_or_video_note: matches!(content, C::MessageVoiceNote(_) | C::MessageVideoNote(_)),
     };
     let file = |id: i32, label: String, downloaded: bool| {
         Some(MediaFile {
@@ -1364,6 +1371,7 @@ impl From<Message> for Msg {
             edited: message.edit_date != 0,
             album: message.media_album_id,
             reactions: reactions::from_info(message.interaction_info.as_ref()),
+            can_list_reactions: reactions::listed(message.interaction_info.as_ref()),
             keyboard: Keyboard::of(message.reply_markup.as_ref()),
             via_bot: message.via_bot_user_id,
             game: body.game,
@@ -1374,6 +1382,7 @@ impl From<Message> for Msg {
             voice: body.voice,
             video: body.video,
             video_sticker: body.video_sticker,
+            voice_or_video_note: body.voice_or_video_note,
             image_file: body.image_file,
             service,
             mention: message.contains_unread_mention,
@@ -1697,6 +1706,35 @@ impl OpenChat {
             .map(|&(id, _)| id)
     }
 
+    /// What `gr` lists for the bubble with message `id`: the reactions on
+    /// each of its messages that has some TDLib lists, oldest first, or why
+    /// there's nothing to list.
+    pub fn reactions_to_list(&self, id: i64) -> Result<Vec<(i64, Vec<Reaction>)>, &'static str> {
+        let reacted: Vec<(i64, &Msg)> = self
+            .bubble(id)
+            .into_iter()
+            .filter(|(_, m)| !m.reactions.is_empty())
+            .collect();
+        if reacted.is_empty() {
+            return Err(lang::t("No reactions on this message"));
+        }
+        // Paid ones are the stars someone sent, which TDLib doesn't list.
+        let listed: Vec<(i64, &Msg)> = reacted
+            .into_iter()
+            .filter(|(_, m)| m.reactions.iter().any(|r| r.kind != ReactionKind::Paid))
+            .collect();
+        if listed.is_empty() {
+            return Err(lang::t("Telegram doesn't list who sent stars"));
+        }
+        if !listed.iter().all(|(_, m)| m.can_list_reactions) {
+            return Err(lang::t("Telegram doesn't show who reacted here"));
+        }
+        Ok(listed
+            .into_iter()
+            .map(|(id, m)| (id, m.reactions.clone()))
+            .collect())
+    }
+
     /// What `X` takes back: your reactions on the message under the cursor,
     /// or on any photo of its album.
     pub fn your_reactions(&self) -> Vec<(i64, ReactionKind)> {
@@ -1736,6 +1774,7 @@ impl OpenChat {
     pub fn set_reactions(&mut self, message_id: i64, info: Option<&types::MessageInteractionInfo>) {
         if let Some(msg) = self.messages.get_mut(&message_id) {
             msg.reactions = reactions::from_info(info);
+            msg.can_list_reactions = reactions::listed(info);
         }
     }
 
@@ -2401,6 +2440,8 @@ pub(crate) mod tests {
         assert_eq!(body(&note(false)).text, "▶ 0:28 [Video message]");
         // One seen only while open isn't played here.
         assert!(!body(&note(true)).text.contains('▶'));
+        let both = [false, true].map(|secret| body(&note(secret)).voice_or_video_note);
+        assert_eq!(both, [true, true]);
     }
 
     #[test]
@@ -3374,6 +3415,7 @@ pub(crate) mod tests {
                     edited: false,
                     album: 0,
                     reactions: Vec::new(),
+                    can_list_reactions: false,
                     keyboard: None,
                     via_bot: 0,
                     game: None,
@@ -3387,6 +3429,7 @@ pub(crate) mod tests {
                     service: None,
                     mention: false,
                     unplayed: false,
+                    voice_or_video_note: false,
                     image_file: None,
                 };
                 (id, msg)
@@ -3641,6 +3684,64 @@ pub(crate) mod tests {
         assert!(open.messages[&2].reactions.is_empty());
     }
 
+    #[test]
+    fn g_r_in_an_album_lists_every_photo_with_reactions() {
+        let mut open = OpenChat::new(1);
+        open.messages = page([1, 2, 3, 4]).into_iter().collect();
+        for id in [1, 2, 3] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            msg.album = 9;
+            msg.preview = Some(Preview {
+                file_id: id as i32,
+                width: 10,
+                height: 10,
+                thumbnail: None,
+                look: Look::Photo,
+            });
+        }
+        let none = Err("No reactions on this message");
+        assert_eq!(open.reactions_to_list(2), none);
+        let heart = Reaction {
+            kind: ReactionKind::Emoji("❤".into()),
+            count: 1,
+            chosen: false,
+        };
+        for id in [1, 3] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.reactions, msg.can_list_reactions) = (vec![heart.clone()], true);
+        }
+        assert_eq!(
+            open.reactions_to_list(2),
+            Ok(vec![(1, vec![heart.clone()]), (3, vec![heart])]),
+            "from a photo that has none, as the bubble adds them all up"
+        );
+        assert_eq!(open.reactions_to_list(4), none, "not in the album");
+        open.messages.get_mut(&3).unwrap().can_list_reactions = false;
+        assert_eq!(
+            open.reactions_to_list(2),
+            Err("Telegram doesn't show who reacted here")
+        );
+        // Paid ones are the stars someone sent, which TDLib doesn't list.
+        let msg = open.messages.get_mut(&3).unwrap();
+        msg.reactions = vec![Reaction {
+            kind: ReactionKind::Paid,
+            count: 5,
+            chosen: false,
+        }];
+        msg.can_list_reactions = true;
+        assert_eq!(
+            open.reactions_to_list(2).map(|parts| parts.len()),
+            Ok(1),
+            "photo 1's"
+        );
+        open.messages.get_mut(&1).unwrap().reactions.clear();
+        assert_eq!(
+            open.reactions_to_list(2),
+            Err("Telegram doesn't list who sent stars"),
+            "only stars are left"
+        );
+    }
+
     /// A chat whose newest message, 3, is a photo shown only while open,
     /// lasting `after` seconds once opened (0 for view once).
     fn voice_note(mime: &str, caption: &str) -> MessageContent {
@@ -3670,6 +3771,19 @@ pub(crate) mod tests {
         assert!(mp3.voice.is_none());
         assert_eq!(mp3.text, "[Voice message] hey");
         assert!(mp3.file.is_some(), "opened in another app");
+    }
+
+    #[test]
+    fn who_saw_a_voice_message_is_who_played_it_whatever_its_format() {
+        assert!(body(&voice_note("audio/ogg", "")).voice_or_video_note);
+        assert!(
+            body(&voice_note("audio/mpeg", "")).voice_or_video_note,
+            "one another app plays"
+        );
+        assert!(
+            !body(&video(ThumbnailFormat::Jpeg, "")).voice_or_video_note,
+            "a video is seen"
+        );
     }
 
     #[test]

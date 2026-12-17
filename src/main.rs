@@ -28,6 +28,7 @@ mod record;
 mod schedule;
 mod search;
 mod secret;
+mod seen;
 mod select;
 mod service;
 mod settings;
@@ -43,6 +44,7 @@ mod ui;
 mod video;
 mod viewer;
 mod voice;
+mod who_reacted;
 
 use std::io::{Write, stdout};
 

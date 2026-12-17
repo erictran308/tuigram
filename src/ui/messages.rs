@@ -2297,6 +2297,7 @@ mod tests {
             edited: false,
             album: 0,
             reactions: Vec::new(),
+            can_list_reactions: false,
             keyboard: None,
             via_bot: 0,
             game: None,
@@ -2310,6 +2311,7 @@ mod tests {
             service: None,
             mention: false,
             unplayed: false,
+            voice_or_video_note: false,
             image_file: None,
         }
     }

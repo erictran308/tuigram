@@ -26,6 +26,7 @@ use crate::lang;
 use crate::messages::Sender;
 use crate::reactions::{self, Available, ReactionKind};
 use crate::search::{Has, Query, Who};
+use crate::seen::Seen;
 use crate::stickers::{Source, Sticker};
 use crate::topics::{self, Offset};
 
@@ -117,11 +118,25 @@ pub enum TgEvent {
         editable: Option<bool>,
         text: Option<EditText>,
     },
+    /// A page of who reacted to a message of chat `chat_id`, for request
+    /// `request`, and where the next starts; else why TDLib couldn't give
+    /// it, said only if it's still awaited.
+    AddedReactions {
+        chat_id: i64,
+        request: u32,
+        page: Result<(Vec<crate::who_reacted::Added>, String), String>,
+    },
     /// A link to a message, or why Telegram has none for it.
     MessageLink {
         chat_id: i64,
         message_id: i64,
         link: Result<String, String>,
+    },
+    /// Who has seen a message of yours; else why TDLib couldn't say.
+    /// `request` is the `gs` it answers.
+    Seen {
+        request: u32,
+        seen: Result<Seen, String>,
     },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
@@ -1296,6 +1311,34 @@ impl Tg {
         });
     }
 
+    /// Who has seen your message `message_id`, in a group, or when the other
+    /// person read it, in a chat with one. TDLib is asked first whether
+    /// Telegram says, so its refusals can be put in tuigram's words.
+    pub fn seen(&self, chat_id: i64, message_id: i64, request: u32) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let asked = async {
+                let enums::MessageProperties::MessageProperties(can) =
+                    functions::get_message_properties(chat_id, message_id, client_id).await?;
+                if can.can_get_viewers {
+                    let enums::MessageViewers::MessageViewers(seen) =
+                        functions::get_message_viewers(chat_id, message_id, client_id).await?;
+                    return Ok(Seen::by(&seen.viewers));
+                }
+                if can.can_get_read_date {
+                    let date =
+                        functions::get_message_read_date(chat_id, message_id, client_id).await?;
+                    return Ok(Seen::read(&date));
+                }
+                Ok(Seen::Untold)
+            };
+            let seen: Result<Seen, types::Error> = asked.await;
+            let seen = seen.map_err(|e| e.message);
+            let _ = tx.send(TgEvent::Seen { request, seen });
+        });
+    }
+
     /// Replaces a text message's text, with its Markdown made formatting.
     /// TDLib then sends `updateMessageContent` and `updateMessageEdited`.
     pub fn edit_text(&self, chat_id: i64, message_id: i64, text: String) {
@@ -1409,6 +1452,59 @@ impl Tg {
             content,
             self.client_id,
         ));
+    }
+
+    /// A page of who added reaction `kind` to a message, or any reaction,
+    /// from `offset` (empty for the first). The next offset is empty once
+    /// TDLib sends nobody, though not when none it sent can be named.
+    pub fn added_reactions(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        kind: Option<ReactionKind>,
+        offset: String,
+        request: u32,
+    ) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        let reaction = kind.as_ref().and_then(ReactionKind::to_tdlib);
+        self.task(async move {
+            let result = functions::get_message_added_reactions(
+                chat_id,
+                message_id,
+                reaction,
+                offset,
+                crate::who_reacted::PAGE,
+                client_id,
+            )
+            .await;
+            let page = match result {
+                Ok(enums::AddedReactions::AddedReactions(page)) => {
+                    let added = page
+                        .reactions
+                        .iter()
+                        .filter_map(|r| {
+                            Some(crate::who_reacted::Added {
+                                who: Sender::from(&r.sender_id),
+                                kind: crate::reactions::kind_of(&r.r#type)?,
+                                date: r.date,
+                            })
+                        })
+                        .collect();
+                    let next = match page.reactions.is_empty() {
+                        true => String::new(),
+                        false => page.next_offset,
+                    };
+                    Ok((added, next))
+                }
+                Err(e) => Err(e.message),
+            };
+            let _ = tx.send(TgEvent::AddedReactions {
+                chat_id,
+                request,
+                page,
+            });
+        });
     }
 
     /// Sends a sticker, as a reply to message `reply_to` if given.

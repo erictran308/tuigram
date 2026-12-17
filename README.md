@@ -187,6 +187,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `R` | React to the selected message: pick an emoji, or type `/` and its name (`heart`, `+1`); `Enter` on one of yours takes it back |
 | `X` | Take back all your reactions to the selected message, without the popup |
 | `gd` | Go to the message a reply answers |
+| `gs` | List who has seen your message in a group, the latest first (for a voice or video message, who played it): `Enter` opens your chat with the person under the cursor. In a chat with one person, it says when they read it. Telegram only tells for your own messages, in small groups and only for a while, and not where someone's privacy settings hide it. Nobody is told you looked |
 | `gu` | Go back to the first unread message, under the "Unread messages" line (`Ctrl-o` comes back). Chats open there anyway |
 | `gm` / `gM` | Go to the oldest message that mentions you or answers yours and that you haven't seen; seeing it reads it, so `gm` again goes to the next. Chats with some show `@` in the list. Once you've seen them all, `gm` goes back through the ones before the cursor, and `gM` on to the ones after it |
 | `I` | What the chat is: a person's username, phone and bio, or a group's or channel's description and members (`j` / `k` go through them, `Enter` opens your chat with one). Also `:info` |
@@ -194,6 +195,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `d` | Delete the selected message, for everyone or just you (asks first) |
 | `P` | Pin the selected message: in a chat with one person, for both of you or just you; in a group or channel, with or without a notification. On a pinned message, unpins it. Pinned messages show 📌 by their time, and the newest is in a bar over the chat |
 | `gp` | List the chat's pinned messages: `Enter` goes to one (`Ctrl-o` comes back), `P` unpins it |
+| `gr` | List who reacted to the message, newest first (an album photo by photo): `Tab` / `Shift-Tab` go through all the reactions and each one, `Enter` opens your chat with the person under the cursor. Where Telegram doesn't show it (channels, very large groups), it says so, as Telegram's apps show only the counts there. Paid ⭐ reactions aren't listed |
 | `/` | Search chat names, or messages in the open chat. In a chat, filters go with the words: `from:@alice` (or `from:me`, or part of a name), `has:photo` (also `video`, `media`, `file`, `link`, `voice`, `gif`, `audio`), `before:2025-10-01` and `after:2025-09-01` (that day counts), e.g. `/from:@alice has:photo trail`. `Tab` finishes a filter's name and what it takes. A `has:photo`, `has:video`, `has:media` or `has:note` search shows a grid of previews: `h`/`l` a cell, `j`/`k` a row, `Ctrl-d/u` a page, `-`/`=` change the columns (3 to 5) |
 | `n` / `N` | Next older / newer match |
 | `H` | Highlight a chat |
