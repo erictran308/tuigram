@@ -187,7 +187,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `R` | React to the selected message: pick an emoji, or type `/` and its name (`heart`, `+1`); `Enter` on one of yours takes it back |
 | `X` | Take back all your reactions to the selected message, without the popup |
 | `gd` | Go to the message a reply answers |
-| `gs` | List who has seen your message in a group, the latest first (for a voice or video message, who played it): `Enter` opens your chat with the person under the cursor. In a chat with one person, it says when they read it. Telegram only tells for your own messages, in small groups and for about a week, and not where someone's privacy settings hide it. Nobody is told you looked |
+| `gs` | List who has seen your message in a group, the latest first (for a voice or video message, who played it): `Enter` opens your chat with the person under the cursor. In a chat with one person, it says when they read it. Telegram only tells for your own messages, in small groups and only for a while, and not where someone's privacy settings hide it. Nobody is told you looked |
 | `gu` | Go back to the first unread message, under the "Unread messages" line (`Ctrl-o` comes back). Chats open there anyway |
 | `gm` / `gM` | Go to the oldest message that mentions you or answers yours and that you haven't seen; seeing it reads it, so `gm` again goes to the next. Chats with some show `@` in the list. Once you've seen them all, `gm` goes back through the ones before the cursor, and `gM` on to the ones after it |
 | `I` | What the chat is: a person's username, phone and bio, or a group's or channel's description and members (`j` / `k` go through them, `Enter` opens your chat with one). Also `:info` |

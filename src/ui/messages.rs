@@ -2311,6 +2311,7 @@ mod tests {
             service: None,
             mention: false,
             unplayed: false,
+            voice_or_video_note: false,
             image_file: None,
         }
     }

@@ -145,19 +145,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, info: &ChatInfo, names: &Names
     }
 
     let channel = chats.get(info.chat_id).is_some_and(|c| c.is_channel);
-    let word = if channel {
-        lang::t("Subscribers")
-    } else {
-        lang::t("Members")
-    };
     let total = info
         .about
         .as_ref()
         .map_or(0, |a| a.member_count)
         .max(info.members.len() as i32);
-    let header = match total {
-        0 => word.to_string(),
-        n => format!("{word} ({})", thousands(n)),
+    let count = thousands(total);
+    let header = match (channel, total) {
+        (true, 0) => lang::t("Subscribers").to_string(),
+        (false, 0) => lang::t("Members").to_string(),
+        (true, _) => lang::f("Subscribers ({count})", &[("count", &count)]),
+        (false, _) => lang::f("Members ({count})", &[("count", &count)]),
     };
     frame.render_widget(Line::from(header).bold(), margin(section_area));
     if let Some(Roster::Hidden(why)) = roster {

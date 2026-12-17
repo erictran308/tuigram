@@ -132,11 +132,11 @@ pub enum TgEvent {
         message_id: i64,
         link: Result<String, String>,
     },
-    /// Who has seen a message of yours; `None` if TDLib couldn't say.
+    /// Who has seen a message of yours; else why TDLib couldn't say.
+    /// `request` is the `gs` it answers.
     Seen {
-        chat_id: i64,
-        message_id: i64,
-        seen: Option<Seen>,
+        request: u32,
+        seen: Result<Seen, String>,
     },
     /// What reactions a message can get; `None` if TDLib couldn't say.
     Reactions {
@@ -1314,7 +1314,7 @@ impl Tg {
     /// Who has seen your message `message_id`, in a group, or when the other
     /// person read it, in a chat with one. TDLib is asked first whether
     /// Telegram says, so its refusals can be put in tuigram's words.
-    pub fn seen(&self, chat_id: i64, message_id: i64) {
+    pub fn seen(&self, chat_id: i64, message_id: i64, request: u32) {
         let tx = self.tx.clone();
         let client_id = self.client_id;
         self.task(async move {
@@ -1331,17 +1331,11 @@ impl Tg {
                         functions::get_message_read_date(chat_id, message_id, client_id).await?;
                     return Ok(Seen::read(&date));
                 }
-                Ok(Seen::No(lang::key(
-                    "Telegram only says who saw a message in small groups, for about a week",
-                )))
+                Ok(Seen::Untold)
             };
             let seen: Result<Seen, types::Error> = asked.await;
-            let seen = seen.map_err(|e| tx.send(TgEvent::Error(e.message))).ok();
-            let _ = tx.send(TgEvent::Seen {
-                chat_id,
-                message_id,
-                seen,
-            });
+            let seen = seen.map_err(|e| e.message);
+            let _ = tx.send(TgEvent::Seen { request, seen });
         });
     }
 

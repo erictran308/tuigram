@@ -27,6 +27,9 @@ pub enum Seen {
     /// It can't or won't say, or they haven't read it: why, in English, to
     /// be put in the language set where it's said.
     No(&'static str),
+    /// It tells neither who nor when for this message, which is said for the
+    /// kind of chat it's in.
+    Untold,
 }
 
 impl Seen {
@@ -61,6 +64,8 @@ impl Seen {
 pub struct SeenBy {
     pub chat_id: i64,
     pub message_id: i64,
+    /// The `gs` it answers, so an answer to an earlier one is dropped.
+    pub request: u32,
     /// It's a voice or video message, whose viewers are those who played it.
     pub played: bool,
     /// `None` until Telegram says.
@@ -69,10 +74,11 @@ pub struct SeenBy {
 }
 
 impl SeenBy {
-    pub fn new(chat_id: i64, message_id: i64, played: bool) -> Self {
+    pub fn new(chat_id: i64, message_id: i64, played: bool, request: u32) -> Self {
         Self {
             chat_id,
             message_id,
+            request,
             played,
             viewers: None,
             selected: 0,
@@ -92,11 +98,16 @@ impl SeenBy {
 
 /// "14:32" today, "12 Dec 14:32" before.
 pub fn when(date: i32) -> String {
+    when_on(date, Local::now().date_naive())
+}
+
+/// [`when`], `today` being the day it is.
+fn when_on(date: i32, today: chrono::NaiveDate) -> String {
     let Some(at) = Local.timestamp_opt(date.into(), 0).single() else {
         return String::new();
     };
     let time = at.format("%H:%M");
-    match at.date_naive() == Local::now().date_naive() {
+    match at.date_naive() == today {
         true => time.to_string(),
         false => format!("{} {time}", lang::day_month(&at)),
     }
@@ -118,11 +129,10 @@ mod tests {
 
     #[test]
     fn the_day_is_said_unless_its_today() {
-        let now = Local::now();
-        let at = |at: chrono::DateTime<Local>| when(at.timestamp() as i32);
-        assert_eq!(at(now), now.format("%H:%M").to_string());
-        let before = now - chrono::Duration::days(3);
-        let day = lang::day_month(&before);
-        assert_eq!(at(before), format!("{day} {}", before.format("%H:%M")));
+        let at = Local.with_ymd_and_hms(2026, 12, 14, 14, 32, 0).unwrap();
+        let date = at.timestamp() as i32;
+        assert_eq!(when_on(date, at.date_naive()), "14:32");
+        let later = at.date_naive() + chrono::Duration::days(3);
+        assert_eq!(when_on(date, later), "14 Dec 14:32");
     }
 }

@@ -22,14 +22,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, seen: &SeenBy, names: &Names, 
     let rows = u16::try_from(viewers.len()).unwrap_or(u16::MAX).max(1);
     let height = rows.saturating_add(2).min(area.height);
     let popup = center(area, WIDTH.min(area.width), height);
-    let word = match seen.played {
-        true => lang::t("Played by"),
-        false => lang::t("Seen by"),
+    let count = viewers.len();
+    let title = match (seen.played, count) {
+        (true, 0) => lang::t("Played by").to_string(),
+        (false, 0) => lang::t("Seen by").to_string(),
+        (true, _) => lang::f("Played by ({count})", &[("count", &count)]),
+        (false, _) => lang::f("Seen by ({count})", &[("count", &count)]),
     };
-    let title = match viewers.len() {
-        0 => format!(" {word} "),
-        n => format!(" {word} ({n}) "),
-    };
+    let title = format!(" {title} ");
     let keys = match viewers.is_empty() {
         true => lang::t(" `Esc` close "),
         false => lang::t(" `j/k` move · `Enter` write to them · `Esc` close "),

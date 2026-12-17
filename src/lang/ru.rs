@@ -269,6 +269,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Telegram показывает, кто видел, только для ваших сообщений"
         }
         "Read: {when}" => "Прочитано: {when}",
+        "Telegram only says who saw a message in small groups, and only for a while" => {
+            "Telegram показывает, кто видел сообщение, только в небольших группах и недолго"
+        }
+        "Read, but Telegram doesn't say when" => "Прочитано, но Telegram не сообщает когда",
+        "Nobody else sees Saved Messages" => "Избранное не видит никто, кроме вас",
+        "A channel counts how many saw a post, not who" => {
+            "Канал считает, сколько людей видели пост, но не показывает кто"
+        }
         "You can't pin messages here" => "Здесь нельзя закреплять сообщения",
         "No pinned messages in this chat" => "В этом чате нет закреплённых сообщений",
         "Downloading to show in the file manager…" => {
@@ -722,10 +730,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This secret chat has ended" => "Этот секретный чат завершён",
         "off" => "выкл",
         "🔥 once" => "🔥 один раз",
-        // seen.rs, tg.rs
-        "Telegram only says who saw a message in small groups, for about a week" => {
-            "Telegram показывает, кто видел сообщение, только в небольших группах и около недели"
-        }
+        // seen.rs
         "Not read yet" => "Ещё не прочитано",
         "Too old: Telegram forgot when" => "Слишком давно: Telegram уже не помнит, когда",
         "They don't share when they read messages" => "Собеседник скрывает, когда читает сообщения",
@@ -1208,11 +1213,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `Esc` close " => " `Esc` закрыть ",
         " Info " => " Информация ",
         "Subscribers" => "Подписчики",
+        "Subscribers ({count})" => "Подписчики ({count})",
         "Members" => "Участники",
+        "Members ({count})" => "Участники ({count})",
         "Nobody to show" => "Некого показать",
         // ui/seen.rs
         "Seen by" => "Просмотрели",
+        "Seen by ({count})" => "Просмотрели ({count})",
         "Played by" => "Воспроизвели",
+        "Played by ({count})" => "Воспроизвели ({count})",
         "Nobody yet" => "Пока никто",
         // ui/info.rs
         "secret chat" => "секретный чат",
@@ -1616,8 +1625,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
@@ -1650,6 +1659,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Downloading… opens when done" => "  Скачивание… откроется по готовности",
         "  Downloading… copies when done" => "  Скачивание… скопируется по готовности",
         "  Reading the clipboard…" => "  Чтение буфера обмена…",
+        "  Asking Telegram…" => "  Спрашиваю Telegram…",
         "Looking for" => "Поиск:",
         " (Esc stops)" => " (Esc — стоп)",
         "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",

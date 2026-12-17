@@ -3459,7 +3459,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -3569,6 +3569,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             lang::t(" (Esc stops)")
         );
         spans.push(Span::from(looking).fg(colors.warning));
+    } else if app.awaiting_read().is_some() {
+        spans.push(Span::from(lang::t("  Asking Telegram…")).fg(colors.warning));
     } else if let Some(message) = &app.status {
         spans.push(Span::from(format!("  {message}")).fg(colors.error));
     } else if app.web_app_wait().is_some() {
@@ -4542,6 +4544,7 @@ mod tests {
             service: None,
             mention: false,
             unplayed: false,
+            voice_or_video_note: false,
             image_file: None,
         };
         let mut open = OpenChat::new(1);
