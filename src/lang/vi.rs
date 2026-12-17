@@ -591,6 +591,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Read: {when}" => "Đã đọc: {when}",
         "Wait until it's sent" => "Hãy đợi tin nhắn được gửi xong",
+        "No reactions on this message" => "Tin nhắn này chưa có biểu cảm",
+        "Telegram doesn't show who reacted here" => {
+            "Telegram không cho xem ai đã bày tỏ cảm xúc ở đây"
+        }
+        "Telegram doesn't list who sent stars" => "Telegram không cho biết ai đã gửi sao",
         // notify.rs
         // pins.rs
         "Pin for me and {name}" => "Ghim cho tôi và {name}",
@@ -987,6 +992,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Who has seen your message, in a small group, or when they read it, in a chat with one person" => {
             "Ai đã xem tin nhắn của bạn trong nhóm nhỏ, hoặc họ đọc lúc nào trong cuộc trò chuyện với một người"
+        }
+        "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
+            "Xem ai đã bày tỏ cảm xúc với tin nhắn, mỗi biểu cảm một thẻ (Enter để nhắn tin cho họ)"
         }
         "Go to the message a reply answers" => "Đến tin nhắn được trả lời",
         "Go to the first unread message, under the \"Unread messages\" line" => {
@@ -1554,8 +1562,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"
@@ -1617,6 +1625,25 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             " `h/l` cũ hơn/mới hơn · `j/k` phóng to/thu nhỏ · `o` mở bằng ứng dụng · `Esc` đóng "
         }
         "Can't show this photo" => "Không thể hiện ảnh này",
+        // ui/who_reacted.rs
+        " Reactions " => " Biểu cảm ",
+        " `Tab` reaction · `Enter` write to · `Esc` close " => {
+            " `Tab` biểu cảm · `Enter` nhắn tin · `Esc` đóng "
+        }
+        " `Enter` write to · `Esc` close " => " `Enter` nhắn tin · `Esc` đóng ",
+        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `j/k` di chuyển · `Tab` hoặc `h/l` biểu cảm · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
+        }
+        " `Tab` reaction · `Esc` close " => " `Tab` biểu cảm · `Esc` đóng ",
+        "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` hoặc `h/l` biểu cảm · `Esc` đóng",
+        " `j` try again · `Esc` close " => " `j` thử lại · `Esc` đóng ",
+        "  `j` try again · `Esc` close" => "  `j` thử lại · `Esc` đóng",
+        "Telegram didn't send the rest · j tries again" => {
+            "Telegram chưa gửi phần còn lại · j để thử lại"
+        }
+        "Telegram didn't send them · j tries again" => {
+            "Telegram chưa gửi danh sách · j để thử lại"
+        }
         // video.rs
         "decoding broke" => "giải mã bị gián đoạn",
         "the frame file can't be written" => "không thể ghi tệp khung hình",
