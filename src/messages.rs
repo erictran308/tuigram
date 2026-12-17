@@ -371,6 +371,9 @@ pub struct Msg {
     /// A voice or video message nobody has played here: seeing it isn't
     /// playing it, so its mention isn't read until it's played.
     pub unplayed: bool,
+    /// A voice or video message, whatever its format: those who've seen it
+    /// are those who played it.
+    pub voice_or_video_note: bool,
 }
 
 /// A photo or video its sender wants seen only while it's open (view once,
@@ -824,6 +827,7 @@ struct Body {
     video: Option<crate::video::Note>,
     /// A video (WebM) sticker's own file: see [`Msg::video_sticker`].
     video_sticker: Option<i32>,
+    voice_or_video_note: bool,
 }
 
 /// The message as the bubble shows it, `outgoing` if you sent it. A photo or
@@ -892,6 +896,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
         video: None,
         video_sticker: None,
         image_file: None,
+        voice_or_video_note: matches!(content, C::MessageVoiceNote(_) | C::MessageVideoNote(_)),
     };
     let file = |id: i32, label: String, downloaded: bool| {
         Some(MediaFile {
@@ -1377,6 +1382,7 @@ impl From<Message> for Msg {
             voice: body.voice,
             video: body.video,
             video_sticker: body.video_sticker,
+            voice_or_video_note: body.voice_or_video_note,
             image_file: body.image_file,
             service,
             mention: message.contains_unread_mention,
@@ -2434,6 +2440,8 @@ pub(crate) mod tests {
         assert_eq!(body(&note(false)).text, "▶ 0:28 [Video message]");
         // One seen only while open isn't played here.
         assert!(!body(&note(true)).text.contains('▶'));
+        let both = [false, true].map(|secret| body(&note(secret)).voice_or_video_note);
+        assert_eq!(both, [true, true]);
     }
 
     #[test]
@@ -3421,6 +3429,7 @@ pub(crate) mod tests {
                     service: None,
                     mention: false,
                     unplayed: false,
+                    voice_or_video_note: false,
                     image_file: None,
                 };
                 (id, msg)
@@ -3762,6 +3771,19 @@ pub(crate) mod tests {
         assert!(mp3.voice.is_none());
         assert_eq!(mp3.text, "[Voice message] hey");
         assert!(mp3.file.is_some(), "opened in another app");
+    }
+
+    #[test]
+    fn who_saw_a_voice_message_is_who_played_it_whatever_its_format() {
+        assert!(body(&voice_note("audio/ogg", "")).voice_or_video_note);
+        assert!(
+            body(&voice_note("audio/mpeg", "")).voice_or_video_note,
+            "one another app plays"
+        );
+        assert!(
+            !body(&video(ThumbnailFormat::Jpeg, "")).voice_or_video_note,
+            "a video is seen"
+        );
     }
 
     #[test]

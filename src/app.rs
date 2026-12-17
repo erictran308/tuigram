@@ -47,6 +47,7 @@ use crate::record::{Recorder, Take};
 use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
+use crate::seen::{Seen, SeenBy};
 use crate::select::{self, TextSelect};
 use crate::settings::{self, NotificationText, Settings, Side, VideoNoteSize};
 use crate::stickers::{self, Source, StickerPanel};
@@ -997,6 +998,13 @@ pub struct App {
     reveal_tx: Option<UnboundedSender<std::io::Result<()>>>,
     /// `I`: what a chat is, and who's in it.
     pub chat_info: Option<ChatInfo>,
+    /// Who has seen a message of yours, in a group (`gs`).
+    pub seen: Option<SeenBy>,
+    /// The message `gs` asked the read time of, in a chat with one person,
+    /// by chat, id and request, until it's said.
+    asking_read: Option<(i64, i64, u32)>,
+    /// Each `gs` asked, counted so an answer to an earlier one is dropped.
+    seen_asked: u32,
     /// Who reacted to a message (`gr`).
     pub who_reacted: Option<crate::who_reacted::WhoReacted>,
     /// Pages of who reacted asked for, counted so an answer to an earlier
@@ -1205,6 +1213,8 @@ impl App {
             video_tx,
             reveal_tx: None,
             chat_info: None,
+            seen: None,
+            asking_read: None,
             text_select: None,
             picker: None,
             finding: None,
@@ -1246,6 +1256,7 @@ impl App {
             pending_g: false,
             who_reacted: None,
             who_reacted_asked: 0,
+            seen_asked: 0,
             linking: None,
             quit_deadline: None,
             terminal_focused: true,
@@ -1870,6 +1881,7 @@ impl App {
                 message_id,
                 link,
             } => self.on_message_link(chat_id, message_id, link),
+            TgEvent::Seen { request, seen } => self.on_seen(request, seen),
             TgEvent::Stickers { source, stickers } => self.on_stickers(source, stickers),
             TgEvent::StickerSets(sets) => {
                 if let Some(panel) = self.stickers.as_mut() {
@@ -2699,6 +2711,17 @@ impl App {
                 }) {
                     self.who_reacted = None;
                 }
+                let gone = |&(chat_id, id): &(i64, i64)| {
+                    chat_id == u.chat_id && u.message_ids.contains(&id)
+                };
+                if self
+                    .seen
+                    .as_ref()
+                    .is_some_and(|s| gone(&(s.chat_id, s.message_id)))
+                {
+                    self.seen = None;
+                }
+                self.asking_read.take_if(|&mut (c, m, _)| gone(&(c, m)));
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
                     open.remove(&u.message_ids);
                     // A popup about one of them would act on a message
@@ -2877,6 +2900,7 @@ impl App {
             Screen::Main if self.pinned_menu.is_some() => self.on_pinned_key(key),
             Screen::Main if self.timer_menu.is_some() => self.on_timer_key(key),
             Screen::Main if self.chat_info.is_some() => self.on_info_key(key, ctrl),
+            Screen::Main if self.seen.is_some() => self.on_seen_key(key, ctrl),
             Screen::Main if self.who_reacted.is_some() => self.on_reacted_key(key),
             Screen::Main if self.text_select.is_some() => self.on_select_key(key, ctrl),
             Screen::Main if self.menu.is_some() => self.on_menu_key(key),
@@ -3257,6 +3281,7 @@ impl App {
             (Focus::Messages, KeyCode::Tab) => self.jump(false),
             (Focus::Chats, KeyCode::Tab) => self.switch_list(1),
             (Focus::Chats, KeyCode::BackTab) => self.switch_list(-1),
+            (Focus::Messages, KeyCode::Char('s')) if pending_g => self.ask_seen(),
             (_, KeyCode::Char('s')) => self.picker = Some(ChatPicker::new(Purpose::Open)),
             (Focus::Chats, KeyCode::Char('/')) => self.open_prompt(PromptKind::Chats),
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
@@ -5194,6 +5219,7 @@ impl App {
         self.copying.clear();
         self.close_popups();
         self.finding = None;
+        self.asking_read = None;
         // Its launch went with the old client.
         self.opening_web_app = None;
         self.web_app = None;
@@ -5609,6 +5635,7 @@ impl App {
         self.photo_view = None;
         self.video_view = None;
         self.chat_info = None;
+        self.seen = None;
         self.text_select = None;
         self.who_reacted = None;
     }
@@ -5651,6 +5678,8 @@ impl App {
         self.opening_web_app = None;
         // A link coming after the chat was left would replace what was copied since.
         self.linking = None;
+        // Said once another chat is open, it would seem to be about that one.
+        self.asking_read = None;
         if self.open.is_some() {
             self.images.clear();
         }
@@ -5740,6 +5769,16 @@ impl App {
         }
     }
 
+    /// What kind of chat `chat_id` is, for what `P` and `gs` offer in it.
+    fn place_of(&self, chat_id: i64) -> Place {
+        match self.chats.get(chat_id) {
+            _ if self.chats.is_saved(chat_id) => Place::Saved,
+            Some(c) if c.is_private => Place::Private,
+            Some(c) if c.is_channel => Place::Channel,
+            _ => Place::Group,
+        }
+    }
+
     /// `P`: pins the message under the cursor, asking how, or unpins it.
     /// The popup opens at once and fills in when TDLib says it can be.
     fn toggle_pin_message(&mut self) {
@@ -5759,13 +5798,7 @@ impl App {
             }
             SendState::Sent if msg.pinned => self.tg.unpin_message(open.chat_id, id),
             SendState::Sent => {
-                let chat = self.chats.get(open.chat_id);
-                let place = match chat {
-                    _ if self.chats.is_saved(open.chat_id) => Place::Saved,
-                    Some(c) if c.is_private => Place::Private,
-                    Some(c) if c.is_channel => Place::Channel,
-                    _ => Place::Group,
-                };
+                let place = self.place_of(open.chat_id);
                 let with = self
                     .chats
                     .title(open.chat_id)
@@ -7358,6 +7391,130 @@ impl App {
         self.write_to(who);
     }
 
+    /// `gs`: who has seen the message under the cursor, if it's yours. In a
+    /// group they're listed; with one person, when they read it is said.
+    fn ask_seen(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some((&id, msg)) = open
+            .cursor_id()
+            .and_then(|id| open.messages.get_key_value(&id))
+        else {
+            return;
+        };
+        let (chat_id, played) = (open.chat_id, msg.voice_or_video_note);
+        let place = self.place_of(chat_id);
+        let refused = match (place, msg.state) {
+            (Place::Saved, _) => Some(lang::t("Nobody else sees Saved Messages")),
+            (Place::Channel, _) => Some(lang::t("A channel counts how many saw a post, not who")),
+            (_, SendState::Pending) => Some(lang::t("Wait until it's sent")),
+            (_, SendState::Failed { .. }) => Some(lang::t("This message wasn't sent")),
+            (_, SendState::Sent) if !msg.outgoing => Some(lang::t(
+                "Telegram says who saw it only of your own messages",
+            )),
+            (_, SendState::Sent) => None,
+        };
+        if let Some(why) = refused {
+            self.status = Some(why.into());
+            return;
+        }
+        let request = self.seen_asked.wrapping_add(1);
+        if place == Place::Private {
+            // The status bar says it's on its way meanwhile.
+            if self
+                .asking_read
+                .is_some_and(|(c, m, _)| (c, m) == (chat_id, id))
+            {
+                return;
+            }
+            self.asking_read = Some((chat_id, id, request));
+        } else {
+            self.seen = Some(SeenBy::new(chat_id, id, played, request));
+        }
+        // Following the newest would take the cursor, and with it the answer,
+        // to whatever comes meanwhile.
+        if let Some(open) = self.open.as_mut()
+            && open.selected.is_none()
+        {
+            open.selected = Some(id);
+        }
+        self.seen_asked = request;
+        self.tg.seen(chat_id, id, request);
+    }
+
+    /// The `gs` whose read time would be said if it came now: the cursor on
+    /// its message, in the message pane with the keys, as the status bar
+    /// doesn't name the message.
+    pub fn awaiting_read(&self) -> Option<u32> {
+        let (chat_id, message_id, request) = self.asking_read?;
+        let open = self.open.as_ref()?;
+        let on_it = open.chat_id == chat_id && open.cursor_id() == Some(message_id);
+        (on_it && self.focus == Focus::Messages && !self.busy()).then_some(request)
+    }
+
+    /// What `gs` asked for, if it's still wanted.
+    fn on_seen(&mut self, request: u32, seen: Result<Seen, String>) {
+        let list = self.seen.as_mut().filter(|s| s.request == request);
+        if let (Some(list), Ok(Seen::By(viewers))) = (list, &seen) {
+            list.viewers = Some(viewers.clone());
+            return;
+        }
+        let said = self.awaiting_read() == Some(request);
+        let listing = self.seen.take_if(|s| s.request == request);
+        let reading = self.asking_read.take_if(|&mut (_, _, r)| r == request);
+        if listing.is_none() && !said {
+            return;
+        }
+        let why = match seen {
+            Ok(Seen::Read(date)) => {
+                let when = crate::seen::when(date);
+                lang::f("Read: {when}", &[("when", &when)])
+            }
+            Ok(Seen::No(why)) => lang::t(why).into(),
+            Ok(Seen::Untold) => match reading {
+                // As its ✓✓ says: a secret chat's, a bot's or an old one's.
+                Some((chat_id, message_id, _)) => {
+                    let chat = self.chats.get(chat_id);
+                    match chat.is_some_and(|c| message_id <= c.read_outbox) {
+                        true => lang::t("Read, but Telegram doesn't say when").into(),
+                        false => lang::t("Not read yet").into(),
+                    }
+                }
+                None => lang::t(
+                    "Telegram only says who saw a message in small groups, and only for a while",
+                )
+                .into(),
+            },
+            Err(why) => why,
+            // Telegram lists viewers only in groups, for the popup above.
+            Ok(Seen::By(_)) => return,
+        };
+        self.status = Some(why);
+    }
+
+    fn on_seen_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(seen) = self.seen.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => seen.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => seen.move_cursor(-1),
+            KeyCode::Char('d') if ctrl => seen.move_cursor(HALF_PAGE),
+            KeyCode::Char('u') if ctrl => seen.move_cursor(-HALF_PAGE),
+            KeyCode::Char('g') => seen.move_cursor(isize::MIN),
+            KeyCode::Char('G') => seen.move_cursor(isize::MAX),
+            KeyCode::Enter => {
+                if let Some(user_id) = seen.current().map(|v| v.user_id) {
+                    self.seen = None;
+                    self.write_to(Sender::User(user_id));
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.seen = None,
+            _ => {}
+        }
+    }
+
     /// `gr`: who reacted to the message under the cursor, or to any photo
     /// of its album, where Telegram shows it.
     fn open_reacted(&mut self) {
@@ -8091,6 +8248,7 @@ impl App {
             || self.photo_view.is_some()
             || self.video_view.is_some()
             || self.chat_info.is_some()
+            || self.seen.is_some()
             || self.text_select.is_some()
             || self.who_reacted.is_some()
     }
@@ -9930,7 +10088,7 @@ mod tests {
             "h goes to the chat, on the left"
         );
         // Wide enough for every hint.
-        let status = screen_of(&mut app, 300).pop().unwrap();
+        let status = screen_of(&mut app, 340).pop().unwrap();
         assert!(
             status.contains("l back") && !status.contains("h back"),
             "{status}"
@@ -10586,6 +10744,367 @@ mod tests {
         assert_eq!(app.status, None, "not the photo");
         app.on_clipboard(decoded(app.copies));
         assert!(app.status.is_some(), "the newest copy's is");
+    }
+
+    #[test]
+    fn g_s_lists_who_has_seen_your_message_or_says_when_they_read_it() {
+        use crate::seen::{Seen, Viewer};
+        let mut app = test_app("seen-by");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(5));
+        app.users.insert(2, "Chardy".into());
+        let yours = |app: &mut App, outgoing| {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().outgoing = outgoing;
+        };
+        let g_s = |app: &mut App| {
+            app.status = None;
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char('s'), KeyModifiers::NONE);
+        };
+        let answer = |app: &App, seen| TgEvent::Seen {
+            request: app.seen_asked,
+            seen: Ok(seen),
+        };
+        let viewed = || {
+            Seen::By(vec![Viewer {
+                user_id: 2,
+                date: 1_700_000_000,
+            }])
+        };
+
+        yours(&mut app, false);
+        g_s(&mut app);
+        assert!(app.seen.is_none() && app.picker.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("only of your own messages"), "{said}");
+
+        // Your own: the list comes up at once, and fills in.
+        yours(&mut app, true);
+        g_s(&mut app);
+        let listed = |app: &App| app.seen.as_ref().unwrap().viewers.as_ref().map(Vec::len);
+        assert_eq!(listed(&app), None, "asked");
+        let mut earlier = answer(&app, viewed());
+        if let TgEvent::Seen { request, .. } = &mut earlier {
+            *request -= 1;
+        }
+        app.on_tg(earlier);
+        assert_eq!(listed(&app), None, "an earlier question's");
+        app.on_tg(answer(&app, viewed()));
+        let screen: Vec<String> = grid(&mut app, 120)
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        let shows = |s: &str| screen.iter().any(|r| r.contains(s));
+        assert!(shows("Seen by (1)") && shows("Chardy"), "{screen:#?}");
+        assert!(screen.last().unwrap().contains("Enter write to them"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.seen.is_none() && app.finding.is_some());
+
+        // Refused, it closes and says why; closed, a late list stays away.
+        app.finding = None;
+        g_s(&mut app);
+        app.on_tg(answer(&app, Seen::No("Not read yet")));
+        assert!(app.seen.is_none());
+        assert_eq!(app.status.take().as_deref(), Some("Not read yet"));
+        g_s(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.on_tg(answer(&app, viewed()));
+        assert!(app.seen.is_none());
+
+        // With one person there's no list: when they read it is said, unless
+        // the chat was left meanwhile.
+        let chat = app.chats.add_local(chat_id, "Chardy", None);
+        (chat.is_private, chat.peer) = (true, Some(Peer::User(2)));
+        g_s(&mut app);
+        assert!(app.seen.is_none());
+        app.on_tg(answer(&app, Seen::Read(1_700_000_000)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.starts_with("Read: "), "{said}");
+        g_s(&mut app);
+        app.leave_messages();
+        app.on_tg(answer(&app, Seen::Read(1_700_000_000)));
+        assert_eq!(app.status, None, "not said");
+    }
+
+    /// The first plain message, made yours, in a group if `group`, else in a
+    /// chat with one person.
+    fn your_message_in(app: &mut App, group: bool) -> (i64, i64) {
+        app.focus = Focus::Messages;
+        let id = plain_message(app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let peer = if group {
+            Peer::Supergroup(5)
+        } else {
+            Peer::User(2)
+        };
+        let chat = app.chats.add_local(chat_id, "Hiking", None);
+        (chat.is_private, chat.peer) = (!group, Some(peer));
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&id)
+            .unwrap()
+            .outgoing = true;
+        (chat_id, id)
+    }
+
+    /// TDLib's answer to the last `gs`.
+    fn told(app: &App, seen: Result<Seen, String>) -> TgEvent {
+        TgEvent::Seen {
+            request: app.seen_asked,
+            seen,
+        }
+    }
+
+    fn press_g_s(app: &mut App) {
+        app.status = None;
+        press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(app, KeyCode::Char('s'), KeyModifiers::NONE);
+    }
+
+    fn deleted(chat_id: i64, message_ids: Vec<i64>) -> TgEvent {
+        TgEvent::Update(Box::new(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids,
+                is_permanent: true,
+                from_cache: false,
+            },
+        )))
+    }
+
+    #[test]
+    fn seen_by_closes_once_its_message_is_deleted() {
+        let mut app = test_app("seen-deleted");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        press_g_s(&mut app);
+        assert!(app.seen.is_some());
+        app.on_tg(deleted(chat_id, vec![id + 1000]));
+        assert!(app.seen.is_some(), "another message went");
+        app.on_tg(deleted(chat_id, vec![id]));
+        assert!(app.seen.is_none());
+
+        // With one person, when it was read isn't said of a message gone.
+        let mut app = test_app("seen-deleted-read");
+        let (chat_id, id) = your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        app.on_tg(deleted(chat_id, vec![id]));
+        app.on_tg(told(&app, Ok(Seen::Read(1_700_000_000))));
+        assert_eq!(app.status, None, "not said");
+    }
+
+    #[test]
+    fn seen_by_says_played_by_for_a_voice_message_another_app_plays() {
+        let mut app = test_app("seen-played");
+        let (_, id) = your_message_in(&mut app, true);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        // An MP3 or M4A one: no waveform here.
+        (msg.voice_or_video_note, msg.voice) = (true, None);
+        press_g_s(&mut app);
+        let rows = screen_rows(&mut app, 120);
+        assert!(rows.iter().any(|r| r.contains("Played by")), "{rows:#?}");
+    }
+
+    #[test]
+    fn gs_says_why_telegram_tells_nothing_for_the_kind_of_chat_its_in() {
+        let mut app = test_app("seen-untold");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("small groups"), "{said}");
+        assert!(!said.contains("week"), "Telegram's to change: {said}");
+
+        let chat = app.chats.add_local(chat_id, "Chardy", None);
+        (chat.is_private, chat.peer) = (true, Some(Peer::User(2)));
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        assert_eq!(app.status.take().as_deref(), Some("Not read yet"), "no ✓✓");
+        app.chats.set_read_outbox(chat_id, id);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Ok(Seen::Untold)));
+        let said = app.status.take().unwrap_or_default();
+        assert!(
+            said.starts_with("Read") && said.contains("doesn't say when"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn gs_says_a_refusal_only_while_its_answer_is_awaited() {
+        let mut app = test_app("seen-refused");
+        your_message_in(&mut app, true);
+        let why = "Too Many Requests: retry after 9";
+        press_g_s(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.on_tg(told(&app, Err(why.into())));
+        assert_eq!(app.status, None, "the popup was closed");
+        press_g_s(&mut app);
+        app.on_tg(told(&app, Err(why.into())));
+        assert!(app.seen.is_none(), "nobody to list");
+        assert_eq!(app.status.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn gs_says_why_saved_messages_and_channels_have_nobody_to_list() {
+        // Whoever sent it: one forwarded there, another admin's post.
+        let theirs = |app: &mut App, id| {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().outgoing = false;
+        };
+        let mut app = test_app("seen-saved");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        app.chats.set_my_id(chat_id);
+        theirs(&mut app, id);
+        press_g_s(&mut app);
+        assert!(app.seen.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Saved Messages"), "{said}");
+
+        let mut app = test_app("seen-channel");
+        let (chat_id, id) = your_message_in(&mut app, true);
+        app.chats.add_local(chat_id, "News", None).is_channel = true;
+        theirs(&mut app, id);
+        press_g_s(&mut app);
+        assert!(app.seen.is_none());
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("channel"), "{said}");
+    }
+
+    #[test]
+    fn logging_out_forgets_the_read_time_asked_for() {
+        let mut app = test_app("seen-logout");
+        your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        assert!(app.asking_read.is_some());
+        app.forget_session();
+        assert_eq!(app.asking_read, None);
+    }
+
+    #[test]
+    fn a_read_time_is_said_only_while_the_cursor_is_on_its_message_with_the_keys() {
+        let mut app = test_app("seen-cursor-moved");
+        let (_, id) = your_message_in(&mut app, false);
+        let read = |app: &App| told(app, Ok(Seen::Read(1_700_000_000)));
+        let said = |app: &App| app.status.clone().unwrap_or_default();
+        press_g_s(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let other = *open.messages.keys().find(|&&k| k != id).unwrap();
+        open.selected = Some(other);
+        app.on_tg(read(&app));
+        assert!(!said(&app).starts_with("Read"), "{}", said(&app));
+
+        app.open.as_mut().unwrap().selected = Some(id);
+        press_g_s(&mut app);
+        app.focus = Focus::Chats;
+        app.on_tg(read(&app));
+        assert!(
+            !said(&app).starts_with("Read"),
+            "keys elsewhere: {}",
+            said(&app)
+        );
+
+        // A message of another chat, with the same id, isn't it.
+        app.focus = Focus::Messages;
+        press_g_s(&mut app);
+        app.open.as_mut().unwrap().chat_id += 1;
+        app.on_tg(read(&app));
+        assert!(
+            !said(&app).starts_with("Read"),
+            "another chat: {}",
+            said(&app)
+        );
+        app.open.as_mut().unwrap().chat_id -= 1;
+
+        app.focus = Focus::Messages;
+        press_g_s(&mut app);
+        app.on_tg(read(&app));
+        assert!(said(&app).starts_with("Read: "), "{}", said(&app));
+    }
+
+    #[test]
+    fn gs_keeps_the_cursor_on_its_message_while_new_ones_come() {
+        let mut app = test_app("seen-following");
+        let (_, id) = your_message_in(&mut app, false);
+        let open = app.open.as_mut().unwrap();
+        let mut later = open.messages.split_off(&(id + 1));
+        open.selected = None;
+        press_g_s(&mut app);
+        // Someone writes meanwhile.
+        let (_, arrived) = later.pop_first().expect("a message after it");
+        app.open.as_mut().unwrap().messages.insert(id + 1, arrived);
+        app.on_tg(told(&app, Ok(Seen::Read(1_700_000_000))));
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.starts_with("Read: "), "{said}");
+    }
+
+    #[test]
+    fn a_late_answer_to_an_earlier_gs_doesnt_fill_the_popup_opened_since() {
+        use crate::seen::Viewer;
+        let mut app = test_app("seen-reopened");
+        your_message_in(&mut app, true);
+        let by = |n: i64| {
+            let date = 1_700_000_000;
+            Ok(Seen::By(
+                (1..=n).map(|user_id| Viewer { user_id, date }).collect(),
+            ))
+        };
+        press_g_s(&mut app);
+        let first = told(&app, by(2));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press_g_s(&mut app);
+        app.on_tg(told(&app, by(3)));
+        app.on_tg(first);
+        let listed = app
+            .seen
+            .as_ref()
+            .and_then(|s| s.viewers.as_ref())
+            .map(Vec::len);
+        assert_eq!(listed, Some(3));
+    }
+
+    #[test]
+    fn gs_again_while_its_answer_is_on_its_way_asks_nothing_more() {
+        let mut app = test_app("seen-again");
+        your_message_in(&mut app, false);
+        press_g_s(&mut app);
+        let asked = app.seen_asked;
+        press_g_s(&mut app);
+        assert_eq!(app.seen_asked, asked, "asked once");
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("Asking Telegram…"), "{status}");
+    }
+
+    #[test]
+    fn the_status_bar_says_asking_only_while_the_answer_would_be_said() {
+        let mut app = test_app("seen-asking");
+        let (chat_id, id) = your_message_in(&mut app, false);
+        let asking = |app: &mut App| {
+            let status = screen_rows(app, 250).pop().unwrap();
+            status.contains("Asking Telegram…")
+        };
+        press_g_s(&mut app);
+        assert!(asking(&mut app));
+        let open = app.open.as_mut().unwrap();
+        let other = *open.messages.keys().find(|&&k| k != id).unwrap();
+        open.selected = Some(other);
+        assert!(!asking(&mut app), "moved off it");
+        app.open.as_mut().unwrap().selected = Some(id);
+        assert!(asking(&mut app), "back on it");
+        app.on_tg(deleted(chat_id, vec![id]));
+        assert!(!asking(&mut app), "deleted");
+    }
+
+    #[test]
+    fn the_message_panes_hints_name_gs() {
+        let mut app = test_app("seen-hint");
+        app.focus = Focus::Messages;
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("gs who saw it"), "{status}");
     }
 
     #[test]

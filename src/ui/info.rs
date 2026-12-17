@@ -145,19 +145,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, info: &ChatInfo, names: &Names
     }
 
     let channel = chats.get(info.chat_id).is_some_and(|c| c.is_channel);
-    let word = if channel {
-        lang::t("Subscribers")
-    } else {
-        lang::t("Members")
-    };
     let total = info
         .about
         .as_ref()
         .map_or(0, |a| a.member_count)
         .max(info.members.len() as i32);
-    let header = match total {
-        0 => word.to_string(),
-        n => format!("{word} ({})", thousands(n)),
+    let count = thousands(total);
+    let header = match (channel, total) {
+        (true, 0) => lang::t("Subscribers").to_string(),
+        (false, 0) => lang::t("Members").to_string(),
+        (true, _) => lang::f("Subscribers ({count})", &[("count", &count)]),
+        (false, _) => lang::f("Members ({count})", &[("count", &count)]),
     };
     frame.render_widget(Line::from(header).bold(), margin(section_area));
     if let Some(Roster::Hidden(why)) = roster {
@@ -261,24 +259,41 @@ fn member_spans(
     now: i64,
     colors: &Colors,
 ) -> Vec<Span<'static>> {
-    let chats = names.chats;
-    let name = names.get(member.who);
-    // You in your own color, with "(me)" apart: a name is anyone's to
-    // pick, "Sam (me)" too.
-    let me = matches!(member.who, Sender::User(id) if chats.my_id() == Some(id));
-    let (badge, seen) = match member.who {
-        Sender::User(id) => (chats.user_badge(id), chats.user_seen(id)),
-        Sender::Chat(id) => (chats.badge(id), None),
+    let seen = match member.who {
+        Sender::User(id) => names.chats.user_seen(id).map(|s| seen_label(s, now)),
+        Sender::Chat(_) => None,
     };
-    let mine = if me { lang::t(" (me)") } else { "" };
     let role = match (member.role, member.title.is_empty()) {
         (Role::Member, _) => String::new(),
         (_, false) => truncate(&member.title, MAX_TITLE),
         (Role::Owner, true) => lang::t("owner").into(),
         (Role::Admin, true) => lang::t("admin").into(),
     };
-    let (seen, online) = seen.map_or((String::new(), false), |s| {
-        let (label, online) = seen_label(s, now);
+    person_spans(member.who, seen, role, names, width, colors)
+}
+
+/// Someone's row in a popup: their name and Telegram's verdict on them,
+/// when they were last seen (and whether that's now), if given, and
+/// `role` on the right.
+pub(super) fn person_spans(
+    who: Sender,
+    seen: Option<(String, bool)>,
+    role: String,
+    names: &Names,
+    width: usize,
+    colors: &Colors,
+) -> Vec<Span<'static>> {
+    let chats = names.chats;
+    let name = names.get(who);
+    // You in your own color, with "(me)" apart: a name is anyone's to
+    // pick, "Sam (me)" too.
+    let me = matches!(who, Sender::User(id) if chats.my_id() == Some(id));
+    let badge = match who {
+        Sender::User(id) => chats.user_badge(id),
+        Sender::Chat(id) => chats.badge(id),
+    };
+    let mine = if me { lang::t(" (me)") } else { "" };
+    let (seen, online) = seen.map_or((String::new(), false), |(label, online)| {
         (format!(" · {label}"), online)
     });
     let badge_w = badge.map_or(0, |b| b.mark().width());

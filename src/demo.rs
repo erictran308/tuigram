@@ -703,6 +703,7 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         service: None,
         mention: false,
         unplayed: false,
+        voice_or_video_note: false,
         image_file: None,
     }
 }
