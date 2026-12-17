@@ -1150,6 +1150,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Đánh dấu một cài đặt, hoặc dùng âm thanh hay giao diện (cả Enter); lưu ngay"
         }
+        "Find a shortcut or setting by typing a word, like reply or theme. The arrow keys (or Ctrl-n / Ctrl-p) move, Ctrl-u clears the search, Esc stops searching" => {
+            "Tìm phím tắt hoặc cài đặt bằng cách gõ một từ, ví dụ trả lời hoặc giao diện. Phím mũi tên (hoặc Ctrl-n / Ctrl-p) để di chuyển, Ctrl-u xóa ô tìm, Esc để thôi tìm"
+        }
         "Switch tabs in this popup" => "Chuyển tab trong cửa sổ này",
         "Go ahead or not, when tuigram asks first" => "Đồng ý hay không, khi tuigram hỏi trước",
         // ui/info.rs
@@ -1310,14 +1313,30 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " No emoji by that name" => " Không có emoji nào tên như vậy",
         " Shortcuts " => " Phím tắt ",
         " Settings " => " Cài đặt ",
-        " `j/k` scroll · `Tab` settings · `Esc` close " => {
-            " `j/k` cuộn · `Tab` cài đặt · `Esc` đóng "
+        " `/` search · `Tab` settings · `Esc` close " => " `/` tìm · `Tab` cài đặt · `Esc` đóng ",
+        " `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` use · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` dùng · `Tab` phím tắt · `Esc` đóng "
+        " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
+            " `/` tìm · `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
         }
-        " `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
-            " `Enter` hoặc `Space` thay đổi · `Tab` phím tắt · `Esc` đóng "
+        " `Tab` search the settings · `Esc` stop searching " => {
+            " `Tab` tìm trong cài đặt · `Esc` thôi tìm "
+        }
+        " `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " `Enter` use · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` dùng · `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " `Enter` change · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` thay đổi · `Tab` tìm trong phím tắt · `Esc` thôi tìm "
+        }
+        " No shortcuts found. Press `Tab` to look in the settings" => {
+            " Không tìm thấy phím tắt nào. Nhấn `Tab` để tìm trong cài đặt"
+        }
+        " No settings found. Press `Tab` to look in the shortcuts" => {
+            " Không tìm thấy cài đặt nào. Nhấn `Tab` để tìm trong phím tắt"
         }
         " Notifications" => " Thông báo",
         "New messages, while tuigram is in the background" => {
@@ -1478,11 +1497,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Đang ghi {length} · `V` dừng · `Esc` hủy"
         }
-        "  `j/k` scroll · `Tab` settings · `Esc` close" => {
-            "  `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching" => {
+            "  gõ một từ, ví dụ trả lời hoặc giao diện · `mũi tên` cuộn · `Tab` tìm trong cài đặt · `Esc` thôi tìm"
         }
-        "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
-            "  `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
+        "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching" => {
+            "  gõ một từ, ví dụ trả lời hoặc giao diện · `mũi tên` di chuyển · `Tab` tìm trong phím tắt · `Esc` thôi tìm"
+        }
+        "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
+            "  `/` tìm · `j/k` cuộn · `Tab` cài đặt · `Esc` đóng"
+        }
+        "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close" => {
+            "  `/` tìm · `j/k` di chuyển · `Enter` hoặc `Space` thay đổi, lưu ngay · `Tab` phím tắt · `Esc` đóng"
         }
         "  `j/k` choose · `Enter` delete · `Esc` cancel" => {
             "  `j/k` chọn · `Enter` xóa · `Esc` hủy"

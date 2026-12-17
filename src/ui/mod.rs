@@ -1411,11 +1411,7 @@ fn draw_react(
     }
     let text_width = (inner.width as usize).saturating_sub(4);
     let top_line = match &menu.query {
-        Some(query) => Line::from(vec![
-            Span::from(" / ").fg(colors.search).bold(),
-            Span::from(truncate(query, text_width)),
-            Span::from(" ").reversed(),
-        ]),
+        Some(query) => search_line(query, usize::from(inner.width), colors),
         None => Line::from(vec![
             Span::from(" ▎ ").fg(colors.accent),
             Span::from(truncate(&menu.snippet, text_width)),
@@ -1503,6 +1499,143 @@ fn draw_react(
     }
 }
 
+/// Every setting's heading and label, in the language set, by its row (as
+/// [`SettingsMenu`] numbers them): for drawing them, and for `/` to search.
+pub fn setting_labels(sounds: &Sounds, themes: &Themes) -> Vec<(&'static str, String)> {
+    let chats = lang::t(" Chat list");
+    let messages = lang::t(" Messages");
+    let look = lang::t(" Look");
+    let composer = lang::t(" Composer");
+    let sound = lang::t(" Sound for new messages");
+    // Each language by its own name, so it's found whichever is set.
+    let languages = lang::Lang::ALL.map(|l| (lang::t(" Language"), l.name()));
+    let settings = [
+        (
+            lang::t(" Notifications"),
+            lang::t("New messages, while tuigram is in the background"),
+        ),
+        (
+            lang::t(" Notifications"),
+            lang::t("What they show: the message, only its chat, or nothing"),
+        ),
+        (chats, lang::t("A gap between chats")),
+        (chats, lang::t("Unread chats first")),
+        (chats, lang::t("On the right side of the window")),
+        (
+            messages,
+            lang::t("A gap between messages in a row from one person"),
+        ),
+        (messages, lang::t("Video messages play on Space")),
+        (
+            look,
+            lang::t("Round corners (turn off if they look broken)"),
+        ),
+        (look, lang::t("Round pills (needs a Nerd Font)")),
+        (
+            look,
+            lang::t("Animations (lights on focus, popups, toasts, new messages)"),
+        ),
+        (
+            composer,
+            lang::t("Back to Normal mode after sending a message"),
+        ),
+        (composer, lang::t("Wrap long lines onto the next row")),
+        (
+            lang::t(" Secret chats"),
+            lang::t("Take the ones others start here, not on your phone"),
+        ),
+        (sound, lang::t("Also while tuigram's window is focused")),
+        (sound, lang::t("None")),
+    ];
+    let sounds = sounds.list.iter().map(|s| (sound, s.label.clone()));
+    let themes = themes.list.iter();
+    let themes = themes.map(|t| (lang::t(" Theme"), t.label.clone()));
+    let fixed = languages.into_iter().chain(settings);
+    let fixed = fixed.map(|(heading, label)| (heading, label.to_string()));
+    fixed.chain(sounds).chain(themes).collect()
+}
+
+/// The settings tab being laid out: the rows listed, each under its heading,
+/// wrapped under its own label rather than run past the popup's edge.
+struct SettingRows<'a> {
+    labels: Vec<(&'static str, String)>,
+    /// The rows to show; adding another does nothing.
+    listed: Vec<usize>,
+    selected: usize,
+    room: usize,
+    colors: &'a Colors,
+    /// The last heading put in.
+    heading: Option<&'static str>,
+    lines: Vec<Line<'static>>,
+    /// The first and last line of the row under the cursor.
+    cursor: (usize, usize),
+    /// The lines each setting's row takes, for the mouse.
+    owners: Vec<(std::ops::Range<usize>, usize)>,
+}
+
+impl SettingRows<'_> {
+    /// Puts in setting `i`'s heading, unless it's there already.
+    fn head(&mut self, i: usize) {
+        let heading = self.labels[i].0;
+        if self.heading == Some(heading) {
+            return;
+        }
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        let line = Line::from(heading).fg(self.colors.muted).bold();
+        self.lines.push(line);
+        self.heading = Some(heading);
+    }
+
+    /// Puts in setting `i`, marked `mark`; returns the lines it takes.
+    fn add(&mut self, i: usize, mark: &'static str) -> std::ops::Range<usize> {
+        if !self.listed.contains(&i) {
+            return 0..0;
+        }
+        self.head(i);
+        let start = self.lines.len();
+        let selected = i == self.selected;
+        let width = self.room.saturating_sub(mark.width()).max(1);
+        let pieces = messages::wrap(&self.labels[i].1, width);
+        for (n, (piece, _)) in pieces.into_iter().enumerate() {
+            let bar = match selected {
+                true => Span::from("▌").fg(self.colors.accent),
+                false => Span::from(" "),
+            };
+            let lead = match n {
+                0 => mark.to_string(),
+                _ => " ".repeat(mark.width()),
+            };
+            let lead = Span::from(lead).fg(self.colors.accent);
+            let line = Line::from(vec![bar, lead, Span::from(piece)]);
+            self.lines.push(match selected {
+                true => line.style(Style::new().bg(self.colors.selection)),
+                false => line,
+            });
+        }
+        let drawn = start..self.lines.len();
+        if selected {
+            self.cursor = (start, drawn.end - 1);
+        }
+        self.owners.push((drawn.clone(), i));
+        drawn
+    }
+
+    /// Whether any of `rows` is listed, for the notes about them.
+    fn lists_any(&self, mut rows: std::ops::Range<usize>) -> bool {
+        rows.any(|i| self.listed.contains(&i))
+    }
+
+    /// Puts in a muted line of its own, wrapped the same way.
+    fn note(&mut self, text: &str) {
+        for (piece, _) in messages::wrap(text.trim_start(), self.room.max(1)) {
+            let line = Line::from(format!(" {piece}")).fg(self.colors.muted);
+            self.lines.push(line);
+        }
+    }
+}
+
 /// The `?` popup, centered on the screen: a tab with every shortcut, and one
 /// with the settings.
 fn draw_settings(
@@ -1515,9 +1648,12 @@ fn draw_settings(
     colors: &Colors,
 ) {
     let area = frame.area();
-    // Both tabs get the same size, so the tabs don't move when switching.
+    // Both tabs get the same size, so the tabs don't move when switching,
+    // and a row more for the search, which would hide the last.
+    let searching = menu.query.is_some();
     let width = (help::width() as u16 + 2).min(area.width.saturating_sub(2));
-    let height = (help::height() as u16 + 2).min(area.height.saturating_sub(2));
+    let height = help::height() as u16 + 2 + u16::from(searching);
+    let height = height.min(area.height.saturating_sub(2));
     let popup = center(area, width, height);
     let tab = |label: &'static str, active: bool| {
         if active {
@@ -1547,19 +1683,47 @@ fn draw_settings(
     tabs.extend(settings_tab);
     tabs.push(Span::from(" "));
     let tabs = Line::from(tabs);
+    let labels = setting_labels(sounds, themes);
+    let listed = menu.listed(&labels);
+    // While searching, Space is typed, and Enter does nothing with none found.
+    let on_sounds = menu.selected >= SettingsMenu::SOUNDS;
     let keys = match menu.tab {
-        HelpTab::Shortcuts => lang::t(" `j/k` scroll · `Tab` settings · `Esc` close "),
-        HelpTab::Settings if menu.selected >= SettingsMenu::SOUNDS => {
-            lang::t(" `Enter` or `Space` use · `Tab` shortcuts · `Esc` close ")
+        HelpTab::Shortcuts if searching => {
+            lang::t(" `Tab` search the settings · `Esc` stop searching ")
         }
-        HelpTab::Settings => lang::t(" `Enter` or `Space` change · `Tab` shortcuts · `Esc` close "),
+        HelpTab::Settings if searching && listed.is_empty() => {
+            lang::t(" `Tab` search the shortcuts · `Esc` stop searching ")
+        }
+        HelpTab::Settings if searching && on_sounds => {
+            lang::t(" `Enter` use · `Tab` search the shortcuts · `Esc` stop searching ")
+        }
+        HelpTab::Settings if searching => {
+            lang::t(" `Enter` change · `Tab` search the shortcuts · `Esc` stop searching ")
+        }
+        HelpTab::Shortcuts => lang::t(" `/` search · `Tab` settings · `Esc` close "),
+        HelpTab::Settings if on_sounds => {
+            lang::t(" `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close ")
+        }
+        HelpTab::Settings => {
+            lang::t(" `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close ")
+        }
     };
     let block = popup_block(tabs, keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
+    let [search_row, inner] = Layout::vertical([
+        Constraint::Length(u16::from(searching)),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+    if let Some(query) = &menu.query {
+        let width = usize::from(search_row.width);
+        frame.render_widget(search_line(query, width, colors), search_row);
+    }
     if menu.tab == HelpTab::Shortcuts {
-        help::draw(frame, inner, &mut menu.scroll, colors);
+        let query = menu.query.as_deref().unwrap_or_default();
+        help::draw(frame, inner, &mut menu.scroll, query, colors);
         menu.drawn = crate::mouse::Popup {
             area: popup,
             tabs: tab_columns,
@@ -1569,225 +1733,102 @@ fn draw_settings(
         return;
     }
 
-    let row = |i: usize, mark: String, label: Span<'static>| {
-        let selected = i == menu.selected;
-        let bar = if selected {
-            Span::from("▌").fg(colors.accent)
-        } else {
-            Span::from(" ")
-        };
-        let line = Line::from(vec![bar, Span::from(mark).fg(colors.accent), label]);
-        if selected {
-            line.style(Style::new().bg(colors.selection))
-        } else {
-            line
-        }
-    };
-    let heading = |text: &'static str| Line::from(text).fg(colors.muted).bold();
     let check = |on: bool| if on { " [✓] " } else { " [ ] " };
+    let dot = |on: bool| if on { " ● " } else { " ○ " };
     let first_theme = SettingsMenu::themes(sounds);
     let last_row = first_theme + themes.list.len() - 1;
-    // Rows wrap rather than run past the popup's edge, each under its own
-    // label: the bar and the scrollbar take a column each.
-    let room = usize::from(inner.width).saturating_sub(2);
-    // The line the cursor is on, and the last one to show with it.
-    let mut lines = Vec::new();
-    let (mut cursor, mut cursor_end) = (0, 0);
-    // The lines each setting's row takes, for the mouse.
-    let mut owners: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-    let mut add = |lines: &mut Vec<Line<'static>>, i: usize, mark: &'static str, label: &str| {
-        let start = lines.len();
-        let width = room.saturating_sub(mark.width()).max(1);
-        for (n, (piece, _)) in messages::wrap(label, width).into_iter().enumerate() {
-            let lead = match n {
-                0 => mark.to_string(),
-                _ => " ".repeat(mark.width()),
-            };
-            lines.push(row(i, lead, Span::from(piece)));
-        }
-        if i == menu.selected {
-            (cursor, cursor_end) = (start, lines.len() - 1);
-        }
-        owners.push((start..lines.len(), i));
-        start..lines.len()
+    let mut rows = SettingRows {
+        listed,
+        labels,
+        selected: menu.selected,
+        // The bar and the scrollbar take a column each.
+        room: usize::from(inner.width).saturating_sub(2),
+        colors,
+        heading: None,
+        lines: Vec::new(),
+        cursor: (0, 0),
+        owners: Vec::new(),
     };
-    // A muted line of its own, wrapped the same way.
-    let note = |lines: &mut Vec<Line<'static>>, text: &str| {
-        for (piece, _) in messages::wrap(text.trim_start(), room.max(1)) {
-            lines.push(Line::from(format!(" {piece}")).fg(colors.muted));
-        }
-    };
-    // Each language by its own name, so it's found whichever is set.
-    let dot = |on: bool| if on { " ● " } else { " ○ " };
-    lines.push(heading(lang::t(" Language")));
-    for (i, language) in lang::Lang::ALL.into_iter().enumerate() {
-        let mark = dot(settings.lang() == language);
-        add(
-            &mut lines,
-            SettingsMenu::LANGUAGE + i,
-            mark,
-            language.name(),
-        );
+    if rows.listed.is_empty() {
+        let none = lang::t(" No settings found. Press `Tab` to look in the shortcuts");
+        let muted = Style::new().fg(colors.muted);
+        rows.lines.push(Line::from(hint_spans(none, muted, colors)));
     }
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Notifications")));
-    add(
-        &mut lines,
-        SettingsMenu::NOTIFICATIONS,
-        check(settings.notifications != Notifications::Off),
-        lang::t("New messages, while tuigram is in the background"),
-    );
+    for (i, language) in lang::Lang::ALL.into_iter().enumerate() {
+        rows.add(SettingsMenu::LANGUAGE + i, dot(settings.lang() == language));
+    }
+    let on = check(settings.notifications != Notifications::Off);
+    rows.add(SettingsMenu::NOTIFICATIONS, on);
     let shows = match settings.notification_text {
         NotificationText::All => lang::t(" [all] "),
         NotificationText::Chat => lang::t(" [chat] "),
         NotificationText::Nothing => lang::t(" [none] "),
     };
-    add(
-        &mut lines,
-        SettingsMenu::NOTIFY_TEXT,
-        shows,
-        lang::t("What they show: the message, only its chat, or nothing"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Chat list")));
-    add(
-        &mut lines,
-        SettingsMenu::CHAT_GAPS,
-        check(settings.chat_gaps),
-        lang::t("A gap between chats"),
-    );
-    add(
-        &mut lines,
-        SettingsMenu::UNREAD_FIRST,
-        check(settings.unread_first),
-        lang::t("Unread chats first"),
-    );
-    add(
-        &mut lines,
-        SettingsMenu::LIST_RIGHT,
-        check(settings.chat_list_side == Side::Right),
-        lang::t("On the right side of the window"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Messages")));
-    add(
-        &mut lines,
-        SettingsMenu::BLOCK_GAPS,
-        check(settings.block_gaps),
-        lang::t("A gap between messages in a row from one person"),
-    );
+    rows.add(SettingsMenu::NOTIFY_TEXT, shows);
+    rows.add(SettingsMenu::CHAT_GAPS, check(settings.chat_gaps));
+    rows.add(SettingsMenu::UNREAD_FIRST, check(settings.unread_first));
+    let right = check(settings.chat_list_side == Side::Right);
+    rows.add(SettingsMenu::LIST_RIGHT, right);
+    rows.add(SettingsMenu::BLOCK_GAPS, check(settings.block_gaps));
     let size = match settings.video_note_size {
         VideoNoteSize::Small => lang::t(" [small] "),
         VideoNoteSize::Medium => lang::t(" [medium] "),
         VideoNoteSize::Large => lang::t(" [large] "),
     };
-    add(
-        &mut lines,
-        SettingsMenu::VIDEO_SIZE,
-        size,
-        lang::t("Video messages play on Space"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Look")));
-    add(
-        &mut lines,
-        SettingsMenu::CORNERS,
-        check(colors.rounded),
-        lang::t("Round corners (turn off if they look broken)"),
-    );
-    add(
-        &mut lines,
-        SettingsMenu::PILLS,
-        check(colors.pills),
-        lang::t("Round pills (needs a Nerd Font)"),
-    );
-    add(
-        &mut lines,
-        SettingsMenu::ANIMATIONS,
-        check(settings.animations),
-        lang::t("Animations (lights on focus, popups, toasts, new messages)"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Composer")));
-    add(
-        &mut lines,
-        SettingsMenu::AFTER_SEND,
-        check(settings.normal_after_send),
-        lang::t("Back to Normal mode after sending a message"),
-    );
-    add(
-        &mut lines,
-        SettingsMenu::WRAP_COMPOSER,
-        check(settings.wrap_composer),
-        lang::t("Wrap long lines onto the next row"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Secret chats")));
-    add(
-        &mut lines,
-        SettingsMenu::SECRET_CHATS,
-        check(settings.accept_secret_chats),
-        lang::t("Take the ones others start here, not on your phone"),
-    );
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Sound for new messages")));
-    if over_ssh {
-        note(
-            &mut lines,
-            lang::t(" Not played over SSH: it would play on the other computer"),
-        );
+    rows.add(SettingsMenu::VIDEO_SIZE, size);
+    rows.add(SettingsMenu::CORNERS, check(colors.rounded));
+    rows.add(SettingsMenu::PILLS, check(colors.pills));
+    rows.add(SettingsMenu::ANIMATIONS, check(settings.animations));
+    rows.add(SettingsMenu::AFTER_SEND, check(settings.normal_after_send));
+    rows.add(SettingsMenu::WRAP_COMPOSER, check(settings.wrap_composer));
+    let takes = check(settings.accept_secret_chats);
+    rows.add(SettingsMenu::SECRET_CHATS, takes);
+    let sound_rows = SettingsMenu::SOUND_FOCUSED..first_theme;
+    if over_ssh && rows.lists_any(sound_rows.clone()) {
+        rows.head(SettingsMenu::SOUND_FOCUSED);
+        rows.note(lang::t(
+            " Not played over SSH: it would play on the other computer",
+        ));
     }
-    add(
-        &mut lines,
-        SettingsMenu::SOUND_FOCUSED,
-        check(settings.sound_when_focused),
-        lang::t("Also while tuigram's window is focused"),
-    );
+    let focused = check(settings.sound_when_focused);
+    rows.add(SettingsMenu::SOUND_FOCUSED, focused);
     // The dot marks the sound in use.
     let picked = settings.notification_sound.as_deref();
-    add(
-        &mut lines,
-        SettingsMenu::SOUNDS,
-        dot(picked.is_none()),
-        lang::t("None"),
-    );
+    rows.add(SettingsMenu::SOUNDS, dot(picked.is_none()));
     for (i, sound) in sounds.list.iter().enumerate() {
         let mark = dot(picked == Some(sound.id.as_str()));
-        add(&mut lines, SettingsMenu::SOUNDS + 1 + i, mark, &sound.label);
+        rows.add(SettingsMenu::SOUNDS + 1 + i, mark);
     }
-    if let Some(dir) = &sounds.dir {
-        lines.push(Line::default());
-        note(
-            &mut lines,
-            lang::t(" Your own sounds, WAV or Ogg Opus, go in"),
-        );
-        note(&mut lines, &short_path(dir));
+    if let Some(dir) = sounds.dir.as_ref().filter(|_| rows.lists_any(sound_rows)) {
+        rows.lines.push(Line::default());
+        rows.note(lang::t(" Your own sounds, WAV or Ogg Opus, go in"));
+        rows.note(&short_path(dir));
     }
-    let sounds_end = lines.len() - 1;
-    lines.push(Line::default());
-    lines.push(heading(lang::t(" Theme")));
+    let sounds_end = rows.lines.len().saturating_sub(1);
     for (i, theme) in themes.list.iter().enumerate() {
         // The dot marks the theme in use.
-        let mark = if theme.id == settings.theme {
-            " ● "
-        } else {
-            " ○ "
-        };
-        let drawn = add(&mut lines, first_theme + i, mark, &theme.label);
+        let drawn = rows.add(first_theme + i, dot(theme.id == settings.theme));
         // One that can't be used is dimmed; picking it says why.
         if theme.colors.is_err() {
-            for line in &mut lines[drawn] {
+            for line in &mut rows.lines[drawn] {
                 if let Some(label) = line.spans.last_mut() {
                     label.style = label.style.fg(colors.muted);
                 }
             }
         }
     }
-    if let Some(dir) = &themes.dir {
-        lines.push(Line::default());
-        note(&mut lines, lang::t(" Your own themes go in"));
-        note(&mut lines, &short_path(dir));
+    let theme_rows = first_theme..last_row + 1;
+    if let Some(dir) = themes.dir.as_ref().filter(|_| rows.lists_any(theme_rows)) {
+        rows.lines.push(Line::default());
+        rows.note(lang::t(" Your own themes go in"));
+        rows.note(&short_path(dir));
     }
+    let SettingRows {
+        lines,
+        owners,
+        cursor: (cursor, mut cursor_end),
+        ..
+    } = rows;
     // On the last sound or theme, the lines after it show too.
     if menu.selected == first_theme - 1 {
         cursor_end = sounds_end;
@@ -3280,14 +3321,31 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             },
         ),
         _ if confirming.is_some() => (normal, confirming.as_deref().unwrap_or_default()),
+        _ if app.searching_settings()
+            && app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) =>
+        {
+            (
+                normal,
+                lang::t(
+                    "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching",
+                ),
+            )
+        }
+        // What Enter does there, the popup's border says.
+        _ if app.searching_settings() => (
+            normal,
+            lang::t(
+                "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching",
+            ),
+        ),
         _ if app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) => (
             normal,
-            lang::t("  `j/k` scroll · `Tab` settings · `Esc` close"),
+            lang::t("  `/` search · `j/k` scroll · `Tab` settings · `Esc` close"),
         ),
         _ if app.settings_menu.is_some() => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close",
+                "  `/` search · `j/k` move · `Enter` or `Space` change, saved at once · `Tab` shortcuts · `Esc` close",
             ),
         ),
         _ if app.delete_menu.is_some() => (
@@ -3618,6 +3676,16 @@ pub(crate) fn badge_span(badge: Badge, colors: &Colors) -> Span<'static> {
         Badge::Scam | Badge::Fake => Span::from(badge.mark()).fg(colors.error).bold(),
         Badge::Official => Span::from(badge.mark()).fg(colors.accent),
     }
+}
+
+/// What's typed after a `/`, ending in a cursor: cut from the start when it's
+/// too long, so the letters typed last stay in sight.
+fn search_line(query: &str, width: usize, colors: &Colors) -> Line<'static> {
+    Line::from(vec![
+        Span::from(" / ").fg(colors.search).bold(),
+        Span::from(truncate_start(query, width.saturating_sub(4))),
+        Span::from(" ").reversed(),
+    ])
 }
 
 /// Like [`truncate`], but keeps the end and cuts the start.
@@ -5337,6 +5405,111 @@ mod tests {
         let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
         assert_eq!(at("Catppuccin Latte"), at("Theme") + 1);
         assert!(!has(&rows, "Notifications"));
+    }
+
+    #[test]
+    fn every_settings_label_is_in_its_rows_place() {
+        let (sounds, themes) = (Sounds::built_in(), Themes::built_in());
+        let labels = setting_labels(&sounds, &themes);
+        for (row, label) in [
+            (SettingsMenu::LANGUAGE, "English"),
+            (SettingsMenu::NOTIFICATIONS, "New messages, while"),
+            (SettingsMenu::NOTIFY_TEXT, "What they show"),
+            (SettingsMenu::CHAT_GAPS, "A gap between chats"),
+            (SettingsMenu::UNREAD_FIRST, "Unread chats first"),
+            (SettingsMenu::LIST_RIGHT, "On the right side"),
+            (SettingsMenu::BLOCK_GAPS, "A gap between messages"),
+            (SettingsMenu::VIDEO_SIZE, "Video messages"),
+            (SettingsMenu::CORNERS, "Round corners"),
+            (SettingsMenu::PILLS, "Round pills"),
+            (SettingsMenu::ANIMATIONS, "Animations"),
+            (SettingsMenu::AFTER_SEND, "Back to Normal mode"),
+            (SettingsMenu::WRAP_COMPOSER, "Wrap long lines"),
+            (SettingsMenu::SECRET_CHATS, "Take the ones others start"),
+            (SettingsMenu::SOUND_FOCUSED, "Also while tuigram's"),
+            (SettingsMenu::SOUNDS, "None"),
+            (SettingsMenu::SOUNDS + 1, &sounds.list[0].label),
+            (SettingsMenu::themes(&sounds), &themes.list[0].label),
+        ] {
+            assert!(labels[row].1.starts_with(label), "{row}: {}", labels[row].1);
+        }
+        let rows = SettingsMenu::themes(&sounds) + themes.list.len();
+        assert_eq!(labels.len(), rows);
+    }
+
+    #[test]
+    fn the_help_popup_grows_by_its_search_row_where_the_window_has_room() {
+        let settings = Settings::default();
+        let mut menu = SettingsMenu {
+            query: Some(String::new()),
+            ..SettingsMenu::new(HelpTab::Shortcuts, &settings)
+        };
+        let tall = help::height() as u16 + 10;
+        let mut terminal = Terminal::new(TestBackend::new(250, tall)).unwrap();
+        terminal
+            .draw(|f| {
+                let (themes, sounds) = (Themes::built_in(), Sounds::built_in());
+                let colors = Colors::default();
+                draw_settings(f, &mut menu, &settings, &themes, &sounds, false, &colors)
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let last = "Go ahead or not, when tuigram asks first";
+        assert!(rows.iter().any(|r| r.contains(last)), "{rows:#?}");
+    }
+
+    #[test]
+    fn every_setting_is_drawn_once_in_its_rows_order() {
+        let (sounds, themes) = (Sounds::built_in(), Themes::built_in());
+        let settings = Settings::default();
+        let mut menu = SettingsMenu::new(HelpTab::Settings, &settings);
+        let mut terminal = Terminal::new(TestBackend::new(100, 300)).unwrap();
+        terminal
+            .draw(|f| {
+                let colors = Colors::default();
+                draw_settings(f, &mut menu, &settings, &themes, &sounds, false, &colors)
+            })
+            .unwrap();
+        let mut drawn: Vec<usize> = menu.drawn.rows.iter().flatten().copied().collect();
+        drawn.dedup();
+        let rows = setting_labels(&sounds, &themes).len();
+        assert_eq!(drawn, (0..rows).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_settings_search_keeps_the_hints_and_notes_of_what_it_lists() {
+        let sounds = Sounds::built_in();
+        let mut themes = Themes::built_in();
+        themes.dir = Some(std::path::PathBuf::from("/nowhere/themes"));
+        let draw = |query: &str, selected: usize| {
+            let settings = Settings::default();
+            let mut menu = SettingsMenu {
+                selected,
+                query: Some(query.into()),
+                ..SettingsMenu::new(HelpTab::Settings, &settings)
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+            terminal
+                .draw(|f| {
+                    let colors = Colors::default();
+                    draw_settings(f, &mut menu, &settings, &themes, &sounds, true, &colors)
+                })
+                .unwrap();
+            buffer_rows(terminal.backend().buffer())
+        };
+        let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+        let first_theme = SettingsMenu::themes(&sounds);
+        let rows = draw(&themes.list[0].label, first_theme);
+        assert!(has(&rows, "Enter use"), "{rows:#?}");
+        assert!(has(&rows, "Your own themes go in"), "{rows:#?}");
+        assert!(!has(&rows, "Not played over SSH"), "{rows:#?}");
+        let rows = draw("sound", SettingsMenu::SOUNDS);
+        assert!(has(&rows, "Not played over SSH"), "{rows:#?}");
+        assert!(!has(&rows, "Your own themes go in"), "{rows:#?}");
+        let rows = draw("animations", SettingsMenu::ANIMATIONS);
+        assert!(has(&rows, "Enter change"), "{rows:#?}");
+        let rows = draw("zzzz", SettingsMenu::ANIMATIONS);
+        assert!(!has(&rows, "Enter"), "nothing to change: {rows:#?}");
     }
 
     #[test]
