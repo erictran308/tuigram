@@ -165,6 +165,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("gd", lang::key("Go to the message a reply answers")),
             (
+                "gr",
+                lang::key(
+                    "List who reacted to the message, a tab per reaction (Enter writes to them)",
+                ),
+            ),
+            (
                 "gu",
                 lang::key("Go to the first unread message, under the \"Unread messages\" line"),
             ),

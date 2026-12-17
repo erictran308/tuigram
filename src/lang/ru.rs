@@ -607,6 +607,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Not a reply" => "Это не ответ",
         "It answers a message in another chat" => "Это ответ на сообщение из другого чата",
         "The message it answers was deleted" => "Сообщение, на которое это ответ, удалено",
+        "No reactions on this message" => "На это сообщение нет реакций",
+        "Telegram doesn't show who reacted here" => {
+            "Здесь Telegram не показывает, кто отреагировал"
+        }
+        "Telegram doesn't list who sent stars" => "Telegram не показывает, кто отправил звёзды",
         // notify.rs
         // pins.rs
         "Pin for me and {name}" => "Закрепить у обоих ({name})",
@@ -1021,6 +1026,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Pinned messages: Enter goes to one, P unpins it" => {
             "Закреплённые: Enter — перейти, P — открепить"
+        }
+        "List who reacted to the message, a tab per reaction (Enter writes to them)" => {
+            "Показать, кто отреагировал на сообщение, по вкладке на реакцию (Enter — написать им)"
         }
         "Go to the message a reply answers" => "К сообщению, на которое отвечает этот ответ",
         "Go to the first unread message, under the \"Unread messages\" line" => {
@@ -1586,8 +1594,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
@@ -1648,6 +1656,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             " `h/l` старее/новее · `j/k` крупнее/мельче · `o` открыть в приложении · `Esc` закрыть "
         }
         "Can't show this photo" => "Не удаётся показать это фото",
+        // ui/who_reacted.rs
+        " Reactions " => " Реакции ",
+        " `Tab` reaction · `Enter` write to · `Esc` close " => {
+            " `Tab` реакция · `Enter` написать · `Esc` закрыть "
+        }
+        " `Enter` write to · `Esc` close " => " `Enter` написать · `Esc` закрыть ",
+        "  `j/k` move · `Tab` or `h/l` reaction · `Enter` write to them · `g/G` first/last · `Esc` close" => {
+            "  `j/k` перемещение · `Tab` или `h/l` реакция · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
+        }
+        " `Tab` reaction · `Esc` close " => " `Tab` реакция · `Esc` закрыть ",
+        "  `Tab` or `h/l` reaction · `Esc` close" => "  `Tab` или `h/l` реакция · `Esc` закрыть",
+        " `j` try again · `Esc` close " => " `j` ещё раз · `Esc` закрыть ",
+        "  `j` try again · `Esc` close" => "  `j` ещё раз · `Esc` закрыть",
+        "Telegram didn't send the rest · j tries again" => {
+            "Telegram не прислал остальных · j — ещё раз"
+        }
+        "reactions|All" => "Все",
+        "Telegram didn't send them · j tries again" => "Telegram их не прислал · j — ещё раз",
         // video.rs
         "decoding broke" => "декодирование прервалось",
         "the frame file can't be written" => "не удаётся записать файл кадра",

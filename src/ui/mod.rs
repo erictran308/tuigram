@@ -70,6 +70,7 @@ mod select;
 mod stickers;
 mod topics;
 mod viewer;
+mod who_reacted;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let colors = Colors {
@@ -280,6 +281,30 @@ pub(crate) fn pill(span: Span<'static>, around: Style, colors: &Colors) -> Vec<S
     let end = |glyph| Span::styled(glyph, around.fg(bg));
     let inner = Span::styled(inner.to_string(), span.style);
     vec![end(PILL_ENDS[0]), inner, end(PILL_ENDS[1])]
+}
+
+/// The tabs `first..=last` that fit in `width` columns with tab `current`
+/// among them, given how wide each is and the gap between them; where some
+/// are hidden, a `‹` or `›` at that end takes a column.
+pub(super) fn tabs_in_view(
+    widths: &[usize],
+    current: usize,
+    gap: usize,
+    width: usize,
+) -> (usize, usize) {
+    let span = |from: usize, to: usize| {
+        let marks = usize::from(from > 0) + usize::from(to + 1 < widths.len());
+        widths[from..=to].iter().sum::<usize>() + (to - from) * gap + marks
+    };
+    let mut first = 0;
+    while first < current && span(first, current) > width {
+        first += 1;
+    }
+    let mut last = current;
+    while last + 1 < widths.len() && span(first, last + 1) <= width {
+        last += 1;
+    }
+    (first, last)
 }
 
 /// Focused pane gets a bright border.
@@ -797,6 +822,13 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     }
     if let Some(text_select) = &mut app.text_select {
         select::draw(frame, chat_area, text_select, colors);
+    }
+    if let Some(list) = &app.who_reacted {
+        let names = messages::Names {
+            users: &app.users,
+            chats: &app.chats,
+        };
+        who_reacted::draw(frame, chat_area, list, &names, colors);
     }
     if let (Some(menu), Some(open)) = (&app.pinned_menu, &app.open) {
         let names = messages::Names {
@@ -2327,9 +2359,7 @@ fn draw_pinned(
                 Span::from(" ")
             };
             let who = truncate(&names.author(pinned.sender, pinned.outgoing), 16);
-            let when = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(pinned.date), 0)
-                .single()
-                .map_or(String::new(), |t| lang::day_month(&t));
+            let when = day_of(pinned.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(1 + head.width());
             ListItem::new(Line::from(vec![
@@ -2388,7 +2418,7 @@ fn draw_media(frame: &mut Frame, area: Rect, app: &mut App, colors: &Colors) {
                 Span::from(" ")
             };
             let who = truncate(&names.author(row.sender, row.outgoing), 16);
-            let when = media_date(row.date);
+            let when = day_of(row.date);
             let head = format!("{who} · {when}  ");
             let room = (inner.width as usize).saturating_sub(3 + head.width());
             ListItem::new(Line::from(vec![
@@ -2418,11 +2448,17 @@ fn media_count(menu: &search::MediaMenu) -> String {
     }
 }
 
-/// "2 Oct" for a match's date, for the media browser.
-fn media_date(date: i32) -> String {
-    chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0)
-        .single()
-        .map_or(String::new(), |t| lang::day_month(&t))
+/// "2 Oct" for a unix time this year, "2 Oct 2025" for one before.
+pub(super) fn day_of(date: i32) -> String {
+    use chrono::Datelike;
+    let Some(at) = chrono::TimeZone::timestamp_opt(&chrono::Local, i64::from(date), 0).single()
+    else {
+        return String::new();
+    };
+    match at.year() == chrono::Local::now().year() {
+        true => lang::day_month(&at),
+        false => lang::day_month_year(&at),
+    }
 }
 
 /// What an empty media browser says instead of its rows: why the search
@@ -2545,7 +2581,7 @@ fn draw_media_grid(
     // The match the cursor is on, under the grid.
     if let Some(row) = menu.current() {
         let who = names.author(row.sender, row.outgoing);
-        let when = media_date(row.date);
+        let when = day_of(row.date);
         let got = if row.downloaded { "✓ " } else { "" };
         let line = format!(" {got}{who} · {when} · {}", row.label);
         let room = usize::from(detail.width.saturating_sub(1));
@@ -3291,6 +3327,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             )
         }
         _ if app.chat_info.is_some() => (normal, lang::t("  `Esc` close")),
+        _ if app.who_reacted.is_some() => (
+            normal,
+            app.who_reacted
+                .as_ref()
+                .map_or("", |list| who_reacted::keys(list)[1]),
+        ),
         _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
             Span::from(lang::t(" VISUAL "))
                 .fg(colors.bg)
@@ -3408,7 +3450,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -3635,6 +3677,20 @@ mod tests {
             ratatui_image::picker::Picker::halfblocks(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[test]
+    fn a_day_from_another_year_says_its_year() {
+        use chrono::{Datelike, Local, TimeZone};
+        let year = Local::now().year();
+        let noon = |year, month, day| {
+            Local
+                .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                .unwrap()
+                .timestamp() as i32
+        };
+        assert_eq!(day_of(noon(year, 1, 2)), "2 Jan");
+        assert_eq!(day_of(noon(year - 1, 3, 5)), format!("5 Mar {}", year - 1));
     }
 
     #[test]
@@ -4463,6 +4519,7 @@ mod tests {
             edited: false,
             album: 0,
             reactions: Vec::new(),
+            can_list_reactions: false,
             keyboard: None,
             via_bot: 0,
             game: None,

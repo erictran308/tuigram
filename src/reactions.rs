@@ -78,18 +78,30 @@ pub fn from_info(info: Option<&MessageInteractionInfo>) -> Vec<Reaction> {
         .iter()
         .filter(|r| r.total_count > 0)
         .filter_map(|r| {
-            let kind = match &r.r#type {
-                ReactionType::Emoji(e) => ReactionKind::Emoji(clean(&e.emoji)?),
-                ReactionType::CustomEmoji(e) => ReactionKind::Custom(e.custom_emoji_id),
-                ReactionType::Paid => ReactionKind::Paid,
-            };
             Some(Reaction {
-                kind,
+                kind: kind_of(&r.r#type)?,
                 count: r.total_count,
                 chosen: r.is_chosen,
             })
         })
         .collect()
+}
+
+/// A reaction as TDLib names it; `None` for an emoji that's nothing once
+/// cleaned.
+pub fn kind_of(reaction: &ReactionType) -> Option<ReactionKind> {
+    Some(match reaction {
+        ReactionType::Emoji(e) => ReactionKind::Emoji(clean(&e.emoji)?),
+        ReactionType::CustomEmoji(e) => ReactionKind::Custom(e.custom_emoji_id),
+        ReactionType::Paid => ReactionKind::Paid,
+    })
+}
+
+/// Whether Telegram shows who added the reactions (`gr`): not in channels
+/// or very large groups.
+pub fn listed(info: Option<&MessageInteractionInfo>) -> bool {
+    info.and_then(|i| i.reactions.as_ref())
+        .is_some_and(|r| r.can_get_added_reactions)
 }
 
 /// An emoji from Telegram without anything that could upset the layout:
