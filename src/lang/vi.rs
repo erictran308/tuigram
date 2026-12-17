@@ -915,7 +915,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Đổi cỡ các khung: h / l, = như ban đầu, lưu ngay; Esc hoặc Enter để xong"
         }
         "Quit (press again to stop waiting)" => "Thoát (nhấn lần nữa để khỏi chờ)",
-        "Quit, except while writing" => "Thoát, trừ khi đang soạn tin",
+        "Quit, except while typing" => "Thoát, trừ khi đang gõ chữ",
         "Keys work in the Cyrillic layout too: н is y, р is h; typing takes letters as they are" => {
             "Phím cũng dùng được với bàn phím chữ Kirin: н là y, р là h; khi soạn tin, chữ được giữ nguyên"
         }
@@ -981,8 +981,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Chuyển tiếp đến cuộc trò chuyện khác (album được chuyển cả bộ)"
         }
         "Edit your message" => "Chỉnh sửa tin nhắn của bạn",
-        "React, or take your reaction back (/ finds an emoji by name)" => {
-            "Thả cảm xúc, hoặc gỡ cảm xúc của bạn (/ tìm emoji theo tên tiếng Anh)"
+        "React, or take your reaction back (/ finds an emoji by name; Esc or Ctrl-c stops searching)" => {
+            "Thả cảm xúc, hoặc gỡ cảm xúc của bạn (/ tìm emoji theo tên tiếng Anh; Esc hoặc Ctrl-c để thôi tìm)"
         }
         "Take back all your reactions" => "Gỡ hết cảm xúc của bạn",
         "Join the public group or channel you're viewing" => {
@@ -1090,7 +1090,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send the sticker (as the reply, if you're replying)" => {
             "Gửi nhãn dán (làm câu trả lời nếu đang trả lời)"
         }
-        "Find stickers by emoji or word" => "Tìm nhãn dán theo emoji hoặc từ khóa",
+        "Find stickers by emoji or word; Esc or Ctrl-c stops searching" => {
+            "Tìm nhãn dán theo emoji hoặc từ khóa; Esc hoặc Ctrl-c để thôi tìm"
+        }
         "Back to writing" => "Quay lại soạn tin",
         "Photo viewer" => "Trình xem ảnh",
         "The photo before / after it in the chat" => "Ảnh trước / sau trong cuộc trò chuyện",

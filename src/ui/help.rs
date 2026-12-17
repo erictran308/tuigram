@@ -46,7 +46,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ),
             ),
             ("q", lang::key("Quit (press again to stop waiting)")),
-            ("Ctrl-c", lang::key("Quit, except while writing")),
+            ("Ctrl-c", lang::key("Quit, except while typing")),
             (
                 "",
                 lang::key(
@@ -151,7 +151,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("e", lang::key("Edit your message")),
             (
                 "R",
-                lang::key("React, or take your reaction back (/ finds an emoji by name)"),
+                lang::key(
+                    "React, or take your reaction back (/ finds an emoji by name; Esc or Ctrl-c stops searching)",
+                ),
             ),
             ("X", lang::key("Take back all your reactions")),
             (
@@ -329,7 +331,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Enter",
                 lang::key("Send the sticker (as the reply, if you're replying)"),
             ),
-            ("/", lang::key("Find stickers by emoji or word")),
+            (
+                "/",
+                lang::key("Find stickers by emoji or word; Esc or Ctrl-c stops searching"),
+            ),
             ("Tab / Esc", lang::key("Back to writing")),
         ],
     ),

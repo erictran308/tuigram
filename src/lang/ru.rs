@@ -972,7 +972,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Ширина панелей: h / l, = как было, сохраняется сразу; Esc или Enter — готово"
         }
         "Quit (press again to stop waiting)" => "Выход (ещё раз — не ждать)",
-        "Quit, except while writing" => "Выход, кроме режима набора текста",
+        "Quit, except while typing" => "Выход, кроме как при вводе текста",
         "Keys work in the Cyrillic layout too: н is y, р is h; typing takes letters as they are" => {
             "Клавиши работают и в русской раскладке: н — это y, р — это h; при наборе текста буквы как есть"
         }
@@ -1032,8 +1032,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Переслать в другой чат (альбом — целиком)"
         }
         "Edit your message" => "Изменить своё сообщение",
-        "React, or take your reaction back (/ finds an emoji by name)" => {
-            "Реакция или снять свою (/ ищет эмодзи по имени)"
+        "React, or take your reaction back (/ finds an emoji by name; Esc or Ctrl-c stops searching)" => {
+            "Реакция или снять свою (/ ищет эмодзи по имени; Esc или Ctrl-c завершает поиск)"
         }
         "Take back all your reactions" => "Снять все свои реакции",
         "Join the public group or channel you're viewing" => {
@@ -1135,7 +1135,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Send the sticker (as the reply, if you're replying)" => {
             "Отправить стикер (ответом, если вы отвечаете)"
         }
-        "Find stickers by emoji or word" => "Найти стикеры по эмодзи или слову",
+        "Find stickers by emoji or word; Esc or Ctrl-c stops searching" => {
+            "Найти стикеры по эмодзи или слову; Esc или Ctrl-c завершает поиск"
+        }
         "Back to writing" => "Назад к набору текста",
         "Photo viewer" => "Просмотр фото",
         "The photo before / after it in the chat" => "Фото до / после в чате",

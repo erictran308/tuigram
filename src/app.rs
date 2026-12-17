@@ -128,6 +128,44 @@ pub enum Screen {
     Login(Box<Login>),
     Main,
 }
+/// How what has the keys takes them, from `App::typing`.
+struct Typing {
+    /// Ctrl-c ends what's typed into rather than quitting.
+    own_ctrl_c: bool,
+    /// Letters come as they are, not as the QWERTY keys they sit on.
+    as_typed: bool,
+}
+
+/// What takes the keys, from `App::layer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layer {
+    Login,
+    Confirm,
+    Notice,
+    KeyView,
+    PhotoView,
+    VideoView,
+    Settings,
+    Delete,
+    React,
+    Vote,
+    Buttons,
+    Pin,
+    Media,
+    Pinned,
+    Timer,
+    Info,
+    Seen,
+    WhoReacted,
+    Select,
+    Menu,
+    Picker,
+    Resize,
+    Prompt,
+    Stickers,
+    Insert,
+    Normal,
+}
 
 pub enum LoginStep {
     Connecting,
@@ -2879,29 +2917,13 @@ impl App {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Not while typing: in Insert mode, the prompt, the picker's search
-        // or the `?` popup's.
-        if ctrl
-            && key.code == KeyCode::Char('c')
-            && self.focus != Focus::Input
-            && self.prompt.is_none()
-            && self.picker.is_none()
-            && !self.searching_settings()
-        {
+        let typing = self.typing();
+        if ctrl && key.code == KeyCode::Char('c') && !typing.own_ctrl_c {
             self.quit();
             return;
         }
         self.status = None;
-        // Cyrillic keycaps read as their QWERTY twins outside typing, so
-        // moves and commands work in whichever layout is on. Typing —
-        // Insert mode, prompts, the picker, the login — gets the letters
-        // as they are.
-        let typing = matches!(self.screen, Screen::Login(_))
-            || self.prompt.is_some()
-            || self.picker.is_some()
-            || self.searching_settings()
-            || self.focus == Focus::Input;
-        let key = match (typing, key.code) {
+        let key = match (typing.as_typed, key.code) {
             (false, KeyCode::Char(c)) => {
                 // A terminal may report a shifted letter as the small one
                 // with a Shift modifier: it's the capital it types.
@@ -2913,10 +2935,10 @@ impl App {
             }
             _ => key,
         };
-        match self.screen {
-            Screen::Login(_) => self.on_login_key(key),
-            Screen::Main if self.confirm.is_some() => self.on_confirm_key(key),
-            Screen::Main if self.notice.is_some() => {
+        match self.layer() {
+            Layer::Login => self.on_login_key(key),
+            Layer::Confirm => self.on_confirm_key(key),
+            Layer::Notice => {
                 // Not any key: one typed for something else as it came up
                 // would close it unread.
                 if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
@@ -2925,35 +2947,33 @@ impl App {
                     self.open_link_outside(link);
                 }
             }
-            Screen::Main if self.key_view.is_some() => {
+            Layer::KeyView => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
                     self.key_view = None;
                 }
             }
-            Screen::Main if self.photo_view.is_some() => self.on_viewer_key(key),
-            Screen::Main if self.video_view.is_some() => self.on_video_key(key),
-            Screen::Main if self.settings_menu.is_some() => self.on_settings_key(key, ctrl),
-            Screen::Main if self.delete_menu.is_some() => self.on_delete_key(key),
-            Screen::Main if self.react_menu.is_some() => self.on_react_key(key, ctrl),
-            Screen::Main if self.vote_menu.is_some() => self.on_vote_key(key),
-            Screen::Main if self.button_menu.is_some() => self.on_button_key(key),
-            Screen::Main if self.pin_menu.is_some() => self.on_pin_key(key),
-            Screen::Main if self.media_menu.is_some() => self.on_media_key(key, ctrl),
-            Screen::Main if self.pinned_menu.is_some() => self.on_pinned_key(key),
-            Screen::Main if self.timer_menu.is_some() => self.on_timer_key(key),
-            Screen::Main if self.chat_info.is_some() => self.on_info_key(key, ctrl),
-            Screen::Main if self.seen.is_some() => self.on_seen_key(key, ctrl),
-            Screen::Main if self.who_reacted.is_some() => self.on_reacted_key(key),
-            Screen::Main if self.text_select.is_some() => self.on_select_key(key, ctrl),
-            Screen::Main if self.menu.is_some() => self.on_menu_key(key),
-            Screen::Main if self.picker.is_some() => self.on_picker_key(key, ctrl),
-            Screen::Main if self.resizing.is_some() => self.on_resize_key(key, ctrl),
-            Screen::Main if self.prompt.is_some() => self.on_prompt_key(key, ctrl),
-            Screen::Main if self.focus == Focus::Input && self.stickers.is_some() => {
-                self.on_sticker_key(key, ctrl)
-            }
-            Screen::Main if self.focus == Focus::Input => self.on_insert_key(key, ctrl),
-            Screen::Main => self.on_normal_key(key, ctrl),
+            Layer::PhotoView => self.on_viewer_key(key),
+            Layer::VideoView => self.on_video_key(key),
+            Layer::Settings => self.on_settings_key(key, ctrl),
+            Layer::Delete => self.on_delete_key(key),
+            Layer::React => self.on_react_key(key, ctrl),
+            Layer::Vote => self.on_vote_key(key),
+            Layer::Buttons => self.on_button_key(key),
+            Layer::Pin => self.on_pin_key(key),
+            Layer::Media => self.on_media_key(key, ctrl),
+            Layer::Pinned => self.on_pinned_key(key),
+            Layer::Timer => self.on_timer_key(key),
+            Layer::Info => self.on_info_key(key, ctrl),
+            Layer::Seen => self.on_seen_key(key, ctrl),
+            Layer::WhoReacted => self.on_reacted_key(key),
+            Layer::Select => self.on_select_key(key, ctrl),
+            Layer::Menu => self.on_menu_key(key),
+            Layer::Picker => self.on_picker_key(key, ctrl),
+            Layer::Resize => self.on_resize_key(key, ctrl),
+            Layer::Prompt => self.on_prompt_key(key, ctrl),
+            Layer::Stickers => self.on_sticker_key(key, ctrl),
+            Layer::Insert => self.on_insert_key(key, ctrl),
+            Layer::Normal => self.on_normal_key(key, ctrl),
         }
         // The sticker panel and suggestions are part of Insert mode, and
         // close with it.
@@ -3114,7 +3134,7 @@ impl App {
     /// Popups and viewers keep their keys: clicks then do nothing, but in
     /// the `?` popup, which takes them ([`App::on_settings_mouse`]).
     fn on_mouse(&mut self, mouse: MouseEvent) {
-        if matches!(self.screen, Screen::Main) && self.settings_on_top() {
+        if self.settings_on_top() {
             self.on_settings_mouse(mouse);
             return;
         }
@@ -3134,14 +3154,74 @@ impl App {
         }
     }
 
+    /// What has the keys: the first of these that's up, in this order,
+    /// is what `on_key` hands the next key to.
+    fn layer(&self) -> Layer {
+        if let Screen::Login(_) = self.screen {
+            return Layer::Login;
+        }
+        let input = self.focus == Focus::Input;
+        [
+            (self.confirm.is_some(), Layer::Confirm),
+            (self.notice.is_some(), Layer::Notice),
+            (self.key_view.is_some(), Layer::KeyView),
+            (self.photo_view.is_some(), Layer::PhotoView),
+            (self.video_view.is_some(), Layer::VideoView),
+            (self.settings_menu.is_some(), Layer::Settings),
+            (self.delete_menu.is_some(), Layer::Delete),
+            (self.react_menu.is_some(), Layer::React),
+            (self.vote_menu.is_some(), Layer::Vote),
+            (self.button_menu.is_some(), Layer::Buttons),
+            (self.pin_menu.is_some(), Layer::Pin),
+            (self.media_menu.is_some(), Layer::Media),
+            (self.pinned_menu.is_some(), Layer::Pinned),
+            (self.timer_menu.is_some(), Layer::Timer),
+            (self.chat_info.is_some(), Layer::Info),
+            (self.seen.is_some(), Layer::Seen),
+            (self.who_reacted.is_some(), Layer::WhoReacted),
+            (self.text_select.is_some(), Layer::Select),
+            (self.menu.is_some(), Layer::Menu),
+            (self.picker.is_some(), Layer::Picker),
+            (self.resizing.is_some(), Layer::Resize),
+            (self.prompt.is_some(), Layer::Prompt),
+            (input && self.stickers.is_some(), Layer::Stickers),
+            (input, Layer::Insert),
+        ]
+        .into_iter()
+        .find_map(|(up, layer)| up.then_some(layer))
+        .unwrap_or(Layer::Normal)
+    }
+
     /// The `?` popup has the keys: nothing `on_key` hands them to first is up.
     fn settings_on_top(&self) -> bool {
-        self.settings_menu.is_some()
-            && self.confirm.is_none()
-            && self.notice.is_none()
-            && self.key_view.is_none()
-            && self.photo_view.is_none()
-            && self.video_view.is_none()
+        self.layer() == Layer::Settings
+    }
+
+    /// How what has the keys takes them. Ctrl-c quits, except where something
+    /// is typed into, which it ends; letters are read as the QWERTY keys
+    /// they sit on, so commands work in either layout, except in text.
+    fn typing(&self) -> Typing {
+        let searching_reactions = (self.react_menu.as_ref()).is_some_and(|m| m.query.is_some());
+        let (own_ctrl_c, as_typed) = match self.layer() {
+            // Ctrl-c is the way out of a login that can't go on.
+            Layer::Login => (false, true),
+            // The grid's keys are commands; its search is text.
+            Layer::Stickers => (
+                true,
+                (self.stickers.as_ref()).is_some_and(|p| p.query.is_some()),
+            ),
+            // What comes up over the composer isn't answered by a word being
+            // written as it does.
+            _ if self.focus == Focus::Input => (true, true),
+            Layer::Prompt | Layer::Picker => (true, true),
+            Layer::Settings if self.searching_settings() => (true, true),
+            Layer::React if searching_reactions => (true, true),
+            _ => (false, false),
+        };
+        Typing {
+            own_ctrl_c,
+            as_typed,
+        }
     }
 
     /// The mouse in the `?` popup: the wheel over it moves as the arrows
@@ -6494,13 +6574,16 @@ impl App {
     }
 
     /// The reaction popup takes all keys while it's up. In the grid, `h/j/k/l`
-    /// move; after `/`, keys type the search and the arrows move.
+    /// move; after `/`, keys type the search and the arrows move, Ctrl-c or
+    /// Esc ends it, and other letters with Ctrl than Ctrl-n/p and Ctrl-u/w
+    /// do nothing.
     fn on_react_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.react_menu.as_mut() else {
             return;
         };
         let row = reactions::COLUMNS as isize;
         let searching = menu.query.is_some();
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
         match key.code {
             KeyCode::Enter => self.react_with_selected(),
             KeyCode::Left => menu.move_by(-1),
@@ -6510,8 +6593,9 @@ impl App {
             KeyCode::Down => menu.move_by(row),
             KeyCode::Char('n') if ctrl => menu.move_by(1),
             KeyCode::Char('p') if ctrl => menu.move_by(-1),
-            // Esc, or Backspace on an empty search, leaves the search first.
-            KeyCode::Esc if searching => menu.leave_search(),
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            _ if searching && cancel => menu.leave_search(),
             KeyCode::Backspace if menu.query.as_ref().is_some_and(|q| q.is_empty()) => {
                 menu.leave_search();
             }
@@ -6519,7 +6603,12 @@ impl App {
                 q.pop();
             }),
             KeyCode::Char('u' | 'w') if ctrl && searching => menu.edit_query(String::clear),
-            KeyCode::Char(c) if searching && !ctrl => menu.edit_query(|q| q.push(c)),
+            // The popup's own keys are letters, which are typed here.
+            KeyCode::Char(c) if searching => {
+                if !ctrl {
+                    menu.edit_query(|q| q.push(c));
+                }
+            }
             KeyCode::Char('h') => menu.move_by(-1),
             KeyCode::Char('l') => menu.move_by(1),
             KeyCode::Char('k') => menu.move_by(-row),
@@ -7116,24 +7205,27 @@ impl App {
 
     /// The sticker panel takes the keys while it's open. In the grid,
     /// `h/j/k/l` move and `H/L` switch tabs; after `/`, keys type the search
-    /// and the arrows move.
+    /// and the arrows move, Ctrl-c or Esc ends it, and other letters with
+    /// Ctrl than Ctrl-n/p and Ctrl-u/w do nothing.
     fn on_sticker_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(panel) = self.stickers.as_mut() else {
             return;
         };
         let searching = panel.query.is_some();
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
         let before = panel.search_query();
         match key.code {
             KeyCode::Enter => self.send_sticker(),
-            KeyCode::Char('c') if ctrl => self.leave_insert(),
+            KeyCode::Char('c') if ctrl && !searching => self.leave_insert(),
             KeyCode::Left => panel.move_by(-1),
             KeyCode::Right => panel.move_by(1),
             KeyCode::Up => panel.move_rows(-1),
             KeyCode::Down => panel.move_rows(1),
             KeyCode::Char('n') if ctrl => panel.move_by(1),
             KeyCode::Char('p') if ctrl => panel.move_by(-1),
-            // Esc, or Backspace on an empty search, leaves the search first.
-            KeyCode::Esc if searching => panel.leave_search(),
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            _ if searching && cancel => panel.leave_search(),
             KeyCode::Backspace if panel.query.as_ref().is_some_and(|q| q.is_empty()) => {
                 panel.leave_search();
             }
@@ -7141,7 +7233,12 @@ impl App {
                 q.pop();
             }),
             KeyCode::Char('u' | 'w') if ctrl && searching => panel.edit_query(String::clear),
-            KeyCode::Char(c) if searching && !ctrl => panel.edit_query(|q| q.push(c)),
+            // The panel's own keys are letters, which are typed here.
+            KeyCode::Char(c) if searching => {
+                if !ctrl {
+                    panel.edit_query(|q| q.push(c));
+                }
+            }
             KeyCode::Char('h') => panel.move_by(-1),
             KeyCode::Char('l') => panel.move_by(1),
             KeyCode::Char('k') => panel.move_rows(-1),
@@ -10440,6 +10537,154 @@ mod tests {
         assert_eq!(menu.tab, HelpTab::Shortcuts);
         assert_eq!(menu.query.as_deref(), Some("r"));
         assert_eq!(menu.scroll, 0, "not paged");
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_reaction_search_reach_none_of_its_commands() {
+        let mut app = test_app("react-search-ctrl-letters");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let mut menu = ReactMenu::new(id, "hi".into());
+        menu.set_choices(vec!["👍".into(), "❤️".into(), "🔥".into()], &[]);
+        app.react_menu = Some(menu);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        // Ctrl-Shift-X is X with the kitty protocol: it would take your
+        // reactions back.
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        press(&mut app, KeyCode::Char('X'), ctrl_shift);
+        press(&mut app, KeyCode::Char('R'), ctrl_shift);
+        for c in ['q', 'l', 'j'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.query.as_deref(), Some("e"));
+        assert_eq!(menu.selected, 0, "not moved");
+        // Out of the search, its keys work as before.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.react_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_in_the_reaction_search_ends_the_search_rather_than_quitting() {
+        let mut app = test_app("react-search-ctrl-c");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit mid-search");
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn a_popup_over_the_reaction_search_leaves_ctrl_c_to_quit() {
+        let mut app = test_app("react-search-under-popup");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn what_is_written_in_the_composer_doesnt_answer_a_confirmation_over_it() {
+        let mut app = test_app("confirm-over-composer");
+        app.focus = Focus::Input;
+        let mut confirm = Confirm::new("Leave?", Vec::new(), Confirmed::Leave(1));
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        app.confirm = Some(confirm);
+        // A Russian word, as it comes up mid-sentence: н sits where y is.
+        press(&mut app, KeyCode::Char('н'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "not taken as y");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit while writing");
+        // Out of Insert mode, н is y there as anywhere.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('н'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn the_reaction_search_takes_letters_as_typed() {
+        let mut app = test_app("react-search-cyrillic");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('с'), KeyModifiers::NONE);
+        let menu = app.react_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("с"));
+    }
+
+    #[test]
+    fn the_sticker_grid_reads_cyrillic_keycaps_as_qwerty_but_its_search_doesnt() {
+        let mut app = test_app("sticker-grid-cyrillic");
+        app.focus = Focus::Input;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let cat = |file_id| stickers::Sticker {
+            file_id,
+            width: 512,
+            height: 512,
+            emoji: "🐱".into(),
+            preview: None,
+        };
+        let mut panel = StickerPanel::new(chat_id);
+        panel.set_stickers(Source::Recent, vec![cat(1), cat(2)]);
+        app.stickers = Some(panel);
+        // д is l.
+        press(&mut app, KeyCode::Char('д'), KeyModifiers::NONE);
+        assert_eq!(app.stickers.as_ref().unwrap().selected, 1);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('к'), KeyModifiers::NONE);
+        let panel = app.stickers.as_ref().unwrap();
+        assert_eq!(panel.query.as_deref(), Some("к"));
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_sticker_search_reach_none_of_the_panels_keys() {
+        let mut app = test_app("sticker-search-ctrl-letters");
+        app.focus = Focus::Input;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.stickers = Some(StickerPanel::new(chat_id));
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let cat = |file_id| stickers::Sticker {
+            file_id,
+            width: 512,
+            height: 512,
+            emoji: "🐱".into(),
+            preview: None,
+        };
+        let found = vec![cat(1), cat(2), cat(3)];
+        app.stickers.as_mut().unwrap().set_found("c", found);
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        press(&mut app, KeyCode::Char('L'), ctrl_shift);
+        for c in ['q', 'i', 'l', 'j'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let panel = app.stickers.as_ref().expect("still open");
+        assert_eq!(panel.query.as_deref(), Some("c"));
+        assert_eq!(panel.tab, 0, "no other tab");
+        assert_eq!(panel.selected, 0, "not moved");
+        assert_eq!(app.focus, Focus::Input);
+        // Ctrl-c ends the search, as in the other popups' searches.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let panel = app.stickers.as_ref().expect("still open");
+        assert_eq!(panel.query, None);
+        assert_eq!(app.focus, Focus::Input);
+        // Out of the search, its keys work as before.
+        press(&mut app, KeyCode::Char('L'), KeyModifiers::NONE);
+        assert_eq!(app.stickers.as_ref().unwrap().tab, 1);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.focus, Focus::Messages, "Ctrl-c stops writing");
     }
 
     #[test]
