@@ -219,15 +219,20 @@ pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
 
 /// Whether every word of `query` is somewhere in `text`, in any case and
 /// any order. An empty query is in everything. A word typed without accents
-/// finds Vietnamese with them: "tra loi" is in "trả lời", "trà" isn't.
+/// finds Vietnamese with them: "tra loi" is in "trả lời", "trà" isn't; and
+/// "еще" finds Russian "ещё", as Russians often write it. Accents typed
+/// apart from their letters, as some keyboards send them, count as not typed.
 pub fn has_words(text: &str, query: &str) -> bool {
     let plain: String = text.to_lowercase().chars().map(plain_letter).collect();
-    query
-        .split_whitespace()
-        .all(|word| !find(text, word).is_empty() || !find(&plain, word).is_empty())
+    let combining = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
+    query.split_whitespace().all(|word| {
+        let word: String = word.chars().filter(|c| !combining(c)).collect();
+        word.is_empty() || !find(text, &word).is_empty() || !find(&plain, &word).is_empty()
+    })
 }
 
-/// A small Vietnamese letter without its accents; any other as it is.
+/// A small Vietnamese letter without its accents, and `ё` as `е`; any other
+/// as it is.
 fn plain_letter(c: char) -> char {
     match c {
         'à' | 'á' | 'ả' | 'ã' | 'ạ' => 'a',
@@ -243,6 +248,7 @@ fn plain_letter(c: char) -> char {
         'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
         'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
         'đ' => 'd',
+        'ё' => 'е',
         c => c,
     }
 }
@@ -518,6 +524,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn russian_e_finds_yo_but_yo_typed_finds_only_itself() {
+        assert!(has_words("Ещё раз", "еще"));
+        assert!(has_words("ЁЖ", "еж"), "capitals too");
+        assert!(has_words("Ещё раз", "ещё"));
+        assert!(!has_words("Еще раз", "ещё"));
+    }
+
+    #[test]
     fn vietnamese_is_found_without_its_accents_but_accents_typed_count() {
         let reply = "Đến tin nhắn được trả lời";
         assert!(has_words(reply, "tra loi"));
@@ -526,6 +540,9 @@ mod tests {
         assert!(has_words(reply, "trả loi"), "each word its own way");
         assert!(!has_words(reply, "trà"), "another word");
         assert!(!has_words("tra loi", "trả"));
+        // Accents typed apart from their letters, as some keyboards send
+        // them, are found as if typed without them.
+        assert!(has_words(reply, "tra\u{309} lo\u{300}i"));
         // Every accented letter there is, down to its plain one.
         let letters = "àáảãạăằắẳẵặâầấẩẫậ èéẻẽẹêềếểễệ ìíỉĩị òóỏõọôồốổỗộơờớởỡợ ùúủũụưừứửữự ỳýỷỹỵ đ";
         let plain: String = letters.chars().map(plain_letter).collect();

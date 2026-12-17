@@ -1411,11 +1411,7 @@ fn draw_react(
     }
     let text_width = (inner.width as usize).saturating_sub(4);
     let top_line = match &menu.query {
-        Some(query) => Line::from(vec![
-            Span::from(" / ").fg(colors.search).bold(),
-            Span::from(truncate(query, text_width)),
-            Span::from(" ").reversed(),
-        ]),
+        Some(query) => search_line(query, usize::from(inner.width), colors),
         None => Line::from(vec![
             Span::from(" ▎ ").fg(colors.accent),
             Span::from(truncate(&menu.snippet, text_width)),
@@ -1503,8 +1499,6 @@ fn draw_react(
     }
 }
 
-/// The `?` popup, centered on the screen: a tab with every shortcut, and one
-/// with the settings.
 /// Every setting's heading and label, in the language set, by its row (as
 /// [`SettingsMenu`] numbers them): for drawing them, and for `/` to search.
 pub fn setting_labels(sounds: &Sounds, themes: &Themes) -> Vec<(&'static str, String)> {
@@ -1628,6 +1622,11 @@ impl SettingRows<'_> {
         drawn
     }
 
+    /// Whether any of `rows` is listed, for the notes about them.
+    fn lists_any(&self, mut rows: std::ops::Range<usize>) -> bool {
+        rows.any(|i| self.listed.contains(&i))
+    }
+
     /// Puts in a muted line of its own, wrapped the same way.
     fn note(&mut self, text: &str) {
         for (piece, _) in messages::wrap(text.trim_start(), self.room.max(1)) {
@@ -1637,6 +1636,8 @@ impl SettingRows<'_> {
     }
 }
 
+/// The `?` popup, centered on the screen: a tab with every shortcut, and one
+/// with the settings.
 fn draw_settings(
     frame: &mut Frame,
     menu: &mut SettingsMenu,
@@ -1647,9 +1648,12 @@ fn draw_settings(
     colors: &Colors,
 ) {
     let area = frame.area();
-    // Both tabs get the same size, so the tabs don't move when switching.
+    // Both tabs get the same size, so the tabs don't move when switching,
+    // and a row more for the search, which would hide the last.
+    let searching = menu.query.is_some();
     let width = (help::width() as u16 + 2).min(area.width.saturating_sub(2));
-    let height = (help::height() as u16 + 2).min(area.height.saturating_sub(2));
+    let height = help::height() as u16 + 2 + u16::from(searching);
+    let height = height.min(area.height.saturating_sub(2));
     let popup = center(area, width, height);
     let tab = |label: &'static str, active: bool| {
         if active {
@@ -1679,14 +1683,25 @@ fn draw_settings(
     tabs.extend(settings_tab);
     tabs.push(Span::from(" "));
     let tabs = Line::from(tabs);
-    let searching = menu.query.is_some();
+    let labels = setting_labels(sounds, themes);
+    let listed = menu.listed(&labels);
+    // While searching, Space is typed, and Enter does nothing with none found.
+    let on_sounds = menu.selected >= SettingsMenu::SOUNDS;
     let keys = match menu.tab {
-        HelpTab::Shortcuts if searching => lang::t(" `Tab` settings · `Esc` back "),
+        HelpTab::Shortcuts if searching => {
+            lang::t(" `Tab` search the settings · `Esc` stop searching ")
+        }
+        HelpTab::Settings if searching && listed.is_empty() => {
+            lang::t(" `Tab` search the shortcuts · `Esc` stop searching ")
+        }
+        HelpTab::Settings if searching && on_sounds => {
+            lang::t(" `Enter` use · `Tab` search the shortcuts · `Esc` stop searching ")
+        }
         HelpTab::Settings if searching => {
-            lang::t(" `Enter` change · `Tab` shortcuts · `Esc` back ")
+            lang::t(" `Enter` change · `Tab` search the shortcuts · `Esc` stop searching ")
         }
         HelpTab::Shortcuts => lang::t(" `/` search · `Tab` settings · `Esc` close "),
-        HelpTab::Settings if menu.selected >= SettingsMenu::SOUNDS => {
+        HelpTab::Settings if on_sounds => {
             lang::t(" `/` search · `Enter` or `Space` use · `Tab` shortcuts · `Esc` close ")
         }
         HelpTab::Settings => {
@@ -1703,15 +1718,8 @@ fn draw_settings(
     ])
     .areas(inner);
     if let Some(query) = &menu.query {
-        let line = Line::from(vec![
-            Span::from(" / ").fg(colors.search).bold(),
-            Span::from(truncate(
-                query,
-                usize::from(search_row.width).saturating_sub(4),
-            )),
-            Span::from(" ").reversed(),
-        ]);
-        frame.render_widget(line, search_row);
+        let width = usize::from(search_row.width);
+        frame.render_widget(search_line(query, width, colors), search_row);
     }
     if menu.tab == HelpTab::Shortcuts {
         let query = menu.query.as_deref().unwrap_or_default();
@@ -1729,9 +1737,8 @@ fn draw_settings(
     let dot = |on: bool| if on { " ● " } else { " ○ " };
     let first_theme = SettingsMenu::themes(sounds);
     let last_row = first_theme + themes.list.len() - 1;
-    let labels = setting_labels(sounds, themes);
     let mut rows = SettingRows {
-        listed: menu.listed(&labels),
+        listed,
         labels,
         selected: menu.selected,
         // The bar and the scrollbar take a column each.
@@ -1743,7 +1750,7 @@ fn draw_settings(
         owners: Vec::new(),
     };
     if rows.listed.is_empty() {
-        let none = lang::t(" No such setting: `Tab` looks in the shortcuts");
+        let none = lang::t(" No settings found. Press `Tab` to look in the shortcuts");
         let muted = Style::new().fg(colors.muted);
         rows.lines.push(Line::from(hint_spans(none, muted, colors)));
     }
@@ -1776,7 +1783,8 @@ fn draw_settings(
     rows.add(SettingsMenu::WRAP_COMPOSER, check(settings.wrap_composer));
     let takes = check(settings.accept_secret_chats);
     rows.add(SettingsMenu::SECRET_CHATS, takes);
-    if over_ssh && !searching {
+    let sound_rows = SettingsMenu::SOUND_FOCUSED..first_theme;
+    if over_ssh && rows.lists_any(sound_rows.clone()) {
         rows.head(SettingsMenu::SOUND_FOCUSED);
         rows.note(lang::t(
             " Not played over SSH: it would play on the other computer",
@@ -1791,7 +1799,7 @@ fn draw_settings(
         let mark = dot(picked == Some(sound.id.as_str()));
         rows.add(SettingsMenu::SOUNDS + 1 + i, mark);
     }
-    if let Some(dir) = sounds.dir.as_ref().filter(|_| !searching) {
+    if let Some(dir) = sounds.dir.as_ref().filter(|_| rows.lists_any(sound_rows)) {
         rows.lines.push(Line::default());
         rows.note(lang::t(" Your own sounds, WAV or Ogg Opus, go in"));
         rows.note(&short_path(dir));
@@ -1809,7 +1817,8 @@ fn draw_settings(
             }
         }
     }
-    if let Some(dir) = themes.dir.as_ref().filter(|_| !searching) {
+    let theme_rows = first_theme..last_row + 1;
+    if let Some(dir) = themes.dir.as_ref().filter(|_| rows.lists_any(theme_rows)) {
         rows.lines.push(Line::default());
         rows.note(lang::t(" Your own themes go in"));
         rows.note(&short_path(dir));
@@ -3312,18 +3321,23 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             },
         ),
         _ if confirming.is_some() => (normal, confirming.as_deref().unwrap_or_default()),
-        _ if app
-            .settings_menu
-            .as_ref()
-            .is_some_and(|m| m.query.is_some()) =>
+        _ if app.searching_settings()
+            && app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) =>
         {
             (
                 normal,
                 lang::t(
-                    "  type words, like reply or theme · `arrows` move · `Enter` change a setting · `Tab` shortcuts/settings · `Esc` back",
+                    "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching",
                 ),
             )
         }
+        // What Enter does there, the popup's border says.
+        _ if app.searching_settings() => (
+            normal,
+            lang::t(
+                "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching",
+            ),
+        ),
         _ if app.settings_menu.as_ref().map(|m| m.tab) == Some(HelpTab::Shortcuts) => (
             normal,
             lang::t("  `/` search · `j/k` scroll · `Tab` settings · `Esc` close"),
@@ -3662,6 +3676,16 @@ pub(crate) fn badge_span(badge: Badge, colors: &Colors) -> Span<'static> {
         Badge::Scam | Badge::Fake => Span::from(badge.mark()).fg(colors.error).bold(),
         Badge::Official => Span::from(badge.mark()).fg(colors.accent),
     }
+}
+
+/// What's typed after a `/`, ending in a cursor: cut from the start when it's
+/// too long, so the letters typed last stay in sight.
+fn search_line(query: &str, width: usize, colors: &Colors) -> Line<'static> {
+    Line::from(vec![
+        Span::from(" / ").fg(colors.search).bold(),
+        Span::from(truncate_start(query, width.saturating_sub(4))),
+        Span::from(" ").reversed(),
+    ])
 }
 
 /// Like [`truncate`], but keeps the end and cuts the start.
@@ -5411,6 +5435,81 @@ mod tests {
         }
         let rows = SettingsMenu::themes(&sounds) + themes.list.len();
         assert_eq!(labels.len(), rows);
+    }
+
+    #[test]
+    fn the_help_popup_grows_by_its_search_row_where_the_window_has_room() {
+        let settings = Settings::default();
+        let mut menu = SettingsMenu {
+            query: Some(String::new()),
+            ..SettingsMenu::new(HelpTab::Shortcuts, &settings)
+        };
+        let tall = help::height() as u16 + 10;
+        let mut terminal = Terminal::new(TestBackend::new(250, tall)).unwrap();
+        terminal
+            .draw(|f| {
+                let (themes, sounds) = (Themes::built_in(), Sounds::built_in());
+                let colors = Colors::default();
+                draw_settings(f, &mut menu, &settings, &themes, &sounds, false, &colors)
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        let last = "Go ahead or not, when tuigram asks first";
+        assert!(rows.iter().any(|r| r.contains(last)), "{rows:#?}");
+    }
+
+    #[test]
+    fn every_setting_is_drawn_once_in_its_rows_order() {
+        let (sounds, themes) = (Sounds::built_in(), Themes::built_in());
+        let settings = Settings::default();
+        let mut menu = SettingsMenu::new(HelpTab::Settings, &settings);
+        let mut terminal = Terminal::new(TestBackend::new(100, 300)).unwrap();
+        terminal
+            .draw(|f| {
+                let colors = Colors::default();
+                draw_settings(f, &mut menu, &settings, &themes, &sounds, false, &colors)
+            })
+            .unwrap();
+        let mut drawn: Vec<usize> = menu.drawn.rows.iter().flatten().copied().collect();
+        drawn.dedup();
+        let rows = setting_labels(&sounds, &themes).len();
+        assert_eq!(drawn, (0..rows).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_settings_search_keeps_the_hints_and_notes_of_what_it_lists() {
+        let sounds = Sounds::built_in();
+        let mut themes = Themes::built_in();
+        themes.dir = Some(std::path::PathBuf::from("/nowhere/themes"));
+        let draw = |query: &str, selected: usize| {
+            let settings = Settings::default();
+            let mut menu = SettingsMenu {
+                selected,
+                query: Some(query.into()),
+                ..SettingsMenu::new(HelpTab::Settings, &settings)
+            };
+            let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+            terminal
+                .draw(|f| {
+                    let colors = Colors::default();
+                    draw_settings(f, &mut menu, &settings, &themes, &sounds, true, &colors)
+                })
+                .unwrap();
+            buffer_rows(terminal.backend().buffer())
+        };
+        let has = |rows: &[String], text: &str| rows.iter().any(|r| r.contains(text));
+        let first_theme = SettingsMenu::themes(&sounds);
+        let rows = draw(&themes.list[0].label, first_theme);
+        assert!(has(&rows, "Enter use"), "{rows:#?}");
+        assert!(has(&rows, "Your own themes go in"), "{rows:#?}");
+        assert!(!has(&rows, "Not played over SSH"), "{rows:#?}");
+        let rows = draw("sound", SettingsMenu::SOUNDS);
+        assert!(has(&rows, "Not played over SSH"), "{rows:#?}");
+        assert!(!has(&rows, "Your own themes go in"), "{rows:#?}");
+        let rows = draw("animations", SettingsMenu::ANIMATIONS);
+        assert!(has(&rows, "Enter change"), "{rows:#?}");
+        let rows = draw("zzzz", SettingsMenu::ANIMATIONS);
+        assert!(!has(&rows, "Enter"), "nothing to change: {rows:#?}");
     }
 
     #[test]

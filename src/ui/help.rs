@@ -449,7 +449,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Esc / q", lang::key("Close")),
             (
                 "/",
-                lang::key("Search this popup: type words of a shortcut or a setting"),
+                lang::key(
+                    "Find a shortcut or setting by typing a word, like reply or theme. The arrow keys (or Ctrl-n / Ctrl-p) move, Ctrl-u clears the search, Esc stops searching",
+                ),
             ),
             ("Tab / h / l", lang::key("Switch tabs in this popup")),
             (
@@ -478,7 +480,9 @@ fn key_width() -> usize {
 
 /// The shortcuts as lines, in the language set: a heading per group, then
 /// each key and what it does, wrapped to `width` columns under where the
-/// descriptions start. Only those with the words of `query`, if any.
+/// descriptions start. Only those with the words of `query`, if any, in
+/// their key, what they do and their group's title, as a setting's heading
+/// counts for it.
 fn lines(colors: &Colors, width: usize, query: &str) -> Vec<Line<'static>> {
     let key_width = key_width();
     // Indent, the keys and a gap before each description.
@@ -487,7 +491,8 @@ fn lines(colors: &Colors, width: usize, query: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for &(group, keys) in SHORTCUTS {
         let found = |&&(key, what): &&(&'static str, &'static str)| {
-            has_words(&format!("{} {}", key_text(key), lang::t(what)), query)
+            let text = format!("{} {} {}", lang::t(group), key_text(key), lang::t(what));
+            has_words(&text, query)
         };
         let keys: Vec<_> = keys.iter().filter(found).collect();
         if keys.is_empty() {
@@ -548,7 +553,7 @@ pub fn draw(frame: &mut Frame, area: Rect, scroll: &mut usize, query: &str, colo
     // The scrollbar takes the last column.
     let lines = lines(colors, usize::from(area.width).saturating_sub(1), query);
     if lines.is_empty() {
-        let none = lang::t(" No such shortcut: `Tab` looks in the settings");
+        let none = lang::t(" No shortcuts found. Press `Tab` to look in the settings");
         let line = Line::from(super::hint_spans(
             none,
             Style::new().fg(colors.muted),
@@ -588,6 +593,24 @@ mod tests {
                 .unwrap();
             assert_eq!(width(), widest + 1, "{language:?}");
         }
+    }
+
+    #[test]
+    fn a_search_finds_a_group_by_its_title() {
+        lang::set(Lang::En);
+        let found = |query: &str| -> Vec<String> {
+            let lines = lines(&Colors::default(), usize::MAX, query);
+            let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect();
+            lines.iter().map(text).collect()
+        };
+        let has = |lines: &[String], text: &str| lines.iter().any(|l| l.contains(text));
+        let stickers = found("stickers");
+        assert!(has(&stickers, "Back to writing"), "{stickers:#?}");
+        let moves = found("stickers move");
+        assert!(
+            has(&moves, "Move") && !has(&moves, "Back to writing"),
+            "{moves:#?}"
+        );
     }
 
     #[test]

@@ -1195,8 +1195,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Tick a setting, or use a sound or a theme (Enter too); saved at once" => {
             "Отметить настройку или применить звук или тему (Enter тоже); сохраняется сразу"
         }
-        "Search this popup: type words of a shortcut or a setting" => {
-            "Искать в этом окне: введите слова из описания клавиши или настройки"
+        "Find a shortcut or setting by typing a word, like reply or theme. The arrow keys (or Ctrl-n / Ctrl-p) move, Ctrl-u clears the search, Esc stops searching" => {
+            "Найти клавишу или настройку: введите слово, например ответить или тема. Стрелки (или Ctrl-n / Ctrl-p) перемещают, Ctrl-u очищает поиск, Esc завершает поиск"
         }
         "Switch tabs in this popup" => "Вкладки этого окна",
         "Go ahead or not, when tuigram asks first" => {
@@ -1371,15 +1371,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " `/` search · `Enter` or `Space` change · `Tab` shortcuts · `Esc` close " => {
             " `/` поиск · `Enter` или `Space` изменить · `Tab` клавиши · `Esc` закрыть "
         }
-        " `Tab` settings · `Esc` back " => " `Tab` настройки · `Esc` назад ",
-        " `Enter` change · `Tab` shortcuts · `Esc` back " => {
-            " `Enter` изменить · `Tab` клавиши · `Esc` назад "
+        " `Tab` search the settings · `Esc` stop searching " => {
+            " `Tab` искать в настройках · `Esc` закончить поиск "
         }
-        " No such shortcut: `Tab` looks in the settings" => {
-            " Нет таких клавиш: `Tab` ищет в настройках"
+        " `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Tab` искать среди клавиш · `Esc` закончить поиск "
         }
-        " No such setting: `Tab` looks in the shortcuts" => {
-            " Нет такой настройки: `Tab` ищет среди клавиш"
+        " `Enter` use · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` выбрать · `Tab` искать среди клавиш · `Esc` закончить поиск "
+        }
+        " `Enter` change · `Tab` search the shortcuts · `Esc` stop searching " => {
+            " `Enter` изменить · `Tab` искать среди клавиш · `Esc` закончить поиск "
+        }
+        " No shortcuts found. Press `Tab` to look in the settings" => {
+            " Таких клавиш нет. Нажмите `Tab`, чтобы искать в настройках"
+        }
+        " No settings found. Press `Tab` to look in the shortcuts" => {
+            " Таких настроек нет. Нажмите `Tab`, чтобы искать среди клавиш"
         }
         " Language" => " Язык",
         " Notifications" => " Уведомления",
@@ -1545,8 +1553,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "● Recording {length} · `V` stop · `Esc` cancel" => {
             "● Запись {length} · `V` стоп · `Esc` отмена"
         }
-        "  type words, like reply or theme · `arrows` move · `Enter` change a setting · `Tab` shortcuts/settings · `Esc` back" => {
-            "  введите слова, например ответить или тема · `стрелки` перемещение · `Enter` изменить настройку · `Tab` клавиши/настройки · `Esc` назад"
+        "  type a word, like reply or theme · `arrows` scroll · `Tab` search the settings · `Esc` stop searching" => {
+            "  введите слово, например ответить или тема · `стрелки` листать · `Tab` искать в настройках · `Esc` закончить поиск"
+        }
+        "  type a word, like reply or theme · `arrows` move · `Tab` search the shortcuts · `Esc` stop searching" => {
+            "  введите слово, например ответить или тема · `стрелки` перемещение · `Tab` искать среди клавиш · `Esc` закончить поиск"
         }
         "  `/` search · `j/k` scroll · `Tab` settings · `Esc` close" => {
             "  `/` поиск · `j/k` листать · `Tab` настройки · `Esc` закрыть"

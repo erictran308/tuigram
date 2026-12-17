@@ -99,11 +99,7 @@ pub fn draw(
 /// search while there is one.
 fn top_line(panel: &StickerPanel, width: usize, colors: &Colors) -> Line<'static> {
     if let Some(query) = &panel.query {
-        return Line::from(vec![
-            Span::from(" / ").fg(colors.search).bold(),
-            Span::from(truncate(query, width.saturating_sub(4))),
-            Span::from(" ").reversed(),
-        ]);
+        return super::search_line(query, width, colors);
     }
     let titles: Vec<String> = panel
         .sections

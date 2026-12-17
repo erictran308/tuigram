@@ -676,6 +676,24 @@ impl SettingsMenu {
         };
         (0..labels.len()).filter(|&i| found(&labels[i])).collect()
     }
+
+    /// Most a search holds: a long paste would be looked for in every row
+    /// on every frame.
+    pub const MAX_QUERY: usize = 100;
+
+    /// Adds `text` to the search, as far as it has room.
+    fn search_for(&mut self, text: &str) {
+        if let Some(query) = self.query.as_mut() {
+            let room = Self::MAX_QUERY.saturating_sub(query.chars().count());
+            query.extend(text.chars().take(room));
+        }
+    }
+
+    /// Ends the search; the shortcuts' scroll was counted in what it found.
+    fn end_search(&mut self) {
+        self.query = None;
+        self.scroll = 0;
+    }
 }
 
 /// Places Ctrl-o and Ctrl-i go back to at most.
@@ -1701,6 +1719,13 @@ impl App {
                     prompt.input.insert_str(text.replace(['\r', '\n'], " "));
                 }
                 self.on_prompt_edit();
+            }
+            Event::Paste(text) if self.searching_settings() => {
+                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                if let Some(menu) = self.settings_menu.as_mut() {
+                    menu.search_for(&text);
+                }
+                self.settings_searched();
             }
             // Files attached and Insert mode under a popup would go out with
             // the next Enter or two, meant for the popup.
@@ -2854,12 +2879,14 @@ impl App {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Not while typing: in Insert mode, the prompt, or the picker's search.
+        // Not while typing: in Insert mode, the prompt, the picker's search
+        // or the `?` popup's.
         if ctrl
             && key.code == KeyCode::Char('c')
             && self.focus != Focus::Input
             && self.prompt.is_none()
             && self.picker.is_none()
+            && !self.searching_settings()
         {
             self.quit();
             return;
@@ -2872,7 +2899,7 @@ impl App {
         let typing = matches!(self.screen, Screen::Login(_))
             || self.prompt.is_some()
             || self.picker.is_some()
-            || (self.settings_menu.as_ref()).is_some_and(|m| m.query.is_some())
+            || self.searching_settings()
             || self.focus == Focus::Input;
         let key = match (typing, key.code) {
             (false, KeyCode::Char(c)) => {
@@ -3117,7 +3144,7 @@ impl App {
             && self.video_view.is_none()
     }
 
-    /// The mouse in the `?` popup: the wheel over it moves as `j` and `k`
+    /// The mouse in the `?` popup: the wheel over it moves as the arrows
     /// do, a click on a tab switches to it, and one on a setting puts the
     /// cursor there. Only a click on the setting already under the cursor
     /// changes it, as Enter does, so a stray click changes nothing.
@@ -8881,23 +8908,32 @@ impl App {
         }
     }
 
+    /// Whether `/` in the `?` popup is taking what's typed: nothing is over
+    /// the popup, which would take the keys first.
+    pub fn searching_settings(&self) -> bool {
+        self.settings_on_top() && (self.settings_menu.as_ref()).is_some_and(|m| m.query.is_some())
+    }
+
     /// The `?` popup takes all keys while it's up. Tab (or h/l) switches
     /// between the shortcuts and the settings. On the settings, Enter or
-    /// Space changes the one under the cursor and saves it at once.
+    /// Space changes the one under the cursor and saves it at once. `/`
+    /// searches both tabs; while it does, letters and Space are typed.
     fn on_settings_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.settings_menu.as_mut() else {
             return;
         };
         let typed = menu.query.is_some() && !ctrl;
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
         match (key.code, menu.query.as_mut()) {
-            // Esc, or Backspace on an empty search, leaves the search first.
-            (KeyCode::Esc, Some(_)) => {
-                menu.query = None;
+            // Esc or Ctrl-c, or Backspace on an empty search, leaves the
+            // search first.
+            (_, Some(_)) if cancel => {
+                menu.end_search();
                 return;
             }
             (KeyCode::Backspace, Some(query)) => {
                 if query.pop().is_none() {
-                    menu.query = None;
+                    menu.end_search();
                 }
                 self.settings_searched();
                 return;
@@ -8907,11 +8943,14 @@ impl App {
                 self.settings_searched();
                 return;
             }
-            (KeyCode::Char(c), Some(query)) if typed => {
-                query.push(c);
+            (KeyCode::Char(c), Some(_)) if typed => {
+                menu.search_for(c.encode_utf8(&mut [0; 4]));
                 self.settings_searched();
                 return;
             }
+            // The popup's own keys are letters, which are typed here: with
+            // Ctrl, only the moves below go on, not Ctrl-d, as Ctrl-u clears.
+            (KeyCode::Char(c), Some(_)) if !matches!(c, 'n' | 'p') => return,
             (KeyCode::Char('/'), None) => {
                 menu.query = Some(String::new());
                 return;
@@ -8957,9 +8996,10 @@ impl App {
             // Drawing stops it at the end of the list.
             HelpTab::Shortcuts => menu.scroll = menu.scroll.saturating_add_signed(delta),
             HelpTab::Settings => {
-                let last = listed.len().saturating_sub(1);
-                let to = at.unwrap_or(0).saturating_add_signed(delta).min(last);
-                menu.selected = listed.get(to).copied().unwrap_or(menu.selected);
+                if let Some(at) = at {
+                    let to = at.saturating_add_signed(delta).min(listed.len() - 1);
+                    menu.selected = listed[to];
+                }
             }
         }
     }
@@ -9039,7 +9079,7 @@ impl App {
                 settings.language = lang.code().into();
                 crate::lang::set(lang);
                 // Words of the language before would find nothing now.
-                menu.query = None;
+                menu.end_search();
                 // Their names and errors are worded as they're read.
                 if let Some(dir) = self.themes.dir.clone() {
                     self.themes = Themes::load(&dir);
@@ -10324,7 +10364,7 @@ mod tests {
         press(&mut app, KeyCode::Char('/'), none);
         // Words in any order and case, among letters that are keys here.
         typed(&mut app, "reply JUMP");
-        assert!(screen(&mut app).contains("No such shortcut"));
+        assert!(screen(&mut app).contains("No shortcuts found"));
         typed(&mut app, "q");
         assert!(app.settings_menu.is_some(), "typed, not a key");
         press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
@@ -10340,7 +10380,7 @@ mod tests {
         // under the cursor, and only one that's listed.
         let animations = app.settings.animations;
         press(&mut app, KeyCode::Tab, none);
-        assert!(screen(&mut app).contains("No such setting"));
+        assert!(screen(&mut app).contains("No settings found"));
         app.settings_menu.as_mut().unwrap().selected = SettingsMenu::ANIMATIONS;
         press(&mut app, KeyCode::Enter, none);
         assert_eq!(app.settings.animations, animations, "it isn't listed");
@@ -10372,10 +10412,116 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_in_the_help_popup_search_ends_the_search_rather_than_quitting() {
+        let mut app = test_app("help-search-ctrl-c");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_none(), "not quit mid-search");
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.query, None);
+        // Out of the search, it quits as anywhere else.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some());
+    }
+
+    #[test]
+    fn ctrl_letters_in_the_help_popup_search_reach_none_of_its_commands() {
+        let mut app = test_app("help-search-ctrl-letters");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        // Ctrl-d too: Ctrl-u, its pair, empties the search here.
+        for c in ['h', 'l', 'q', '?', 'g', 'd'] {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::CONTROL);
+        }
+        let menu = app.settings_menu.as_ref().expect("still up");
+        assert_eq!(menu.tab, HelpTab::Shortcuts);
+        assert_eq!(menu.query.as_deref(), Some("r"));
+        assert_eq!(menu.scroll, 0, "not paged");
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_help_popup_search_on_one_line() {
+        let mut app = test_app("help-search-paste");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste("tra\nloi".into()));
+        let menu = app.settings_menu.as_ref().unwrap();
+        assert_eq!(menu.query.as_deref(), Some("tra loi"));
+        assert_eq!(app.status, None, "not refused");
+    }
+
+    #[test]
+    fn a_long_paste_into_the_help_popup_search_is_cut() {
+        let mut app = test_app("help-search-long-paste");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste("x".repeat(100_000)));
+        app.on_terminal_event(Event::Paste("y".repeat(100_000)));
+        let query = app.settings_menu.as_ref().unwrap().query.clone().unwrap();
+        assert_eq!(query, "x".repeat(SettingsMenu::MAX_QUERY));
+    }
+
+    #[test]
+    fn leaving_the_help_popup_search_shows_the_shortcuts_from_the_top() {
+        let mut app = test_app("help-search-leave");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.settings_menu.as_ref().unwrap().scroll, 2);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.settings_menu.as_ref().unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn a_popup_over_the_help_popup_search_gets_keys_as_ever() {
+        let mut app = test_app("help-search-under");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
+        assert!(!app.searching_settings());
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit_deadline.is_some(), "Ctrl-c quits");
+    }
+
+    #[test]
+    fn while_searching_the_status_bar_leaves_enter_to_the_popups_border() {
+        let mut app = test_app("help-search-hints");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        let status = |app: &mut App| screen_of(app, 200).pop().unwrap();
+        assert!(!status(&mut app).contains("Enter"), "{}", status(&mut app));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        for c in "zzzz".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert!(!status(&mut app).contains("Enter"), "{}", status(&mut app));
+    }
+
+    #[test]
+    fn the_help_popup_search_shows_the_end_of_what_is_typed() {
+        let mut app = test_app("help-search-long");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        let typed = format!("{}end", "x".repeat(80));
+        for c in typed.chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let rows = screen_of(&mut app, 60);
+        let row = rows.iter().find(|r| r.contains(" / ")).expect("the search");
+        assert!(row.contains("…xxx") && row.contains("end"), "{row}");
+    }
+
+    #[test]
     fn the_settings_popup_search_takes_letters_as_typed_and_ends_with_the_language() {
         let none = KeyModifiers::NONE;
         let mut app = test_app("help-search-ru");
         crate::lang::set(crate::lang::Lang::Ru);
+        app.settings.language = "ru".into();
         press(&mut app, KeyCode::Char('?'), none);
         press(&mut app, KeyCode::Tab, none);
         press(&mut app, KeyCode::Char('/'), none);
