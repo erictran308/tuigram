@@ -23,7 +23,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 ":",
                 lang::key(
-                    "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout",
+                    "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout",
                 ),
             ),
             (
@@ -305,6 +305,19 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                     "Back to Normal mode; what's written stays as the chat's draft, on your other devices too",
                 ),
             ),
+        ],
+    ),
+    (
+        lang::key("Scheduled messages (:scheduled)"),
+        &[
+            ("j / k", lang::key("Move")),
+            ("g / G", lang::key("First / last")),
+            ("Enter", lang::key("Send it now (asks first)")),
+            (
+                "d",
+                lang::key("Cancel it: it's deleted unsent (asks first)"),
+            ),
+            ("Esc / q", lang::key("Close")),
         ],
     ),
     (
