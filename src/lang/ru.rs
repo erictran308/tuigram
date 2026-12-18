@@ -256,6 +256,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "That message isn't waiting to be sent any more" => "Это сообщение уже не ждёт отправки",
         "Scheduled: {when}" => "Запланировано: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Не удалось получить отложенные сообщения: {why}"
+        }
         "Send this scheduled message now?" => "Отправить отложенное сообщение сейчас?",
         "It goes out now instead." => "Оно уйдёт сейчас, а не в назначенное время.",
         "Cancel this scheduled message?" => "Отменить отложенное сообщение?",

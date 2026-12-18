@@ -6477,16 +6477,22 @@ impl App {
     /// TDLib's answer to `:scheduled`, kept only if it's the latest asked
     /// for the popup still up. In a forum topic, the topic's only, where
     /// TDLib says which a message is in.
-    fn on_scheduled(&mut self, chat_id: i64, request: u32, messages: Option<Vec<Message>>) {
+    fn on_scheduled(&mut self, chat_id: i64, request: u32, messages: Result<Vec<Message>, String>) {
         let Some(menu) =
             (self.scheduled_menu.as_mut()).filter(|m| (m.chat_id, m.request) == (chat_id, request))
         else {
             return;
         };
-        // TDLib's message is already in the status bar.
-        let Some(messages) = messages else {
-            self.scheduled_menu = None;
-            return;
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(why) => {
+                self.scheduled_menu = None;
+                self.status = Some(lang::f(
+                    "Couldn't list the scheduled messages: {why}",
+                    &[("why", &why)],
+                ));
+                return;
+            }
         };
         let topic = menu.topic;
         let rows = messages
@@ -19548,7 +19554,7 @@ mod tests {
         app.on_tg(TgEvent::Scheduled {
             chat_id,
             request,
-            messages: Some(messages),
+            messages: Ok(messages),
         });
     }
 
@@ -19567,6 +19573,10 @@ mod tests {
             screen(&mut app).iter().any(|r| r.contains("Loading…")),
             "until TDLib answers"
         );
+        // The status bar hints only keys that do something now.
+        let hints = |app: &mut App| screen_of(app, 160).last().unwrap().clone();
+        assert!(hints(&mut app).contains("Esc close"));
+        assert!(!hints(&mut app).contains("send it now"), "nothing to send");
         answer_scheduled(
             &mut app,
             &[
@@ -19591,6 +19601,7 @@ mod tests {
         assert!(rows[row("in three days")].contains(&at(later)));
         assert!(rows[row("once they're on")].contains("when online"));
         assert!(rows[row("in an hour")].contains('▌'), "the cursor's first");
+        assert!(hints(&mut app).contains("d cancel it"));
 
         // Every one went out.
         app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
@@ -19603,6 +19614,7 @@ mod tests {
             "{rows:#?}"
         );
         assert!(!rows.iter().any(|r| r.contains("in an hour")));
+        assert!(!hints(&mut app).contains("d cancel it"));
     }
 
     #[test]
@@ -19622,7 +19634,7 @@ mod tests {
             app.on_tg(TgEvent::Scheduled {
                 chat_id,
                 request,
-                messages: Some(vec![message]),
+                messages: Ok(vec![message]),
             });
             (app.scheduled_menu.as_ref()).is_some_and(|m| m.rows.is_some())
         };
@@ -19635,7 +19647,29 @@ mod tests {
         assert!(app.scheduled_menu.is_none());
         command(&mut app, "scheduled");
         assert!(!answer(&mut app, chat_id, second));
+
+        // A refusal says why only while it's awaited.
+        let refuse = |app: &mut App, request: u32| {
+            app.status = None;
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Err("FLOOD_WAIT_3".into()),
+            });
+        };
+        refuse(&mut app, second);
+        assert_eq!(app.status, None, "an older question's");
+        assert!(app.scheduled_menu.is_some());
+        let latest = app.scheduled_menu.as_ref().unwrap().request;
+        refuse(&mut app, latest);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Couldn't list the scheduled messages: FLOOD_WAIT_3")
+        );
+        assert!(app.scheduled_menu.is_none());
+
         // Leaving the chat closes it.
+        command(&mut app, "scheduled");
         app.close_message_popups();
         assert!(app.scheduled_menu.is_none());
     }
@@ -19800,7 +19834,7 @@ mod tests {
         app.on_tg(TgEvent::Scheduled {
             chat_id,
             request,
-            messages: Some(vec![
+            messages: Ok(vec![
                 in_topic(1, Some(5)),
                 in_topic(2, Some(6)),
                 in_topic(3, None),

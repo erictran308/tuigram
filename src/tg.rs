@@ -101,12 +101,12 @@ pub enum TgEvent {
         request: u32,
         messages: Option<Vec<types::Message>>,
     },
-    /// A chat's messages waiting to be sent, for request number `request`;
-    /// `None` if TDLib couldn't send them.
+    /// A chat's messages waiting to be sent, for request number `request`,
+    /// or why TDLib couldn't send them, said only if it's still awaited.
     Scheduled {
         chat_id: i64,
         request: u32,
-        messages: Option<Vec<types::Message>>,
+        messages: Result<Vec<types::Message>, String>,
     },
     /// A page of a forum's topics, for request number `request`; `None`
     /// if TDLib couldn't send it.
@@ -1027,15 +1027,12 @@ impl Tg {
         let tx = self.tx.clone();
         let client_id = self.client_id;
         self.task(async move {
-            let messages = match functions::get_chat_scheduled_messages(chat_id, client_id).await {
-                Ok(enums::Messages::Messages(found)) => {
-                    Some(found.messages.into_iter().flatten().collect())
-                }
-                Err(e) => {
-                    let _ = tx.send(TgEvent::Error(e.message));
-                    None
-                }
-            };
+            let messages = functions::get_chat_scheduled_messages(chat_id, client_id)
+                .await
+                .map(|enums::Messages::Messages(found)| {
+                    found.messages.into_iter().flatten().collect()
+                })
+                .map_err(|e| e.message);
             let _ = tx.send(TgEvent::Scheduled {
                 chat_id,
                 request,

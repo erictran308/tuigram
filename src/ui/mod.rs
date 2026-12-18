@@ -3504,10 +3504,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
-        _ if app.scheduled_menu.is_some() => (
+        _ if (app.scheduled_menu.as_ref()).is_some_and(|m| m.current().is_some()) => (
             normal,
             lang::t("  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close"),
         ),
+        _ if app.scheduled_menu.is_some() => (normal, lang::t("  `Esc` close")),
         _ if app.media_menu.is_some() => {
             let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
                 && app.images.draws_photos();

@@ -256,6 +256,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "That message isn't waiting to be sent any more" => "Tin nhắn đó không còn chờ gửi nữa",
         "Scheduled: {when}" => "Hẹn gửi: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Không lấy được danh sách tin nhắn hẹn giờ: {why}"
+        }
         "Send this scheduled message now?" => "Gửi tin nhắn hẹn giờ này ngay?",
         "It goes out now instead." => "Nó sẽ được gửi ngay thay vì đúng hẹn.",
         "Cancel this scheduled message?" => "Hủy tin nhắn hẹn giờ này?",
