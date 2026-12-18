@@ -73,6 +73,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Open the chat at a message that mentions you"),
             ),
             (
+                "ge",
+                lang::key("Open the chat at a message of yours with new reactions"),
+            ),
+            (
                 "Tab / Shift-Tab",
                 lang::key("Next / previous folder, then the archive"),
             ),
@@ -199,6 +203,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "gm / gM",
                 lang::key(
                     "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor",
+                ),
+            ),
+            (
+                "ge",
+                lang::key(
+                    "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them",
                 ),
             ),
             (

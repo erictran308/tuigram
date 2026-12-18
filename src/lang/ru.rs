@@ -105,6 +105,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Nobody mentioned you here" => "Здесь вас никто не упоминал",
         "No older mentions" => "Более старых упоминаний нет",
         "No newer mentions" => "Более новых упоминаний нет",
+        "No unread reactions" => "Нет непрочитанных реакций",
         "Waiting for network…" => "Ожидание сети…",
         "Connecting to the proxy…" => "Подключение к прокси…",
         "Updating…" => "Обновление…",
@@ -990,6 +991,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the chat at a message that mentions you" => {
             "Открыть чат на сообщении с упоминанием вас"
         }
+        "Open the chat at a message of yours with new reactions" => {
+            "Открыть чат на вашем сообщении с новыми реакциями"
+        }
         "Next / previous folder, then the archive" => "Следующая / предыдущая папка, затем архив",
         "Filter chats by name" => "Фильтр чатов по имени",
         "Pin or unpin the chat (on all your devices)" => {
@@ -1067,6 +1071,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor" => {
             "К самому старому непрочитанному с упоминанием вас или ответом вам (@ в списке чатов), просмотр читает его; когда все просмотрены — к сообщению до / после курсора"
+        }
+        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them" => {
+            "К самому старому вашему сообщению с непросмотренными реакциями (❤ в списке чатов), просмотр читает их"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Снова вперёд, как Ctrl-i (большинство терминалов шлют Ctrl-i как Tab)"
@@ -1725,6 +1732,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Enter` отправить · `Alt-Enter` или `Ctrl-j` новая строка · `Tab` стикеры · `Ctrl-v` вставить фото или файл · `Esc` обычный режим"
         }
         "`gm` mention" => "`gm` упоминание",
+        "`ge` reaction" => "`ge` реакция",
         "`Enter` send again" => "`Enter` отправить снова",
         "`Tab` post" => "`Tab` пост",
         "`l` comments" => "`l` комментарии",

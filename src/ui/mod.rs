@@ -293,6 +293,23 @@ pub(crate) fn pill(span: Span<'static>, around: Style, colors: &Colors) -> Vec<S
     vec![end(PILL_ENDS[0]), inner, end(PILL_ENDS[1])]
 }
 
+/// What goes before a chat's or a topic's unread count, as in Telegram: a
+/// ❤ while some of your messages have reactions you haven't seen (`ge`),
+/// an @ while some mention you (`gm`), neither greyed by a mute.
+pub(super) fn unread_marks(reactions: i32, mentions: i32, colors: &Colors) -> Vec<Span<'static>> {
+    let mut marks = Vec::new();
+    for (count, mark) in [(reactions, " ❤ "), (mentions, " @ ")] {
+        if count > 0 {
+            if !marks.is_empty() {
+                marks.push(Span::from(" "));
+            }
+            let mark = Span::from(mark).fg(colors.bg).bg(colors.primary);
+            marks.extend(pill(mark, Style::new(), colors));
+        }
+    }
+    marks
+}
+
 /// The tabs `first..=last` that fit in `width` columns with tab `current`
 /// among them, given how wide each is and the gap between them; where some
 /// are hidden, a `‹` or `›` at that end takes a column.
@@ -3669,6 +3686,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     if app.focus == Focus::Messages && !popup && app.unread_mentions() > 0 {
         context.insert(0, lang::t("`gm` mention"));
     }
+    if app.focus == Focus::Messages && !popup && app.unread_reactions() > 0 {
+        context.insert(0, lang::t("`ge` reaction"));
+    }
     let retry = pane.is_some_and(|o| {
         o.cursor_id()
             .and_then(|id| o.messages.get(&id))
@@ -5014,6 +5034,7 @@ mod tests {
             video_sticker: None,
             service: None,
             mention: false,
+            unread_reactions: false,
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,

@@ -101,6 +101,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Nobody mentioned you here" => "Chưa ai nhắc đến bạn ở đây",
         "No older mentions" => "Không có lượt nhắc đến cũ hơn",
         "No newer mentions" => "Không có lượt nhắc đến mới hơn",
+        "No unread reactions" => "Không có cảm xúc chưa xem",
         "Waiting for network…" => "Đang chờ mạng…",
         "Connecting to the proxy…" => "Đang kết nối tới proxy…",
         "Updating…" => "Đang cập nhật…",
@@ -933,6 +934,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the chat at a message that mentions you" => {
             "Mở cuộc trò chuyện tại tin nhắn nhắc đến bạn"
         }
+        "Open the chat at a message of yours with new reactions" => {
+            "Mở cuộc trò chuyện tại tin nhắn của bạn có cảm xúc mới"
+        }
         "Next / previous folder, then the archive" => "Thư mục sau / trước, rồi đến lưu trữ",
         "Filter chats by name" => "Lọc cuộc trò chuyện theo tên",
         "Pin or unpin the chat (on all your devices)" => {
@@ -1016,6 +1020,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor" => {
             "Đến tin nhắn chưa đọc cũ nhất nhắc đến bạn hoặc trả lời tin nhắn của bạn (@ trong danh sách trò chuyện), xem là đã đọc; khi đã xem hết, đến tin trước / sau con trỏ"
+        }
+        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them" => {
+            "Đến tin nhắn cũ nhất của bạn có cảm xúc chưa xem (❤ trong danh sách trò chuyện), xem là đã đọc"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Tiến tới lại, như Ctrl-i (đa số terminal gửi Ctrl-i thành Tab)"
@@ -1673,6 +1680,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Enter` gửi · `Alt-Enter` hoặc `Ctrl-j` xuống dòng · `Tab` nhãn dán · `Ctrl-v` dán ảnh hoặc tệp · `Esc` chế độ thường"
         }
         "`gm` mention" => "`gm` lượt nhắc đến",
+        "`ge` reaction" => "`ge` cảm xúc",
         "`Enter` send again" => "`Enter` gửi lại",
         "`Tab` post" => "`Tab` bài đăng",
         "`l` comments" => "`l` bình luận",
