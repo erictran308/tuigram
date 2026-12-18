@@ -47,6 +47,8 @@ pub struct Topic {
     pub unread: i32,
     /// Unread messages that mention you or answer yours.
     pub mentions: i32,
+    /// Messages of yours with reactions you haven't seen.
+    pub reactions: i32,
     /// Who sent the newest message, unless it was you, and one line of it.
     pub from: Option<Sender>,
     /// You sent the newest message.
@@ -72,6 +74,7 @@ impl Topic {
             order: topic.order,
             unread: topic.unread_count,
             mentions: topic.unread_mention_count,
+            reactions: topic.unread_reaction_count,
             from: None,
             yours: false,
             preview: String::new(),
@@ -108,6 +111,7 @@ impl Topic {
             order: 0,
             unread,
             mentions: 0,
+            reactions: 0,
             from: None,
             yours: false,
             preview: preview.into(),
@@ -355,9 +359,14 @@ impl Forum {
     /// row: [`Forum::read_through`], past where the chat is read
     /// (`chat_read_to`). Each place once, so a read TDLib doesn't take
     /// isn't sent again on every change in the forum. Not while a topic has
-    /// an unread mention: viewing that message would read it, unseen.
+    /// an unread mention or reactions: viewing that message would read
+    /// them, unseen.
     pub fn recount(&mut self, chat_read_to: i64) -> Option<i64> {
-        if self.topics.iter().any(|t| t.mentions > 0) {
+        if self
+            .topics
+            .iter()
+            .any(|t| t.mentions > 0 || t.reactions > 0)
+        {
             return None;
         }
         let up_to = self
@@ -505,6 +514,7 @@ impl Forum {
             .iter_mut()
             .find(|t| t.id == update.forum_topic_id)?;
         topic.mentions = update.unread_mention_count;
+        topic.reactions = update.unread_reaction_count;
         topic.draft = Draft::of(update.draft_message.as_ref(), topic.draft.as_ref());
         let read_before = topic.read_inbox;
         topic.read_inbox = update.last_read_inbox_message_id;
@@ -915,6 +925,26 @@ mod tests {
         };
         forum.set_state(&mentioned);
         assert_eq!(forum.recount(10), None, "viewing it would read the mention");
+        forum.set_state(&state(1, 30, 0));
+        assert_eq!(forum.recount(10), Some(30));
+    }
+
+    #[test]
+    fn the_chat_isnt_read_for_its_row_while_a_topic_has_unread_reactions() {
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        forum.add_page(
+            1,
+            Some(&page(vec![topic(1, "t", 1, 0)], Offset::default(), 1)),
+        );
+        forum.add_message(&message(30, 1, false));
+        // The newest may be yours, reacted to: viewing it reads them.
+        let reacted = types::UpdateForumTopic {
+            unread_reaction_count: 1,
+            ..state(1, 30, 0)
+        };
+        forum.set_state(&reacted);
+        assert_eq!(forum.recount(10), None, "viewing it would read them");
         forum.set_state(&state(1, 30, 0));
         assert_eq!(forum.recount(10), Some(30));
     }

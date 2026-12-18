@@ -375,6 +375,9 @@ pub struct Msg {
     /// It mentions you, or answers one of yours, and you haven't seen it:
     /// `gm` goes to it, and seeing it reads it.
     pub mention: bool,
+    /// Yours, with reactions you haven't seen: `ge` goes to it, and seeing
+    /// it reads them.
+    pub unread_reactions: bool,
     /// A voice or video message nobody has played here: seeing it isn't
     /// playing it, so its mention isn't read until it's played.
     pub unplayed: bool,
@@ -437,6 +440,14 @@ impl Msg {
             Some(file) => file.label.clone(),
             None => lang::t("Message").into(),
         }
+    }
+
+    /// Something on it is unread that Telegram reads once it's seen: it
+    /// mentions you or answers yours (a voice or video message only once
+    /// played), or it's yours with reactions you haven't seen.
+    pub fn read_by_seeing(&self) -> bool {
+        self.state == SendState::Sent
+            && ((self.mention && !self.unplayed && !self.outgoing) || self.unread_reactions)
     }
 
     /// It's drawn in an album's one bubble: a photo or video. Images sent
@@ -1412,6 +1423,7 @@ impl From<Message> for Msg {
             image_file: body.image_file,
             service,
             mention: message.contains_unread_mention,
+            unread_reactions: !message.unread_reactions.is_empty(),
             unplayed: match &message.content {
                 MessageContent::MessageVoiceNote(m) => !m.is_listened,
                 MessageContent::MessageVideoNote(m) => !m.is_viewed,
@@ -1747,6 +1759,20 @@ impl OpenChat {
             }
         }
         vec![(id, msg)]
+    }
+
+    /// The messages of the cursor's bubble that seeing reads
+    /// ([`Msg::read_by_seeing`]): reactions and a caption's mention sit on
+    /// whichever photo of an album they're on.
+    pub fn read_by_seeing(&self) -> Vec<i64> {
+        let Some(id) = self.cursor_id() else {
+            return Vec::new();
+        };
+        self.bubble(id)
+            .into_iter()
+            .filter(|(_, m)| m.read_by_seeing())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// What `f` forwards: message `id`, or its whole album, as far as it
@@ -2235,6 +2261,21 @@ impl OpenChat {
         if let Some(msg) = self.messages.get_mut(&id) {
             msg.mention = false;
         }
+    }
+
+    /// TDLib's `updateMessageUnreadReactions`: whether message `id` has
+    /// reactions you haven't seen.
+    pub fn set_unread_reactions(&mut self, id: i64, unread: bool) {
+        if let Some(msg) = self.messages.get_mut(&id) {
+            msg.unread_reactions = unread;
+        }
+    }
+
+    /// Message `id` was viewed, which reads its mention and its reactions,
+    /// before TDLib says so.
+    pub fn viewed(&mut self, id: i64) {
+        self.set_mention_read(id);
+        self.set_unread_reactions(id, false);
     }
 
     /// Starts the self-destruct timers TDLib starts when messages are read:
@@ -3536,6 +3577,7 @@ pub(crate) mod tests {
                     video_sticker: None,
                     service: None,
                     mention: false,
+                    unread_reactions: false,
                     unplayed: false,
                     voice_or_video_note: false,
                     image_file: None,

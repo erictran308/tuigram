@@ -142,11 +142,7 @@ fn rows(
     } else {
         Span::from(ICON).fg(colors.names[topic.accent()])
     };
-    let mut badges = Vec::new();
-    if topic.mentions > 0 {
-        let at = Span::from(" @ ").fg(colors.bg).bg(colors.primary);
-        badges.extend(super::pill(at, Style::new(), colors));
-    }
+    let mut badges = super::unread_marks(topic.reactions, topic.mentions, colors);
     if topic.unread > 0 {
         if !badges.is_empty() {
             badges.push(Span::from(" "));
@@ -356,6 +352,16 @@ mod tests {
         assert!(!rows[1].contains("closed"), "{rows:?}");
         let rows = draw_rows(&forum, 40, 6);
         assert!(rows[1].contains("closed"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_topic_with_unread_reactions_shows_a_heart_before_its_count() {
+        let mut forum = Forum::new(FORUM);
+        let mut topic = Topic::local(2, "Announcements", 0, 3, "");
+        topic.reactions = 1;
+        forum.add_local(topic);
+        let rows = draw_rows(&forum, 40, 6);
+        assert!(rows[1].ends_with(" ❤   3 │"), "{rows:?}");
     }
 
     #[test]

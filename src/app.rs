@@ -33,8 +33,8 @@ use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
 use crate::messages::{
-    Editable, Editing, Link, MediaFile, OpenChat, Replied, SendState, Sender, https_url, link_host,
-    one_line, web_url,
+    Editable, Editing, Link, MediaFile, Msg, OpenChat, Replied, SendState, Sender, https_url,
+    link_host, one_line, web_url,
 };
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
@@ -2579,6 +2579,25 @@ impl App {
                     open.set_mention_read(u.message_id);
                 }
             }
+            Update::ChatUnreadReactionCount(u) => {
+                self.chats.set_reactions(u.chat_id, u.unread_reaction_count);
+                self.recount_forum_of(u.chat_id);
+                // Read all at once, elsewhere: TDLib may not say so of each.
+                if u.unread_reaction_count == 0 {
+                    for open in self.shown_of(u.chat_id) {
+                        let all = open.messages.values_mut();
+                        all.for_each(|m| m.unread_reactions = false);
+                    }
+                }
+            }
+            Update::MessageUnreadReactions(u) => {
+                self.chats.set_reactions(u.chat_id, u.unread_reaction_count);
+                self.recount_forum_of(u.chat_id);
+                let unread = !u.unread_reactions.is_empty();
+                for open in self.shown_of(u.chat_id) {
+                    open.set_unread_reactions(u.message_id, unread);
+                }
+            }
             Update::ChatReadOutbox(u) => {
                 self.chats
                     .set_read_outbox(u.chat_id, u.last_read_outbox_message_id);
@@ -3511,13 +3530,16 @@ impl App {
             (_, KeyCode::Char('g')) => self.pending_g = true,
             // From the chats or a forum's topics: opens the one under the
             // cursor first, rather than mute it (`m`).
-            (Focus::Chats | Focus::Topics, KeyCode::Char('m')) if pending_g => {
+            (Focus::Chats | Focus::Topics, KeyCode::Char(key @ ('m' | 'e'))) if pending_g => {
                 match self.focus {
                     Focus::Chats => self.open_selected_chat(),
                     _ => self.open_selected_topic(),
                 }
                 if self.focus == Focus::Messages {
-                    self.go_to_mention(true);
+                    match key {
+                        'm' => self.go_to_mention(true),
+                        _ => self.ask_mentions(Mentions::Reactions),
+                    }
                 }
             }
             (Focus::Messages | Focus::Comments, KeyCode::Char('s')) if pending_g => self.ask_seen(),
@@ -3531,6 +3553,11 @@ impl App {
             (Focus::Messages, KeyCode::Char('u')) if pending_g => self.go_to_unread(),
             (Focus::Messages, KeyCode::Char('m')) if pending_g => self.go_to_mention(true),
             (Focus::Messages, KeyCode::Char('M')) if pending_g => self.go_to_mention(false),
+            // To the oldest of yours with reactions unseen; seeing it reads
+            // them (see `App::mark_seen`), so `ge` again goes to the next.
+            (Focus::Messages, KeyCode::Char('e')) if pending_g => {
+                self.ask_mentions(Mentions::Reactions)
+            }
             // As in vim, `g` and a key it doesn't go with is nothing, not the key.
             _ if pending_g => {}
             (_, KeyCode::Char('q')) => self.quit(),
@@ -4677,17 +4704,17 @@ impl App {
     /// Sends a read receipt for the newest incoming message once you can
     /// see it: the chat pane and the terminal window have focus, and the view
     /// is on the newest message (see [`App::watching`]). Viewing it marks the
-    /// whole chat as read. A message that mentions you, or answers yours,
-    /// is read once the cursor is on it with nothing over the chat, as
-    /// Telegram's apps read it once it's on screen, and the chat up to it;
-    /// not in a secret chat, where that would start the timers of the
-    /// unread messages before it, unseen.
+    /// whole chat as read. A message that mentions you, answers yours, or
+    /// is yours with reactions you haven't seen, is read once the cursor is
+    /// on it, or its album, with nothing over the chat, as Telegram's apps read it once
+    /// it's on screen, and the chat up to it; not in a secret chat, where
+    /// that would start the timers of the unread messages before it, unseen.
     fn mark_seen(&mut self) {
         let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
             return;
         };
         let watching = self.watching(chat_id);
-        let mention = self.mention_seen();
+        let unread = self.seen_unread();
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -4697,35 +4724,40 @@ impl App {
             && id > open.seen
         {
             open.seen = id;
-            // Viewing it reads its mention too.
-            open.set_mention_read(id);
+            open.viewed(id);
             self.tg.view_messages(open.chat_id, open.topic, vec![id]);
             // Read, their self-destruct timers start.
             open.start_timers(false, id, SystemTime::now());
         }
-        if let Some(id) = mention {
-            open.set_mention_read(id);
-            open.seen = open.seen.max(id);
-            self.tg.view_messages(open.chat_id, open.topic, vec![id]);
+        // Unless one was it, just viewed.
+        let unread: Vec<i64> = unread
+            .into_iter()
+            .filter(|id| open.messages.get(id).is_some_and(Msg::read_by_seeing))
+            .collect();
+        if let Some(&last) = unread.last() {
+            unread.iter().for_each(|&id| open.viewed(id));
+            open.seen = open.seen.max(last);
+            self.tg.view_messages(open.chat_id, open.topic, unread);
         }
     }
 
-    /// The message under the cursor, when it mentions you unseen and is in
-    /// front of you: the keys are in the chat, with nothing over it, and
-    /// it's not a secret chat (see [`App::mark_seen`]).
-    fn mention_seen(&self) -> Option<i64> {
-        let open = self.open.as_ref()?;
-        if !self.looking_at(open.chat_id)
-            || self.busy()
-            || self.focus != Focus::Messages
-            || self.chats.is_secret(open.chat_id)
-        {
-            return None;
+    /// The messages of the bubble under the cursor (an album's every
+    /// photo) with something on them unread that seeing reads
+    /// ([`Msg::read_by_seeing`]), when it's in front of you: the keys are
+    /// in the chat, with nothing over it, and it's not a secret chat (see
+    /// [`App::mark_seen`]). Following the newest, the cursor is on it.
+    fn seen_unread(&self) -> Vec<i64> {
+        match &self.open {
+            Some(open)
+                if self.looking_at(open.chat_id)
+                    && !self.busy()
+                    && self.focus == Focus::Messages
+                    && !self.chats.is_secret(open.chat_id) =>
+            {
+                open.read_by_seeing()
+            }
+            _ => Vec::new(),
         }
-        let id = open.cursor_id()?;
-        let msg = open.messages.get(&id)?;
-        (msg.mention && !msg.unplayed && !msg.outgoing && msg.state == SendState::Sent)
-            .then_some(id)
     }
 
     /// How long since the last key, by whichever clock says longer: the
@@ -5335,11 +5367,11 @@ impl App {
             return;
         };
         let chat_id = forum.chat_id;
-        // Viewing a message that mentions you reads the mention.
+        // Viewing a message reads its mention, and its reactions.
         if !self
             .chats
             .get(chat_id)
-            .is_some_and(|c| c.unread > 0 && c.mentions == 0)
+            .is_some_and(|c| c.unread > 0 && c.mentions == 0 && c.reactions == 0)
         {
             return;
         }
@@ -7741,6 +7773,15 @@ impl App {
             }
             (false, _) => Mentions::After(from),
         };
+        self.ask_mentions(ask);
+    }
+
+    /// Asks TDLib for the open chat's, or topic's, messages `ask` names,
+    /// which [`App::on_mentions`] goes to.
+    fn ask_mentions(&mut self, ask: Mentions) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
         open.mentions_asked = Some(ask);
         let general = self.forum.as_ref().map_or(topics::GENERAL, |f| f.general());
         self.tg.mentions(open.chat_id, open.topic, general, ask);
@@ -7749,6 +7790,17 @@ impl App {
     /// Messages in the open chat, or topic, that mention you or answer
     /// yours, unseen: what `gm` goes through.
     pub fn unread_mentions(&self) -> i32 {
+        self.open_count(|t| t.mentions, |c| c.mentions)
+    }
+
+    /// Messages of yours in the open chat, or topic, with reactions you
+    /// haven't seen: what `ge` goes through.
+    pub fn unread_reactions(&self) -> i32 {
+        self.open_count(|t| t.reactions, |c| c.reactions)
+    }
+
+    /// A count the open topic keeps, or else the open chat.
+    fn open_count(&self, of_topic: fn(&topics::Topic) -> i32, of_chat: fn(&Chat) -> i32) -> i32 {
         let Some(open) = &self.open else {
             return 0;
         };
@@ -7757,14 +7809,14 @@ impl App {
                 .forum
                 .as_ref()
                 .and_then(|f| f.get(topic))
-                .map_or(0, |t| t.mentions),
-            None => self.chats.get(open.chat_id).map_or(0, |c| c.mentions),
+                .map_or(0, of_topic),
+            None => self.chats.get(open.chat_id).map_or(0, of_chat),
         }
     }
 
-    /// TDLib's answer for `gm` or `gM`: the cursor goes to the mention it
-    /// asked for, unless the keys went elsewhere meanwhile. Ctrl-o comes
-    /// back.
+    /// TDLib's answer for `gm`, `gM` or `ge`: the cursor goes to the
+    /// message it asked for, unless the keys went elsewhere meanwhile.
+    /// Ctrl-o comes back.
     fn on_mentions(&mut self, place: (i64, Option<i32>), ask: Mentions, ids: Option<Vec<i64>>) {
         let Some(open) = self
             .open
@@ -7787,6 +7839,7 @@ impl App {
                 Mentions::Before(0) => lang::t("Nobody mentioned you here"),
                 Mentions::Before(_) => lang::t("No older mentions"),
                 Mentions::After(_) => lang::t("No newer mentions"),
+                Mentions::Reactions => lang::t("No unread reactions"),
             };
             self.status = Some(said.into());
             return;
@@ -18603,6 +18656,50 @@ mod tests {
     }
 
     #[test]
+    fn the_chat_isnt_read_for_its_row_while_it_has_unread_reactions() {
+        let mut app = test_app("forum-recount-reactions");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_unread(forum_id, 1);
+        app.chats.set_reactions(forum_id, 1);
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 120, 120)], 1)),
+        });
+        let recounted = |app: &App| app.forum.as_ref().unwrap().recounted;
+        assert_eq!(recounted(&app), 0, "viewing it could read them");
+        app.on_update(Update::ChatUnreadReactionCount(
+            tdlib_rs::types::UpdateChatUnreadReactionCount {
+                chat_id: forum_id,
+                unread_reaction_count: 0,
+            },
+        ));
+        assert_eq!(recounted(&app), 120);
+    }
+
+    #[test]
+    fn ge_counts_the_reactions_of_the_topic_open_not_the_whole_forum() {
+        let mut app = test_app("reactions-topic");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_reactions(forum_id, 1);
+        let reacted = ForumTopic {
+            unread_reaction_count: 1,
+            ..read_to(32, 120, 120)
+        };
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 120, 120), reacted], 2)),
+        });
+        let mut open = OpenChat::new(forum_id);
+        open.topic = Some(31);
+        app.open = Some(open);
+        assert_eq!(app.unread_reactions(), 0, "they're in another topic");
+        app.open.as_mut().unwrap().topic = Some(32);
+        assert_eq!(app.unread_reactions(), 1);
+    }
+
+    #[test]
     fn a_forum_tdlib_says_little_of_stops_counting_once_whats_after_the_chats_read_is_read() {
         let mut app = test_app("forum-recount-little-said");
         let (forum_id, read_to) = open_forum(&mut app);
@@ -21449,7 +21546,7 @@ mod tests {
         assert_eq!(cursor(&app), Some(older));
 
         // On screen, with nothing over it, it's read.
-        assert_eq!(app.mention_seen(), Some(older));
+        assert_eq!(app.seen_unread(), [older]);
         assert!(app.open.as_ref().unwrap().messages[&newer].mention);
 
         // Seen ones, from the cursor back, or on.
@@ -21485,19 +21582,19 @@ mod tests {
         let open = app.open.as_mut().unwrap();
         open.selected = Some(id);
         open.messages.get_mut(&id).unwrap().mention = true;
-        assert_eq!(app.mention_seen(), Some(id));
+        assert_eq!(app.seen_unread(), [id]);
 
         app.chat_info = Some(ChatInfo::new(1));
-        assert_eq!(app.mention_seen(), None, "a popup is over it");
+        assert!(app.seen_unread().is_empty(), "a popup is over it");
         app.chat_info = None;
         app.terminal_focused = false;
-        assert_eq!(app.mention_seen(), None, "nobody is there");
+        assert!(app.seen_unread().is_empty(), "nobody is there");
         app.terminal_focused = true;
         app.focus = Focus::Input;
-        assert_eq!(app.mention_seen(), None, "writing");
+        assert!(app.seen_unread().is_empty(), "writing");
         app.focus = Focus::Messages;
         app.open.as_mut().unwrap().loading = Some(Page::Around(id));
-        assert_eq!(app.mention_seen(), None, "on its way elsewhere");
+        assert!(app.seen_unread().is_empty(), "on its way elsewhere");
         app.open.as_mut().unwrap().loading = None;
         // Seeing a voice message isn't playing it.
         app.open
@@ -21507,7 +21604,7 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .unplayed = true;
-        assert_eq!(app.mention_seen(), None, "not played");
+        assert!(app.seen_unread().is_empty(), "not played");
 
         // Read all at once on another device.
         let chat = app.open.as_ref().unwrap().chat_id;
@@ -21527,7 +21624,182 @@ mod tests {
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         open.messages.get_mut(&2).unwrap().mention = true;
         open.selected = Some(2);
-        assert_eq!(app.mention_seen(), None);
+        assert!(app.seen_unread().is_empty());
+    }
+
+    /// Message `id` of the open chat, yours, with reactions you haven't seen.
+    fn reacted_to(app: &mut App, id: i64) {
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        (msg.outgoing, msg.unread_reactions) = (true, true);
+    }
+
+    fn reactions_unread(app: &App, id: i64) -> bool {
+        app.open.as_ref().unwrap().messages[&id].unread_reactions
+    }
+
+    #[test]
+    fn reactions_to_yours_are_read_once_the_cursor_is_on_them_in_front_of_you() {
+        let mut app = test_app("reactions-read");
+        app.focus = Focus::Messages;
+        let id = message_ids(&app)[2];
+        reacted_to(&mut app, id);
+        app.open.as_mut().unwrap().selected = Some(id);
+
+        app.chat_info = Some(ChatInfo::new(1));
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "a popup is over it");
+        app.chat_info = None;
+        app.terminal_focused = false;
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "nobody is there");
+        app.terminal_focused = true;
+        app.focus = Focus::Input;
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "writing");
+        app.focus = Focus::Messages;
+        app.open.as_mut().unwrap().selected = Some(message_ids(&app)[1]);
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "the cursor is elsewhere");
+
+        app.open.as_mut().unwrap().selected = Some(id);
+        assert_eq!(app.seen_unread(), [id]);
+        app.mark_seen();
+        assert!(!reactions_unread(&app, id), "viewed");
+        assert!(app.seen_unread().is_empty(), "once");
+
+        // Following the newest, the cursor is on it.
+        let newest = *message_ids(&app).last().unwrap();
+        reacted_to(&mut app, newest);
+        app.open.as_mut().unwrap().selected = None;
+        app.mark_seen();
+        assert!(!reactions_unread(&app, newest));
+
+        // In a secret chat it would start the timers of what's before it.
+        let mut app = test_app("reactions-secret");
+        open_chardy(&mut app, Some(SecretState::Ready));
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
+        open.selected = Some(2);
+        reacted_to(&mut app, 2);
+        app.mark_seen();
+        assert!(reactions_unread(&app, 2));
+    }
+
+    #[test]
+    fn the_cursor_on_an_album_reads_the_reactions_on_every_photo_of_it() {
+        let mut app = test_app("reactions-album");
+        app.focus = Focus::Messages;
+        let ids = message_ids(&app);
+        let (first, second) = (ids[1], ids[2]);
+        make_photo(&mut app, first, 50);
+        make_photo(&mut app, second, 60);
+        for id in [first, second] {
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.album, msg.state) = (7, SendState::Sent);
+        }
+        reacted_to(&mut app, second);
+        app.open.as_mut().unwrap().selected = Some(first);
+        assert_eq!(app.seen_unread(), [second]);
+        app.mark_seen();
+        assert!(!reactions_unread(&app, second), "one bubble, seen whole");
+    }
+
+    #[test]
+    fn unread_reactions_follow_tdlib() {
+        use tdlib_rs::enums::{MessageSender, ReactionType};
+        use tdlib_rs::types::{
+            MessageSenderUser, ReactionTypeEmoji, UnreadReaction, UpdateChatUnreadReactionCount,
+            UpdateMessageUnreadReactions,
+        };
+        let mut app = test_app("reactions-updates");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let heart = UnreadReaction {
+            r#type: ReactionType::Emoji(ReactionTypeEmoji {
+                emoji: "❤".into()
+            }),
+            sender_id: MessageSender::User(MessageSenderUser { user_id: 2 }),
+            is_big: false,
+        };
+        let update = |id, reactions: Vec<UnreadReaction>, count| {
+            Update::MessageUnreadReactions(UpdateMessageUnreadReactions {
+                chat_id,
+                message_id: id,
+                unread_reactions: reactions,
+                unread_reaction_count: count,
+            })
+        };
+        app.on_update(update(ids[1], vec![heart.clone()], 1));
+        app.on_update(update(ids[2], vec![heart], 2));
+        assert!(reactions_unread(&app, ids[1]) && reactions_unread(&app, ids[2]));
+        assert_eq!(app.chats.get(chat_id).unwrap().reactions, 2);
+        assert_eq!(app.unread_reactions(), 2);
+        app.focus = Focus::Messages;
+        assert!(screen(&mut app)[19].contains("ge reaction"), "hinted");
+
+        app.on_update(update(ids[1], Vec::new(), 1));
+        assert!(!reactions_unread(&app, ids[1]));
+        assert_eq!(app.chats.get(chat_id).unwrap().reactions, 1);
+
+        // Read all at once, elsewhere: TDLib may not say so of each.
+        app.on_update(Update::ChatUnreadReactionCount(
+            UpdateChatUnreadReactionCount {
+                chat_id,
+                unread_reaction_count: 0,
+            },
+        ));
+        assert!(!reactions_unread(&app, ids[2]));
+        assert_eq!(app.unread_reactions(), 0);
+        assert!(!screen(&mut app)[19].contains("ge reaction"));
+    }
+
+    #[test]
+    fn ge_goes_to_the_oldest_unread_reaction_and_drops_stale_answers() {
+        let mut app = test_app("reactions-ge");
+        app.focus = Focus::Messages;
+        let none = KeyModifiers::NONE;
+        let chat = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let (older, newer) = (ids[1], ids[3]);
+        let cursor = |app: &App| app.open.as_ref().unwrap().selected;
+
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Char('e'), none);
+        assert_eq!(
+            app.open.as_ref().unwrap().mentions_asked,
+            Some(Mentions::Reactions),
+            "asks TDLib"
+        );
+        // An answer for another chat, or to another question, moves nothing.
+        app.on_mentions((chat + 1, None), Mentions::Reactions, Some(vec![newer]));
+        app.on_mentions((chat, None), Mentions::Unread, Some(vec![newer]));
+        assert_eq!(cursor(&app), None);
+        // Nor one that comes while a popup holds the keys.
+        app.chat_info = Some(ChatInfo::new(chat));
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer]));
+        assert_eq!(cursor(&app), None);
+        app.chat_info = None;
+        app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer, older]));
+        assert_eq!(cursor(&app), Some(older), "the oldest");
+        assert!(app.jumps.can_go_back(), "Ctrl-o comes back");
+        // Once more, nobody asked.
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer]));
+        assert_eq!(cursor(&app), Some(older));
+
+        app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![]));
+        assert_eq!(app.status.as_deref(), Some("No unread reactions"));
+
+        // From the chat list, the chat under the cursor opens first.
+        app.focus = Focus::Chats;
+        app.open = None;
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Char('e'), none);
+        assert_eq!(app.focus, Focus::Messages);
+        let open = app.open.as_ref().expect("opened");
+        assert_eq!(open.mentions_asked, Some(Mentions::Reactions));
     }
 
     #[test]

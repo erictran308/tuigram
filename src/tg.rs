@@ -253,8 +253,8 @@ pub enum TgEvent {
         invite: Invite,
     },
     /// Messages in a chat, or a forum's topic, that mention you or answer
-    /// yours, as `ask` asked for them, for `gm` and `gM`; `None` if TDLib
-    /// couldn't say.
+    /// yours, or yours with unseen reactions, as `ask` asked for them, for
+    /// `gm`, `gM` and `ge`; `None` if TDLib couldn't say.
     Mentions {
         chat_id: i64,
         topic: Option<i32>,
@@ -344,7 +344,7 @@ pub enum Topic {
 }
 
 /// Which messages that mention you, or answer yours, `gm` and `gM` ask
-/// for.
+/// for, or which of yours with reactions `ge` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mentions {
     /// The ones you haven't seen.
@@ -353,6 +353,8 @@ pub enum Mentions {
     Before(i64),
     /// Seen or not, newer than this message.
     After(i64),
+    /// Yours with reactions you haven't seen.
+    Reactions,
 }
 
 impl Mentions {
@@ -361,7 +363,7 @@ impl Mentions {
     pub fn pick(self, ids: &[i64]) -> Option<i64> {
         let ids = ids.iter().copied();
         match self {
-            Mentions::Unread => ids.min(),
+            Mentions::Unread | Mentions::Reactions => ids.min(),
             Mentions::Before(from) => ids.filter(|&id| from == 0 || id < from).max(),
             Mentions::After(from) => ids.filter(|&id| id > from).min(),
         }
@@ -411,7 +413,7 @@ const LOCAL_SENDER_PAGES: usize = 10;
 /// Stickers a search in the sticker panel asks for.
 const STICKER_SEARCH_LIMIT: i32 = 100;
 /// Mentions `gm` and `gM` ask for at once, TDLib's most: `gm` goes to
-/// the oldest unseen one.
+/// the oldest unseen one, as `ge` to the oldest unseen reactions.
 const MENTIONS_PAGE: i32 = 100;
 /// Members an `@` completion asks for.
 const MEMBER_SEARCH_LIMIT: i32 = 20;
@@ -1016,8 +1018,8 @@ impl Tg {
 
     /// Asks for messages that mention you, or answer yours, in a chat or
     /// one of a forum's topics: those you haven't seen, or a page of all of
-    /// them from a message on, older or newer. The answer is
-    /// [`TgEvent::Mentions`].
+    /// them from a message on, older or newer; or those of yours with
+    /// reactions you haven't seen. The answer is [`TgEvent::Mentions`].
     /// `general` is the forum's General topic, where messages TDLib names
     /// no topic for are.
     pub fn mentions(&self, chat_id: i64, topic: Option<i32>, general: i32, ask: Mentions) {
@@ -1028,6 +1030,7 @@ impl Tg {
             Mentions::Unread => (enums::SearchMessagesFilter::UnreadMention, 0, 0),
             Mentions::Before(id) => (enums::SearchMessagesFilter::Mention, id, 0),
             Mentions::After(id) => (enums::SearchMessagesFilter::Mention, id, 1 - MENTIONS_PAGE),
+            Mentions::Reactions => (enums::SearchMessagesFilter::UnreadReaction, 0, 0),
         };
         self.task(async move {
             let search = |topic| {
