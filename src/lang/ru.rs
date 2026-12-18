@@ -608,6 +608,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // config.rs
         "not a file" => "это не файл",
         "bigger than" => "больше",
+        // global_search.rs
+        "from: only works in a chat's own / search" => "from: работает только в поиске по чату (/)",
         // images.rs
         "the image couldn't be decoded" => "не удалось декодировать изображение",
         // info.rs
@@ -964,6 +966,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Find a chat or person: a name, @username or t.me link" => {
             "Найти чат или человека: имя, @username или ссылка t.me"
         }
+        "Search every chat's messages, with has:, before: and after: too; Enter goes to one" => {
+            "Искать сообщения во всех чатах, также с has:, before: и after:; Enter переходит к сообщению"
+        }
         "What the chat is, and who's in it: Enter on someone writes to them" => {
             "Что это за чат и кто в нём: Enter на человеке — написать ему"
         }
@@ -1212,6 +1217,18 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Switch tabs in this popup" => "Вкладки этого окна",
         "Go ahead or not, when tuigram asks first" => {
             "Согласиться или нет, когда tuigram сначала спрашивает"
+        }
+        // ui/global_search.rs
+        " Search all chats " => " Поиск по всем чатам ",
+        " `Enter` open · `Esc` close " => " `Enter` открыть · `Esc` закрыть ",
+        "words, has:photo, after:2025-10-01" => "слова, has:photo, after:2025-10-01",
+        "Every chat but secret ones" => "Во всех чатах, кроме секретных",
+        "  type words to find in every chat · `arrows` choose · `Enter` go to it · `Esc` close" => {
+            "  слова для поиска во всех чатах · `стрелки` выбор · `Enter` перейти · `Esc` закрыть"
+        }
+        "  `arrows` try again · `Esc` close" => "  `стрелки` попробовать снова · `Esc` закрыть",
+        "  type words to find in every chat · `Esc` close" => {
+            "  слова для поиска во всех чатах · `Esc` закрыть"
         }
         // ui/info.rs
         "Couldn't get it" => "Не удалось получить",
@@ -1673,14 +1690,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` move · `Enter` open · `Esc` clear search · `/` search again · `i` write · `q` quit" => {
             "  `j/k` перемещение · `Enter` открыть · `Esc` сбросить поиск · `/` искать снова · `i` написать · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `Tab/Shift-Tab` папки · `/` поиск · `s` найти любого · `S` поиск сообщений · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `Ctrl-o/i` назад/вперёд · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `/` поиск · `s` найти любого · `S` поиск сообщений · `p` закрепить · `m` без звука · `a` архив · `R` прочитать · `I` инфо · `H` подсветить · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
-        "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `R` прочитать · `s` найти любого · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `S` search messages · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` перемещение · `Enter` открыть · `i` написать · `h` назад · `R` прочитать · `s` найти любого · `S` поиск сообщений · `I` инфо · `Ctrl-o/i` назад/вперёд · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  `n/N` older/newer match · `Esc` end search · `/` search again · `j/k` newer/older · `Enter` open/play media · `r` reply · `i` write · `h` back" => {
             "  `n/N` старее/новее · `Esc` конец поиска · `/` искать снова · `j/k` новее/старее · `Enter` открыть/играть · `r` ответить · `i` написать · `h` назад"
