@@ -1761,6 +1761,20 @@ impl OpenChat {
         vec![(id, msg)]
     }
 
+    /// The messages of the cursor's bubble that seeing reads
+    /// ([`Msg::read_by_seeing`]): reactions and a caption's mention sit on
+    /// whichever photo of an album they're on.
+    pub fn read_by_seeing(&self) -> Vec<i64> {
+        let Some(id) = self.cursor_id() else {
+            return Vec::new();
+        };
+        self.bubble(id)
+            .into_iter()
+            .filter(|(_, m)| m.read_by_seeing())
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// What `f` forwards: message `id`, or its whole album, as far as it
     /// was sent.
     pub fn forward_ids(&self, id: i64) -> Vec<i64> {
