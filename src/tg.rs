@@ -1403,7 +1403,7 @@ impl Tg {
     }
 
     /// Sends a message, its Markdown made formatting (see [`markdown`]), as
-    /// a reply to message `reply_to` if given. TDLib first reports it with a
+    /// a reply to `reply_to` if given, with its quote. TDLib first reports it with a
     /// temporary id (`updateNewMessage`), then `updateMessageSendSucceeded`
     /// or `…Failed`; one it refuses outright comes back as
     /// [`TgEvent::Refused`]. In a `secret` chat, links go without a preview
@@ -1414,12 +1414,12 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         text: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         secret: bool,
         schedule_at: Option<i32>,
     ) {
         let content = text_content(markdown(text.clone()), secret);
-        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let send = self.send_message(chat_id, topic, content, reply_to.clone(), schedule_at);
         let tx = self.tx.clone();
         self.task(async move {
             if let Err(e) = send.await {
@@ -1445,14 +1445,14 @@ impl Tg {
         &self,
         chat_id: i64,
         topic: Option<Topic>,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) {
         let content = enums::InputMessageContent::InputMessageDice(types::InputMessageDice {
             emoji: crate::dice::EMOJI.into(),
             clear_draft: true,
         });
-        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let send = self.send_message(chat_id, topic, content, reply_to.clone(), schedule_at);
         let tx = self.tx.clone();
         self.task(async move {
             if let Err(e) = send.await {
@@ -1479,7 +1479,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         text: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
     ) {
         let content = text_content(plain(text), false);
         self.send_content(chat_id, topic, content, reply_to, None);
@@ -1490,7 +1490,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         content: enums::InputMessageContent,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) {
         self.spawn(self.send_message(chat_id, topic, content, reply_to, schedule_at));
@@ -1501,7 +1501,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         content: enums::InputMessageContent,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) -> impl Future<Output = Result<enums::Message, types::Error>> + Send + 'static {
         let options = schedule_at.map(|send_date| types::MessageSendOptions {
@@ -1513,7 +1513,7 @@ impl Tg {
             )),
             ..Default::default()
         });
-        let reply_to = reply_to.map(reply_to_message);
+        let reply_to = reply_to.as_ref().map(reply_to_message);
         functions::send_message(
             chat_id,
             message_topic(topic),
@@ -1603,7 +1603,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         sticker: &Sticker,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
     ) {
         let content = enums::InputMessageContent::InputMessageSticker(types::InputMessageSticker {
             sticker: enums::InputFile::Id(types::InputFileId {
@@ -1746,7 +1746,7 @@ impl Tg {
         topic: Option<Topic>,
         groups: Vec<Vec<Upload>>,
         caption: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         as_files: bool,
     ) {
         let tx = self.tx.clone();
@@ -1768,7 +1768,7 @@ impl Tg {
                     .map(|upload| upload.content(caption.take()))
                     .collect();
                 let answers = reply_id.take();
-                let reply_to = answers.map(reply_to_message);
+                let reply_to = answers.as_ref().map(reply_to_message);
                 let result = if contents.len() == 1 {
                     let content = contents.remove(0);
                     let topic = message_topic(topic);
@@ -2624,8 +2624,8 @@ pub struct Unsent {
     pub files: Vec<String>,
     /// Their photos were to go as files (Ctrl-t).
     pub as_files: bool,
-    /// The message it answered.
-    pub reply_to: Option<i64>,
+    /// The message it answered, and what it quoted.
+    pub reply_to: Option<Reply>,
 }
 
 /// A file to send, and how Telegram shows it.
@@ -2971,10 +2971,50 @@ fn set_draft(keep: draft::Keep, client_id: i32) -> impl Future<Output = Result<(
     )
 }
 
-pub fn reply_to_message(message_id: i64) -> enums::InputMessageReplyTo {
+/// The message a new one answers, and the part of its text it quotes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub id: i64,
+    pub quote: Option<Quote>,
+}
+
+/// Part of a message's text a reply quotes: its words exactly as Telegram
+/// has them, with the formatting a quote keeps, and where they start in
+/// that text, in UTF-16 code units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    pub text: types::FormattedText,
+    pub position: i32,
+}
+
+impl Reply {
+    /// Message `id`, quoting nothing.
+    pub fn to(id: i64) -> Self {
+        Self { id, quote: None }
+    }
+
+    /// What a draft from TDLib answers, if a message of its own chat.
+    pub fn of(reply_to: &enums::InputMessageReplyTo) -> Option<Self> {
+        let enums::InputMessageReplyTo::Message(r) = reply_to else {
+            return None;
+        };
+        Some(Self {
+            id: r.message_id,
+            quote: r.quote.as_ref().map(|q| Quote {
+                text: q.text.clone(),
+                position: q.position,
+            }),
+        })
+    }
+}
+
+pub fn reply_to_message(reply: &Reply) -> enums::InputMessageReplyTo {
     enums::InputMessageReplyTo::Message(types::InputMessageReplyToMessage {
-        message_id,
-        quote: None,
+        message_id: reply.id,
+        quote: reply.quote.as_ref().map(|q| types::InputTextQuote {
+            text: q.text.clone(),
+            position: q.position,
+        }),
         checklist_task_id: 0,
     })
 }
@@ -3024,6 +3064,29 @@ pub fn quiet() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_tells_telegram_the_part_it_quotes() {
+        let quote = Quote {
+            text: plain("ga cũ".into()),
+            position: 20,
+        };
+        let quoting = Reply {
+            id: 5,
+            quote: Some(quote),
+        };
+        let enums::InputMessageReplyTo::Message(sent) = reply_to_message(&quoting) else {
+            panic!("a message of this chat");
+        };
+        assert_eq!(sent.message_id, 5);
+        let sent = sent.quote.expect("quoted");
+        assert_eq!((sent.text.text.as_str(), sent.position), ("ga cũ", 20));
+
+        let enums::InputMessageReplyTo::Message(sent) = reply_to_message(&Reply::to(5)) else {
+            panic!("a message of this chat");
+        };
+        assert!(sent.quote.is_none());
+    }
 
     fn socks(port: i32) -> types::Proxy {
         types::Proxy {

@@ -26,7 +26,7 @@ use crate::search::MessageSearch;
 use crate::secret::Destruct;
 use crate::service::Service;
 use crate::text;
-use crate::tg::{Mentions, Page, Topic};
+use crate::tg::{self, Mentions, Page, Topic};
 use crate::voice::Voice;
 
 /// Download the smallest size at least this big (TDLib's "x", ~800px), sharp
@@ -300,6 +300,9 @@ pub struct Msg {
     pub text: String,
     /// The text or caption as sent, without labels like "[File]". What `y` copies.
     pub source_text: String,
+    /// That text or caption as Telegram has it, before [`text::clean`]: what
+    /// a reply's quote is part of. None for what has neither (a poll, a die).
+    pub quotable: Option<types::FormattedText>,
     pub preview: Option<Preview>,
     /// The file Enter opens: the full photo, the video, the document…
     pub file: Option<MediaFile>,
@@ -439,6 +442,74 @@ impl Msg {
         }
     }
 
+    /// Part `range` (in bytes) of the text `v` shows, `source_text`, as a
+    /// reply's quote of the text Telegram has, without the spaces at its
+    /// ends. None where Telegram's text there isn't what's shown, which
+    /// [`text::clean`] took characters out of, or there's no such text.
+    pub fn quote(&self, range: Range<usize>) -> Option<tg::Quote> {
+        let quotable = self.quotable.as_ref()?;
+        let shown = self.source_text.get(range.clone())?;
+        let words = shown.trim();
+        if words.is_empty() {
+            return None;
+        }
+        let from = range.start + shown.len() - shown.trim_start().len();
+        let mut shown_at = 0;
+        let mut start = None;
+        for (at, c) in quotable.text.char_indices() {
+            if text::is_hidden(c) {
+                continue;
+            }
+            if shown_at == from {
+                start = Some(at);
+                break;
+            }
+            shown_at += c.len_utf8();
+        }
+        let start = start?;
+        // Hidden characters inside it would make it longer there.
+        if quotable.text.get(start..start + words.len()) != Some(words) {
+            return None;
+        }
+        let utf16 = |s: &str| i32::try_from(s.encode_utf16().count()).ok();
+        let position = utf16(&quotable.text[..start])?;
+        let end = position.checked_add(utf16(words)?)?;
+        let entities = quotable.entities.iter().filter_map(|e| {
+            use TextEntityType as T;
+            let e_end = e.offset.saturating_add(e.length);
+            let (from, to) = (e.offset.max(position), e_end.min(end));
+            let kept = match e.r#type {
+                T::Bold | T::Italic | T::Underline | T::Strikethrough | T::Spoiler => true,
+                // Half an emoji is no emoji.
+                T::CustomEmoji(_) => (from, to) == (e.offset, e_end),
+                _ => false,
+            };
+            (kept && from < to).then(|| types::TextEntity {
+                offset: from - position,
+                length: to - from,
+                r#type: e.r#type.clone(),
+            })
+        });
+        Some(tg::Quote {
+            text: types::FormattedText {
+                text: words.to_string(),
+                entities: entities.collect(),
+            },
+            position,
+        })
+    }
+
+    /// Telegram's text still has `quote`'s words where it says they are.
+    pub fn still_quotes(&self, quote: &tg::Quote) -> bool {
+        let Some(quotable) = &self.quotable else {
+            return false;
+        };
+        let words = quote.text.text.encode_utf16();
+        let start = usize::try_from(quote.position).unwrap_or(usize::MAX);
+        let there = quotable.text.encode_utf16().skip(start);
+        there.take(words.clone().count()).eq(words)
+    }
+
     /// It's drawn in an album's one bubble: a photo or video. Images sent
     /// as files are drawn one by one, each named, like other files.
     pub fn joins_album(&self) -> bool {
@@ -501,6 +572,7 @@ impl Msg {
         std::mem::swap(&mut self.editable, &mut body.editable);
         std::mem::swap(&mut self.formatted, &mut body.formatted);
         std::mem::swap(&mut self.voice, &mut body.voice);
+        std::mem::swap(&mut self.quotable, &mut body.quotable);
     }
 }
 
@@ -779,6 +851,8 @@ pub struct Replied {
     pub sender: Sender,
     pub outgoing: bool,
     pub snippet: String,
+    /// The part of it a reply quotes, picked with `v`.
+    pub quote: Option<tg::Quote>,
 }
 
 impl Replied {
@@ -788,6 +862,24 @@ impl Replied {
             sender: msg.sender,
             outgoing: msg.outgoing,
             snippet: msg.snippet(),
+            quote: None,
+        }
+    }
+
+    /// What TDLib is told a message answers.
+    pub fn reply(&self) -> tg::Reply {
+        tg::Reply {
+            id: self.id,
+            quote: self.quote.clone(),
+        }
+    }
+
+    /// A line of what's answered, for the bar over the composer: the part
+    /// quoted, as a reply's bubble shows it, else the message.
+    pub fn line(&self) -> String {
+        match &self.quote {
+            Some(quote) => one_line(&without_spoilers(&quote.text)),
+            None => self.snippet.clone(),
         }
     }
 }
@@ -818,6 +910,7 @@ pub struct ImageFile {
 struct Body {
     text: String,
     source_text: String,
+    quotable: Option<types::FormattedText>,
     preview: Option<Preview>,
     file: Option<MediaFile>,
     photo: Option<Preview>,
@@ -890,6 +983,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     let mut body = Body {
         text: content_text_as_sent(content, outgoing),
         source_text: String::new(),
+        quotable: None,
         preview: None,
         file: None,
         photo: None,
@@ -1121,6 +1215,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     }
     if let Some(source) = source {
         body.source_text = text::clean(&source.text);
+        body.quotable = Some(source.clone());
         body.formatted = source
             .entities
             .iter()
@@ -1378,6 +1473,7 @@ impl From<Message> for Msg {
             date: message.date,
             text: service.as_ref().map_or(body.text, |s| s.label(sender)),
             source_text: body.source_text,
+            quotable: body.quotable,
             preview: body.preview,
             file: body.file,
             photo: body.photo,
@@ -1538,10 +1634,10 @@ pub struct OpenChat {
     /// answers, or what was last kept as the draft since. Leaving keeps
     /// what's written only if it's something else, so a draft written on
     /// another device meanwhile isn't replaced by one nobody touched here.
-    pub draft: (String, Option<i64>),
-    /// The message the draft answers, while it's fetched to show over the
-    /// composer.
-    pub draft_reply: Option<i64>,
+    pub draft: (String, Option<tg::Reply>),
+    /// The message the draft answers, and its quote, while it's fetched to
+    /// show over the composer.
+    pub draft_reply: Option<tg::Reply>,
     /// What's being written under the messages, to send there.
     pub composer: ratatui_textarea::TextArea<'static>,
 }
@@ -1597,12 +1693,15 @@ impl OpenChat {
 
     /// What's written here: the composer's text, or during an edit what it
     /// held before, and the message it answers. Only spaces is nothing.
-    pub fn written(&self) -> (String, Option<i64>) {
+    pub fn written(&self) -> (String, Option<tg::Reply>) {
         let (text, reply) = match &self.editing {
-            Some(editing) => (editing.draft.clone(), editing.reply.as_ref().map(|r| r.id)),
+            Some(editing) => (
+                editing.draft.clone(),
+                editing.reply.as_ref().map(Replied::reply),
+            ),
             None => (
                 self.composer.lines().join("\n"),
-                self.reply.as_ref().map(|r| r.id).or(self.draft_reply),
+                (self.reply.as_ref().map(Replied::reply)).or(self.draft_reply.clone()),
             ),
         };
         let text = if text.trim().is_empty() {
@@ -1616,9 +1715,9 @@ impl OpenChat {
     /// What the message being sent answers: only the reply shown over the
     /// composer. One the draft had, whose message is still being fetched,
     /// isn't shown, and won't come over the next message either.
-    pub fn take_reply(&mut self) -> Option<i64> {
+    pub fn take_reply(&mut self) -> Option<tg::Reply> {
         self.draft_reply = None;
-        self.reply.take().map(|r| r.id)
+        self.reply.take().map(|r| r.reply())
     }
 
     /// Ctrl-z after a paste of file paths: takes back the files it
@@ -2070,9 +2169,11 @@ impl OpenChat {
         self.forget_replaced_view();
     }
 
-    pub fn set_content(&mut self, message_id: i64, content: &MessageContent) {
+    /// Message `message_id` now holds `content`. Returns whether a reply to
+    /// it lost its quote, which Telegram's text no longer has there.
+    pub fn set_content(&mut self, message_id: i64, content: &MessageContent) -> bool {
         let Some(msg) = self.messages.get_mut(&message_id) else {
-            return;
+            return false;
         };
         let body = body(content, msg.outgoing);
         let once = msg.destruct.is_some_and(|d| d.after == 0);
@@ -2085,7 +2186,7 @@ impl OpenChat {
         {
             *hidden.other = body;
             hidden.gone = true;
-            return;
+            return false;
         }
         msg.set_body(body);
         msg.service = Service::of(content);
@@ -2098,9 +2199,19 @@ impl OpenChat {
             self.viewing = None;
             self.opening = None;
         }
-        if let Some(reply) = self.reply.as_mut().filter(|r| r.id == message_id) {
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        let mut unquoted = false;
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id != message_id {
+                continue;
+            }
             reply.snippet = msg.snippet();
+            if reply.quote.as_ref().is_some_and(|q| !msg.still_quotes(q)) {
+                reply.quote = None;
+                unquoted = true;
+            }
         }
+        unquoted
     }
 
     /// Enter on a photo shown only while open: opens it until the cursor
@@ -3224,6 +3335,74 @@ pub(crate) mod tests {
         assert!(open.messages[&1].edited);
     }
 
+    /// A message whose content is `content`, as it arrives.
+    fn msg_of(content: &MessageContent) -> Msg {
+        let (_, mut msg) = page([1]).remove(0);
+        msg.set_body(body(content));
+        msg
+    }
+
+    /// The quote of `part` of the text `v` shows of `msg`.
+    fn quote_of(msg: &Msg, part: &str) -> Option<tg::Quote> {
+        let start = msg.source_text.find(part).expect("shown");
+        msg.quote(start..start + part.len())
+    }
+
+    #[test]
+    fn a_quote_is_the_text_telegram_has_at_its_utf16_position() {
+        use TextEntityType as T;
+        // A zero-width space the popup doesn't show, then letters of
+        // several bytes and an emoji of two UTF-16 units before the quote.
+        let text = "Chào\u{200B} bạn 👋, gặp ở ga cũ nhé";
+        let entities = vec![
+            entity(18, 4, T::Bold),
+            entity(20, 5, T::Url),
+            entity(26, 3, T::Italic),
+        ];
+        let msg = msg_of(&text_message(text, entities));
+        assert_eq!(msg.source_text, "Chào bạn 👋, gặp ở ga cũ nhé");
+
+        let quote = quote_of(&msg, " ga cũ ").expect("quoted");
+        assert_eq!(quote.text.text, "ga cũ", "without the spaces at its ends");
+        // C h à o ZWSP space b ạ n space 👋(2) , space g ặ p space ở space
+        assert_eq!(quote.position, 20);
+        let kept: Vec<_> = (quote.text.entities.iter())
+            .map(|e| (e.offset, e.length, e.r#type.clone()))
+            .collect();
+        assert_eq!(kept, [(0, 2, T::Bold)], "only formatting a quote keeps");
+    }
+
+    #[test]
+    fn a_captions_quote_counts_from_the_caption_not_its_label() {
+        let content = MessageContent::MessageDocument(types::MessageDocument {
+            document: types::Document {
+                file_name: "a.pdf".into(),
+                mime_type: "application/pdf".into(),
+                minithumbnail: None,
+                thumbnail: None,
+                document: types::File::default(),
+            },
+            caption: tg::plain("bản đồ ga cũ".into()),
+        });
+        let msg = msg_of(&content);
+        assert_eq!(msg.text, "[File: a.pdf] bản đồ ga cũ");
+        let quote = quote_of(&msg, "ga cũ").expect("quoted");
+        assert_eq!((quote.text.text.as_str(), quote.position), ("ga cũ", 7));
+    }
+
+    #[test]
+    fn a_part_shown_otherwise_than_telegram_has_it_is_no_quote() {
+        // The popup shows "gacũ"; Telegram's text has a character between.
+        let msg = msg_of(&text_message("ga\u{2060}cũ nhé", Vec::new()));
+        assert_eq!(quote_of(&msg, "gacũ"), None);
+        assert!(quote_of(&msg, "cũ").is_some(), "after it is fine");
+        assert_eq!(quote_of(&msg, " "), None, "nothing but spaces");
+        // A poll has no text Telegram quotes.
+        let mut poll = msg_of(&text_message("question", Vec::new()));
+        poll.quotable = None;
+        assert_eq!(quote_of(&poll, "question"), None);
+    }
+
     #[test]
     fn caption_links_line_up_after_a_label() {
         let caption = types::FormattedText {
@@ -3504,6 +3683,7 @@ pub(crate) mod tests {
                     date: 0,
                     text: format!("message {id}"),
                     source_text: format!("message {id}"),
+                    quotable: None,
                     preview: None,
                     file: None,
                     photo: None,

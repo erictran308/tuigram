@@ -1,5 +1,7 @@
 //! `v`: a message's text in a popup, to pick out part of it and copy that,
-//! the way vim's Visual mode does.
+//! the way vim's Visual mode does, or reply quoting it.
+
+use std::ops::Range;
 
 use crossterm::event::KeyCode;
 use ratatui::style::Style;
@@ -7,7 +9,8 @@ use ratatui_textarea::{CursorMove, DataCursor, TextArea, WrapMode};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The `v` popup over the messages: the text of one message, with a cursor
-/// that moves as in vim, `v` starting a selection and `y` copying it.
+/// that moves as in vim, `v` starting a selection, `y` copying it and `r`
+/// replying quoting it.
 pub struct TextSelect {
     pub chat_id: i64,
     pub message_id: i64,
@@ -229,6 +232,12 @@ impl TextSelect {
 
     /// What's selected, both ends included, as `y` copies it.
     pub fn selected(&self) -> Option<String> {
+        self.selected_range()
+            .map(|range| self.source[range].to_string())
+    }
+
+    /// Where what's selected is in [`Self::source`], in bytes.
+    pub fn selected_range(&self) -> Option<Range<usize>> {
         let anchor = self.anchor?;
         let cursor = self.text.cursor();
         let (start, end) = if cursor < anchor {
@@ -237,26 +246,16 @@ impl TextSelect {
             (anchor, cursor)
         };
         let end = self.after(end);
-        // Positions count characters; slicing takes bytes.
-        let byte =
-            |line: &str, col: usize| line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
-        let rows = &self.text.lines()[start.0..=end.0];
-        let last = rows.len() - 1;
-        let pieces: Vec<&str> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, line)| {
-                let from = if i == 0 { byte(line, start.1) } else { 0 };
-                let to = if i == last {
-                    byte(line, end.1)
-                } else {
-                    line.len()
-                };
-                &line[from..to]
-            })
-            .collect();
-        let text = pieces.join("\n");
-        (!text.is_empty()).then_some(text)
+        let lines = self.text.lines();
+        // Positions count characters in a line; the source is its lines
+        // joined by line breaks, in bytes.
+        let byte = |DataCursor(row, col): DataCursor| {
+            let line = &lines[row];
+            let before: usize = lines[..row].iter().map(|l| l.len() + 1).sum();
+            before + line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+        };
+        let range = byte(start)..byte(end);
+        (!range.is_empty()).then_some(range)
     }
 
     /// Has the text area highlight the selection from where `v` was pressed
