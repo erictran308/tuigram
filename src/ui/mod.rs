@@ -75,6 +75,7 @@ mod info;
 mod messages;
 mod motion;
 mod qr;
+mod scheduled;
 mod seen;
 mod select;
 mod stickers;
@@ -869,6 +870,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             chats: &app.chats,
         };
         draw_pinned(frame, chat_area, menu, open, &names, colors);
+    }
+    if let Some(menu) = &app.scheduled_menu {
+        scheduled::draw(frame, chat_area, menu, colors);
     }
     if app.media_menu.is_some() {
         draw_media(frame, chat_area, app, colors);
@@ -3500,6 +3504,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
+        _ if app.scheduled_menu.is_some() => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close"),
+        ),
         _ if app.media_menu.is_some() => {
             let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
                 && app.images.draws_photos();
@@ -5172,7 +5180,7 @@ mod tests {
     #[test]
     fn the_command_list_shows_every_command_and_marks_what_is_typed() {
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
             .draw(|f| draw_commands(f, f.area(), "lo", None, &colors))
             .unwrap();

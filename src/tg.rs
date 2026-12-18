@@ -101,6 +101,13 @@ pub enum TgEvent {
         request: u32,
         messages: Option<Vec<types::Message>>,
     },
+    /// A chat's messages waiting to be sent, for request number `request`;
+    /// `None` if TDLib couldn't send them.
+    Scheduled {
+        chat_id: i64,
+        request: u32,
+        messages: Option<Vec<types::Message>>,
+    },
     /// A page of a forum's topics, for request number `request`; `None`
     /// if TDLib couldn't send it.
     Topics {
@@ -1012,6 +1019,40 @@ impl Tg {
                 messages: Some(messages),
             });
         });
+    }
+
+    /// Fetches a chat's scheduled messages, as [`TgEvent::Scheduled`]
+    /// numbered `request`.
+    pub fn scheduled_messages(&self, chat_id: i64, request: u32) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let messages = match functions::get_chat_scheduled_messages(chat_id, client_id).await {
+                Ok(enums::Messages::Messages(found)) => {
+                    Some(found.messages.into_iter().flatten().collect())
+                }
+                Err(e) => {
+                    let _ = tx.send(TgEvent::Error(e.message));
+                    None
+                }
+            };
+            let _ = tx.send(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            });
+        });
+    }
+
+    /// Sends a scheduled message now. TDLib deletes the scheduled one
+    /// (`updateDeleteMessages`) and the chat gets it as a new message.
+    pub fn send_scheduled_now(&self, chat_id: i64, message_id: i64) {
+        self.spawn(functions::edit_message_scheduling_state(
+            chat_id,
+            message_id,
+            None,
+            self.client_id,
+        ));
     }
 
     /// Asks for messages that mention you, or answer yours, in a chat or
