@@ -158,6 +158,7 @@ enum Layer {
     Seen,
     WhoReacted,
     Select,
+    Comments,
     Menu,
     Picker,
     Resize,
@@ -805,6 +806,8 @@ pub enum PromptKind {
     Schedule,
     /// `:poll`: a line of the poll being made.
     Poll(PollStep),
+    /// `i` in a post's comments: a comment to send there.
+    Comment,
 }
 
 /// The prompt in the status bar. Searching chats filters the list as you
@@ -1160,6 +1163,8 @@ pub struct App {
     pending_g: bool,
     /// The message whose link `Y` asked for, by chat and id, until it comes.
     linking: Option<(i64, i64)>,
+    /// A channel post's comments, over the messages (`c`).
+    pub comments: Option<crate::comments::Comments>,
     /// Set once quitting started; we exit at this time even if TDLib never answers.
     pub quit_deadline: Option<Instant>,
     /// The terminal window has focus. Terminals that don't report focus
@@ -1328,6 +1333,7 @@ impl App {
             who_reacted_asked: 0,
             seen_asked: 0,
             linking: None,
+            comments: None,
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1835,6 +1841,29 @@ impl App {
                 query,
                 found,
             } => self.on_found((chat_id, topic), &query, found),
+            TgEvent::CommentThread {
+                chat_id,
+                message_id,
+                thread,
+            } => self.on_comment_thread(chat_id, message_id, thread),
+            TgEvent::ThreadHistory {
+                chat_id,
+                thread_id,
+                page,
+                messages,
+            } => {
+                if let Some(comments) = self
+                    .comments
+                    .as_mut()
+                    .filter(|c| c.wants(chat_id, thread_id, page))
+                {
+                    comments.open.loading = None;
+                    if let Some(messages) = messages {
+                        let page_of = messages.into_iter().map(|m| (m.id, m.into())).collect();
+                        comments.open.add_page(page, page_of);
+                    }
+                }
+            }
             TgEvent::Topics {
                 chat_id,
                 request,
@@ -2578,6 +2607,17 @@ impl App {
             Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
             // A scheduled message arrives again, as a new one, once it's sent.
             Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
+            Update::NewMessage(u)
+                if self.comments.as_ref().is_some_and(|c| {
+                    c.takes(u.message.chat_id, crate::comments::thread_of(&u.message))
+                }) =>
+            {
+                if let Some(comments) = self.comments.as_mut()
+                    && comments.open.at_newest
+                {
+                    comments.open.insert(u.message);
+                }
+            }
             Update::NewMessage(u) => {
                 // In a forum, its topic moves up, and the message shows
                 // only in it.
@@ -2644,12 +2684,8 @@ impl App {
                     }
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::MessageSendFailed(u) => {
@@ -2663,12 +2699,8 @@ impl App {
                     self.give_back_scheduled(&u.message, &u.error.message);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::File(u) => {
@@ -2677,8 +2709,10 @@ impl App {
                 }
             }
             Update::MessageContent(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_content(u.message_id, &u.new_content);
+                }
+                if let Some(open) = self.open.as_ref().filter(|o| o.chat_id == u.chat_id) {
                     // Edited to another photo, or to no photo at all.
                     let msg = open.messages.get(&u.message_id);
                     if self
@@ -2715,9 +2749,11 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_edited(u.message_id);
                     open.set_keyboard(u.message_id, u.reply_markup.as_ref());
+                }
+                if self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id) {
                     // Its buttons may be other ones now.
                     if self
                         .button_menu
@@ -2735,8 +2771,10 @@ impl App {
                 }
             }
             Update::MessageInteractionInfo(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_reactions(u.message_id, u.interaction_info.as_ref());
+                }
+                if self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id) {
                     self.refresh_reacted(u.chat_id, u.message_id);
                 }
             }
@@ -2799,8 +2837,10 @@ impl App {
                     self.seen = None;
                 }
                 self.asking_read.take_if(|&mut (c, m, _)| gone(&(c, m)));
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.remove(&u.message_ids);
+                }
+                if self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id) {
                     // A popup about one of them would act on a message
                     // that's gone.
                     let gone = |id: i64| u.message_ids.contains(&id);
@@ -2967,6 +3007,7 @@ impl App {
             Layer::Seen => self.on_seen_key(key, ctrl),
             Layer::WhoReacted => self.on_reacted_key(key),
             Layer::Select => self.on_select_key(key, ctrl),
+            Layer::Comments => self.on_comments_key(key),
             Layer::Menu => self.on_menu_key(key),
             Layer::Picker => self.on_picker_key(key, ctrl),
             Layer::Resize => self.on_resize_key(key, ctrl),
@@ -3180,6 +3221,11 @@ impl App {
             (self.seen.is_some(), Layer::Seen),
             (self.who_reacted.is_some(), Layer::WhoReacted),
             (self.text_select.is_some(), Layer::Select),
+            // Its own prompt, for a comment, takes keys over it.
+            (
+                self.comments.is_some() && self.prompt.is_none(),
+                Layer::Comments,
+            ),
             (self.menu.is_some(), Layer::Menu),
             (self.picker.is_some(), Layer::Picker),
             (self.resizing.is_some(), Layer::Resize),
@@ -3457,6 +3503,7 @@ impl App {
             (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
             (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
             (Focus::Messages, KeyCode::Char('Y')) => self.copy_message_link(),
+            (Focus::Messages, KeyCode::Char('c')) => self.open_comments(),
             (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
             (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
             (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
@@ -4412,6 +4459,8 @@ impl App {
             }
             PromptKind::Proxy if !submit => {}
             PromptKind::Proxy => self.ask_to_change_proxy(&query),
+            PromptKind::Comment if !submit || query.is_empty() => {}
+            PromptKind::Comment => self.send_comment(query),
             PromptKind::Schedule if !submit || query.is_empty() => {}
             PromptKind::Schedule => self.schedule_send(&query),
             PromptKind::Poll(_) if !submit => {}
@@ -5761,6 +5810,7 @@ impl App {
         self.seen = None;
         self.text_select = None;
         self.who_reacted = None;
+        self.comments = None;
     }
 
     /// Leaves the chat open, or the forum shown, telling TDLib.
@@ -6247,7 +6297,9 @@ impl App {
     /// Enter on a message Telegram didn't take sends it again, with the
     /// rest of its album. Returns whether the cursor was on one.
     fn resend_selected(&mut self) -> bool {
-        let Some(open) = self.open.as_ref() else {
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let in_comments = comments.is_some();
+        let Some(open) = comments.or(self.open.as_ref()) else {
             return false;
         };
         let Some((id, msg)) = open
@@ -6261,8 +6313,11 @@ impl App {
         };
         let (chat_id, ids) = (open.chat_id, open.retry_ids(*id));
         if !can_retry {
-            self.status =
-                Some(lang::t("Telegram won't take this message again: `d` deletes it").into());
+            self.status = Some(match in_comments {
+                // No `d` there.
+                true => lang::t("Telegram won't take this comment again: `y` copies it").into(),
+                false => lang::t("Telegram won't take this message again: `d` deletes it").into(),
+            });
         } else if let Some(why) = self.cant_send(chat_id) {
             self.status = Some(why);
         } else {
@@ -8391,6 +8446,7 @@ impl App {
             || self.seen.is_some()
             || self.text_select.is_some()
             || self.who_reacted.is_some()
+            || self.comments.is_some()
     }
 
     /// `false` if nothing could be started to open it, which is then said.
@@ -8594,6 +8650,111 @@ impl App {
                 self.status = Some(format!("{}{why}", lang::t("No link to this message: ")));
             }
         }
+    }
+
+    /// Where chat `chat_id`'s messages are shown: the chat open, and the
+    /// comments over it, which are messages of the discussion group.
+    fn shown_of(&mut self, chat_id: i64) -> impl Iterator<Item = &mut OpenChat> {
+        let comments = self.comments.as_mut().map(|c| &mut c.open);
+        let shown = self.open.as_mut().into_iter().chain(comments);
+        shown.filter(move |o| o.chat_id == chat_id)
+    }
+
+    /// `c`: a channel post's comments, over the messages, once TDLib says
+    /// where they are.
+    fn open_comments(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(id) = open.cursor_id() else {
+            return;
+        };
+        if open.messages.get(&id).is_none_or(|m| m.comments.is_none()) {
+            self.status = Some(lang::t("Only channel posts that take comments have them").into());
+            return;
+        }
+        self.comments = Some(crate::comments::Comments::new((open.chat_id, id)));
+        self.tg.comment_thread(open.chat_id, id);
+    }
+
+    /// Where the comments `c` asked for are: their newest page is asked for.
+    fn on_comment_thread(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        thread: Result<(i64, i64), String>,
+    ) {
+        let Some(comments) = self
+            .comments
+            .as_mut()
+            .filter(|c| c.post == (chat_id, message_id) && c.thread.is_none())
+        else {
+            return;
+        };
+        match thread {
+            Ok((group, thread_id)) => {
+                let page = comments.found(group, thread_id);
+                self.tg.thread_history(group, thread_id, page, HISTORY_PAGE);
+            }
+            Err(why) => {
+                self.comments = None;
+                self.status = Some(format!("{}{why}", lang::t("No comments: ")));
+            }
+        }
+    }
+
+    fn on_comments_key(&mut self, key: KeyEvent) {
+        let Some(comments) = self.comments.as_mut() else {
+            return;
+        };
+        let delta = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.comments = None;
+                return;
+            }
+            KeyCode::Char('i') if comments.thread.is_some() => {
+                self.open_prompt(PromptKind::Comment);
+                return;
+            }
+            KeyCode::Enter => {
+                self.resend_selected();
+                return;
+            }
+            KeyCode::Char('y') => {
+                let open = &comments.open;
+                let Some(msg) = open.cursor_id().and_then(|id| open.messages.get(&id)) else {
+                    return;
+                };
+                if let Some(why) = viewer::cant_copy(msg) {
+                    self.status = Some(why.into());
+                } else if msg.source_text.is_empty() {
+                    self.status = Some(lang::t("Nothing to copy in this message").into());
+                } else {
+                    let text = msg.source_text.clone();
+                    self.copy_target(Target::Text(text));
+                }
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Down => 1,
+            KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::Char('g') | KeyCode::Home => isize::MIN,
+            KeyCode::Char('G') | KeyCode::End => isize::MAX,
+            _ => return,
+        };
+        if let Some(page) = comments.move_cursor(delta)
+            && let Some((group, thread_id)) = comments.thread
+        {
+            self.tg.thread_history(group, thread_id, page, HISTORY_PAGE);
+        }
+    }
+
+    /// A comment typed in the prompt over the comments: it goes into their
+    /// thread, and TDLib's `updateNewMessage` brings it in.
+    fn send_comment(&mut self, text: String) {
+        let Some((group, thread_id)) = self.comments.as_ref().and_then(|c| c.thread) else {
+            return;
+        };
+        self.tg.send_comment(group, thread_id, text);
     }
 
     /// A message's id changed, as it does once it's sent: what's open about
@@ -12244,6 +12405,211 @@ mod tests {
         assert_eq!(list.tabs[0].1, 7);
         app.on_tg(update(&[]));
         assert!(app.who_reacted.is_none(), "nobody left to list");
+    }
+
+    #[test]
+    fn a_comment_follows_what_telegram_says_of_it_while_the_comments_are_up() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-updates");
+        app.focus = Focus::Messages;
+        let mut comments = crate::comments::Comments::new((-100, 7));
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        app.comments = Some(comments);
+        let comment = |id, state| types::Message {
+            is_outgoing: true,
+            sending_state: state,
+            topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                message_thread_id: 9,
+            })),
+            ..tdlib_text(-500, id, "nice post")
+        };
+        let state = |app: &App, id| {
+            let open = &app.comments.as_ref().unwrap().open;
+            open.messages.get(&id).map(|m| m.state)
+        };
+        let pending = || Some(enums::MessageSendingState::Pending(Default::default()));
+        let error = || types::Error {
+            code: 400,
+            message: "CHAT_WRITE_FORBIDDEN".into(),
+        };
+        let failed = |can_retry| {
+            Some(enums::MessageSendingState::Failed(
+                types::MessageSendingStateFailed {
+                    error: error(),
+                    can_retry,
+                    need_another_sender: false,
+                    need_another_reply_quote: false,
+                    need_drop_reply: false,
+                    required_paid_message_star_count: 0,
+                    retry_after: 0.0,
+                },
+            ))
+        };
+        let arrives = |app: &mut App, id| {
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: comment(id, pending()),
+            }));
+        };
+
+        // Sent: it's no longer on its way, under its real id.
+        arrives(&mut app, 50);
+        assert_eq!(state(&app, 50), Some(SendState::Pending));
+        app.on_update(Update::MessageSendSucceeded(
+            types::UpdateMessageSendSucceeded {
+                message: comment(51, None),
+                old_message_id: 50,
+            },
+        ));
+        assert_eq!(state(&app, 50), None);
+        assert_eq!(state(&app, 51), Some(SendState::Sent));
+
+        // Not sent: Enter sends it again, unless Telegram won't take it.
+        for (id, can_retry) in [(60, true), (70, false)] {
+            arrives(&mut app, id);
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message: comment(id + 1, failed(can_retry)),
+                old_message_id: id,
+                error: error(),
+            }));
+            assert_eq!(state(&app, id), None);
+            assert_eq!(state(&app, id + 1), Some(SendState::Failed { can_retry }));
+            app.status = None;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let refused = app.status.take();
+            assert_eq!(refused.is_none(), can_retry, "{refused:?}");
+        }
+
+        // Edited, reacted to, deleted.
+        app.on_update(Update::MessageContent(types::UpdateMessageContent {
+            chat_id: -500,
+            message_id: 51,
+            new_content: tdlib_text(-500, 51, "great post").content,
+        }));
+        app.on_update(Update::MessageEdited(types::UpdateMessageEdited {
+            chat_id: -500,
+            message_id: 51,
+            edit_date: 1,
+            reply_markup: None,
+        }));
+        let msg = &app.comments.as_ref().unwrap().open.messages[&51];
+        assert_eq!((msg.text.as_str(), msg.edited), ("great post", true));
+        app.on_update(Update::DeleteMessages(types::UpdateDeleteMessages {
+            chat_id: -500,
+            message_ids: vec![51],
+            is_permanent: true,
+            from_cache: false,
+        }));
+        assert_eq!(state(&app, 51), None);
+        assert_eq!(state(&app, 61), Some(SendState::Failed { can_retry: true }));
+    }
+
+    #[test]
+    fn y_copies_a_comment_unless_its_group_doesnt_allow_copying() {
+        let mut app = test_app("comments-copy");
+        app.focus = Focus::Messages;
+        let mut comments = crate::comments::Comments::new((-100, 7));
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        comments
+            .open
+            .add_page(Page::Latest, crate::messages::tests::page(1..=3));
+        app.comments = Some(comments);
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let copied = app.toast.take().map(|t| t.detail);
+        assert_eq!(copied.as_deref(), Some("message 3"));
+
+        let comments = app.comments.as_mut().unwrap();
+        comments.open.messages.get_mut(&3).unwrap().saveable = false;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.toast.is_none(), "nothing copied");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This chat doesn't allow copying its messages")
+        );
+        assert!(app.comments.is_some(), "the comments stay up");
+    }
+
+    #[test]
+    fn c_shows_a_channel_posts_comments_over_the_chat_and_i_writes_one() {
+        let mut app = test_app("comments");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let channel = open.chat_id;
+        let post = *open.messages.keys().next().unwrap();
+        open.selected = Some(post);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(app.comments.is_none(), "a message that takes none");
+        assert!(app.status.take().is_some());
+
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&post).unwrap().comments = Some(3);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let thread = |app: &App| app.comments.as_ref().and_then(|c| c.thread);
+        assert_eq!(thread(&app), None, "asked where they are");
+        let found = |message_id| TgEvent::CommentThread {
+            chat_id: channel,
+            message_id,
+            thread: Ok((-500, 9)),
+        };
+        app.on_tg(found(post + 1));
+        assert_eq!(thread(&app), None, "another post's answer");
+        app.on_tg(found(post));
+        assert_eq!(thread(&app), Some((-500, 9)));
+        assert_eq!(
+            app.comments.as_ref().unwrap().open.loading,
+            Some(Page::Latest)
+        );
+
+        // An answer to another page is dropped; the one asked for shows.
+        app.on_tg(TgEvent::ThreadHistory {
+            chat_id: -500,
+            thread_id: 9,
+            page: Page::Older(1),
+            messages: Some(Vec::new()),
+        });
+        let comments = app.comments.as_mut().unwrap();
+        assert_eq!(comments.open.loading, Some(Page::Latest));
+        comments.open.loading = None;
+        comments
+            .open
+            .add_page(Page::Latest, crate::messages::tests::page(1..=3));
+        let screen: Vec<String> = grid(&mut app, 120)
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        assert!(
+            screen.iter().any(|r| r.contains("message 3")),
+            "{screen:#?}"
+        );
+        let status = screen.last().unwrap();
+        assert!(status.contains("i write a comment"), "its keys: {status}");
+
+        // `i` writes a comment in the prompt, whose Esc leaves the comments up.
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(
+            app.prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == PromptKind::Comment)
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.prompt.is_none() && app.comments.is_some());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+
+        // Leaving the chat takes them away, and a late answer brings nothing.
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&post)
+            .unwrap()
+            .comments = Some(3);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        app.close_message_popups();
+        app.on_tg(found(post));
+        assert!(app.comments.is_none());
     }
 
     #[test]

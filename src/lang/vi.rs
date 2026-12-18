@@ -273,6 +273,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "tuigram không hiển thị được nội dung chỉ hiện khi mở"
         }
         "Nothing to open in this message" => "Tin nhắn này không có gì để mở",
+        "Telegram won't take this comment again: `y` copies it" => {
+            "Telegram sẽ không nhận lại bình luận này: `y` để sao chép"
+        }
         "Telegram won't take this message again: `d` deletes it" => {
             "Telegram sẽ không nhận lại tin nhắn này: `d` để xóa"
         }
@@ -972,6 +975,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "No link to this message: " => "Không có liên kết tới tin nhắn này: ",
         "Copy the text, a link, or the photo or file" => "Sao chép văn bản, liên kết, ảnh hoặc tệp",
+        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `Enter` sends one that failed again, `y` copies one, `Esc` closes" => {
+            "Xem bình luận của bài đăng kênh (💬 cạnh giờ): `j`/`k` di chuyển, `i` viết, `Enter` gửi lại bình luận bị lỗi, `y` sao chép, `Esc` đóng"
+        }
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
         "Show the text to select part of it and copy that" => {
             "Hiện văn bản để chọn một phần và sao chép"
@@ -1454,6 +1460,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` điền tiếp · `Enter` đính kèm · `Esc` hủy "
         }
         " PROXY " => " PROXY ",
+        "  `Enter` send it · `Esc` cancel " => "  `Enter` gửi · `Esc` hủy ",
+        " COMMENT " => " BÌNH LUẬN ",
+        "No comments: " => "Không có bình luận: ",
+        "Only channel posts that take comments have them" => {
+            "Chỉ bài đăng của kênh có bật bình luận mới có bình luận"
+        }
         " SCHEDULE " => " HẸN GIỜ ",
         "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
             "  HH:MM, YYYY-MM-DD HH:MM hoặc +N phút · `Enter` hẹn giờ · `Esc` hủy "
@@ -1537,6 +1549,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
         }
         "  `Esc` close" => "  `Esc` đóng",
+        "  `j/k` newer/older · `i` write a comment · `Enter` send one that failed again · `y` copy · `g/G` oldest/newest · `Esc` close" => {
+            "  `j/k` mới hơn/cũ hơn · `i` viết bình luận · `Enter` gửi lại bình luận bị lỗi · `y` sao chép · `g/G` cũ nhất/mới nhất · `Esc` đóng"
+        }
         " VISUAL " => " CHỌN ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
             "  `y` sao chép · `h/j/k/l` `w/b/e` `0/$` `g/G` dời điểm cuối · `v` hoặc `Esc` thôi chọn"

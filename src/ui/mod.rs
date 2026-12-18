@@ -838,6 +838,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         };
         who_reacted::draw(frame, chat_area, list, &names, colors);
     }
+    if app.comments.is_some() {
+        draw_comments(frame, chat_area, app, colors);
+    }
     if let (Some(menu), Some(open)) = (&app.pinned_menu, &app.open) {
         let names = messages::Names {
             users: &app.users,
@@ -3080,6 +3083,12 @@ fn draw_prompt(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 "  socks5://, http:// or t.me/proxy link · `Enter` use it, empty for none · `Esc` cancel ",
             ),
         ),
+        PromptKind::Comment => (
+            lang::t(" COMMENT "),
+            colors.insert,
+            " ",
+            lang::t("  `Enter` send it · `Esc` cancel "),
+        ),
         PromptKind::Schedule => (
             lang::t(" SCHEDULE "),
             colors.command,
@@ -3400,6 +3409,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 .as_ref()
                 .map_or("", |list| who_reacted::keys(list)[1]),
         ),
+        _ if app.comments.is_some() => (
+            normal,
+            lang::t(
+                "  `j/k` newer/older · `i` write a comment · `Enter` send one that failed again · `y` copy · `g/G` oldest/newest · `Esc` close",
+            ),
+        ),
         _ if app.text_select.as_ref().is_some_and(TextSelect::selecting) => (
             Span::from(lang::t(" VISUAL "))
                 .fg(colors.bg)
@@ -3657,6 +3672,39 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         None => {}
     }
     frame.render_widget(Line::from(spans), area);
+}
+
+/// A channel post's comments, over the messages: drawn as a chat of their
+/// own, with the discussion group's name over them.
+fn draw_comments(frame: &mut Frame, area: Rect, app: &mut App, colors: &Colors) {
+    let Some(comments) = app.comments.as_mut() else {
+        return;
+    };
+    let width = area.width.saturating_sub(4).clamp(area.width.min(20), 100);
+    let popup = center(area, width, area.height.saturating_sub(2));
+    frame.render_widget(Cover, popup);
+    let names = messages::Names {
+        users: &app.users,
+        chats: &app.chats,
+    };
+    // Nothing plays in it, and the mouse stays with the panes under it.
+    let (mut no_video, mut no_mouse) = (None, crate::mouse::Map::default());
+    messages::draw(
+        frame,
+        popup,
+        &mut comments.open,
+        None,
+        &names,
+        &mut app.images,
+        true,
+        false,
+        colors,
+        app.settings.block_gaps,
+        None,
+        &[],
+        &mut no_video,
+        &mut no_mouse,
+    );
 }
 
 fn center(area: Rect, width: u16, height: u16) -> Rect {
@@ -4599,6 +4647,7 @@ mod tests {
             album: 0,
             reactions: Vec::new(),
             can_list_reactions: false,
+            comments: None,
             keyboard: None,
             via_bot: 0,
             game: None,

@@ -690,6 +690,7 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         album: 0,
         reactions: Vec::new(),
         can_list_reactions: false,
+        comments: None,
         keyboard: None,
         via_bot: 0,
         game: None,

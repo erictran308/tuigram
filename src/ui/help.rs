@@ -140,6 +140,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("O", lang::key("Show the file in the file manager")),
             (
+                "c",
+                lang::key(
+                    "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `Enter` sends one that failed again, `y` copies one, `Esc` closes",
+                ),
+            ),
+            (
                 "v",
                 lang::key("Show the text to select part of it and copy that"),
             ),
