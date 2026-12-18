@@ -21,6 +21,11 @@ pub struct Map {
     pub message_rows: Vec<(u16, u16, i64)>,
     /// The composer.
     pub composer: Rect,
+    /// A post's comments, when they show, the post over them, and their box.
+    pub comments: Option<Rect>,
+    pub post: Option<Rect>,
+    pub comment_rows: Vec<(u16, u16, i64)>,
+    pub comment_box: Option<Rect>,
 }
 
 impl Map {
@@ -63,13 +68,32 @@ impl Map {
             .map(|(_, _, id)| *id)
     }
 
-    /// The wheel over the chat list, the topics or the history: which pane
-    /// it scrolls.
+    pub fn over_comment_box(&self, x: u16, y: u16) -> bool {
+        self.comment_box.is_some_and(|r| r.contains((x, y).into()))
+    }
+
+    /// The comment whose rows hold (x, y), if they show.
+    pub fn comment_at(&self, x: u16, y: u16) -> Option<i64> {
+        if !self.comments.is_some_and(|r| r.contains((x, y).into())) {
+            return None;
+        }
+        self.comment_rows
+            .iter()
+            .find(|(from, to, _)| (*from..*to).contains(&y))
+            .map(|(_, _, id)| *id)
+    }
+
+    /// The wheel over the chat list, the topics, the post over the
+    /// comments, the comments or the history: which pane it scrolls.
     pub fn pane_at(&self, x: u16, y: u16) -> Option<Pane> {
         if self.chats.contains((x, y).into()) {
             Some(Pane::Chats)
         } else if self.topics.is_some_and(|r| r.contains((x, y).into())) {
             Some(Pane::Topics)
+        } else if self.post.is_some_and(|r| r.contains((x, y).into())) {
+            Some(Pane::Post)
+        } else if self.comments.is_some_and(|r| r.contains((x, y).into())) {
+            Some(Pane::Comments)
         } else if self.history.contains((x, y).into()) {
             Some(Pane::Messages)
         } else {
@@ -89,6 +113,9 @@ pub enum Pane {
     Chats,
     Topics,
     Messages,
+    /// The post over the comments' popup.
+    Post,
+    Comments,
 }
 
 /// The `?` popup as drawn last frame: where its tabs and its rows are.

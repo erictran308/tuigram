@@ -273,15 +273,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "tuigram không hiển thị được nội dung chỉ hiện khi mở"
         }
         "Nothing to open in this message" => "Tin nhắn này không có gì để mở",
-        "Telegram won't take this comment again: `y` copies it" => {
-            "Telegram sẽ không nhận lại bình luận này: `y` để sao chép"
-        }
         "Telegram won't take this message again: `d` deletes it" => {
             "Telegram sẽ không nhận lại tin nhắn này: `d` để xóa"
         }
         "Can't reply to a message that wasn't sent" => "Không thể trả lời tin nhắn chưa gửi được",
         "The edit came while something else was open: e edits again" => {
             "Chưa chỉnh sửa được vì đang mở thứ khác: e để chỉnh sửa lại"
+        }
+        "The edit came after you left the messages: e edits again" => {
+            "Chưa chỉnh sửa được vì bạn đã rời khỏi khung tin nhắn: e để chỉnh sửa lại"
         }
         "You can't edit this message" => "Bạn không thể chỉnh sửa tin nhắn này",
         "Edit and lose some formatting?" => "Chỉnh sửa và mất một phần định dạng?",
@@ -975,8 +975,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "No link to this message: " => "Không có liên kết tới tin nhắn này: ",
         "Copy the text, a link, or the photo or file" => "Sao chép văn bản, liên kết, ảnh hoặc tệp",
-        "Show a channel post's comments (💬 by its time): `j`/`k` move, `i` writes one, `Enter` sends one that failed again, `y` copies one, `Esc` closes" => {
-            "Xem bình luận của bài đăng kênh (💬 cạnh giờ): `j`/`k` di chuyển, `i` viết, `Enter` gửi lại bình luận bị lỗi, `y` sao chép, `Esc` đóng"
+        "A channel post's comments (💬 by its time; l too, h if the list is on the right), beside the chat or in a popup: h/l go between, and the chat's keys work on them (i, r, R, e, d, v, y…); Esc closes" => {
+            "Bình luận của bài đăng trong kênh (💬 cạnh giờ; cả l, hoặc h nếu danh sách ở bên phải), bên cạnh cuộc trò chuyện hoặc trong cửa sổ bật lên: h/l để chuyển qua lại, các phím của cuộc trò chuyện dùng được cả ở đó (i, r, R, e, d, v, y…); Esc để đóng"
+        }
+        "In a post's comments as a popup: go between the post over them, which j/k then scroll, and the comments" => {
+            "Trong bình luận của bài đăng ở cửa sổ bật lên: chuyển qua lại giữa bài đăng ở trên, rồi j/k để cuộn nó, và các bình luận"
         }
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
         "Show the text to select part of it and copy that" => {
@@ -1368,6 +1371,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " [medium] " => " [vừa] ",
         " [large] " => " [lớn] ",
         "Video messages play on Space" => "Tin nhắn video phát khi nhấn Space",
+        "A post's comments in a popup, not beside the chat" => {
+            "Bình luận của bài đăng hiện trong cửa sổ nổi, không ở bên cạnh cuộc trò chuyện"
+        }
         " Look" => " Hiển thị",
         "Round corners (turn off if they look broken)" => "Bo tròn góc (tắt nếu trông bị lỗi)",
         "Round pills (needs a Nerd Font)" => "Nhãn bo tròn (cần Nerd Font)",
@@ -1443,6 +1449,30 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Press `i` to add a caption" => "Nhấn `i` để thêm chú thích",
         "Press `i` to write your reply" => "Nhấn `i` để viết trả lời",
         "Press `i` to write a message" => "Nhấn `i` để viết tin nhắn",
+        "  `j/k` newer/older · `i` write a comment · `r` reply · `R` react · `y` copy · `Esc` close · `h` back · `e` edit · `d` delete · `f` forward · `X` unreact · `gr` who reacted · `gs` who saw it · `Enter` open/play media · `a` attach · `p` paste · `gg/G` oldest/newest" => {
+            "  `j/k` mới hơn/cũ hơn · `i` viết bình luận · `r` trả lời · `R` thả cảm xúc · `y` sao chép · `Esc` đóng · `h` quay lại · `e` chỉnh sửa · `d` xóa · `f` chuyển tiếp · `X` gỡ cảm xúc · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `Enter` mở/phát · `a` đính kèm · `p` dán · `gg/G` cũ nhất/mới nhất"
+        }
+        "  `j/k` scroll · `Tab` or `Esc` the comments · `i` write a comment · `gg/G` top/bottom · `Ctrl-d/u` half page" => {
+            "  `j/k` cuộn · `Tab` hoặc `Esc` về bình luận · `i` viết bình luận · `gg/G` đầu/cuối · `Ctrl-d/u` nửa trang"
+        }
+        ":{name} is for the chat, not its comments" => {
+            ":{name} dành cho cuộc trò chuyện, không dành cho bình luận"
+        }
+        "Not sent ({why}): it's back where you wrote it" => {
+            "Chưa gửi được ({why}): nội dung đã được trả lại chỗ bạn viết"
+        }
+        "That message isn't among these comments" => {
+            "Tin nhắn đó không nằm trong các bình luận này"
+        }
+        "Web apps open from a chat, not its comments" => {
+            "Ứng dụng web mở từ cuộc trò chuyện, không phải từ bình luận"
+        }
+        "Write a comment… · `Tab` for stickers" => "Viết bình luận… · `Tab` để chọn nhãn dán",
+        "sent anonymously, as the group " => "gửi ẩn danh, dưới danh nghĩa nhóm ",
+        "sent as {name} " => "gửi dưới danh nghĩa {name} ",
+        "sent as one of your channels " => "gửi dưới danh nghĩa một kênh của bạn ",
+        "Press `i` to write a comment" => "Nhấn `i` để viết bình luận",
+        "no comments yet" => "chưa có bình luận",
         "File, uncompressed" => "Tệp, không nén",
         "↩ Reply to " => "↩ Trả lời ",
         "✎ Edit message" => "✎ Chỉnh sửa tin nhắn",
@@ -1460,9 +1490,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` điền tiếp · `Enter` đính kèm · `Esc` hủy "
         }
         " PROXY " => " PROXY ",
-        "  `Enter` send it · `Esc` cancel " => "  `Enter` gửi · `Esc` hủy ",
-        " COMMENT " => " BÌNH LUẬN ",
-        "No comments: " => "Không có bình luận: ",
+        "No comments: {why}" => "Không có bình luận: {why}",
+        "Still asking Telegram where the comments are" => "Đang hỏi Telegram bình luận nằm ở đâu",
+        "What you wrote in the comments waits for c on their post" => {
+            "Những gì bạn viết trong bình luận sẽ còn đó khi bấm c trên bài đăng"
+        }
+        "Its post was deleted: Esc closes the comments" => {
+            "Bài đăng đã bị xoá: Esc để đóng bình luận"
+        }
         "Only channel posts that take comments have them" => {
             "Chỉ bài đăng của kênh có bật bình luận mới có bình luận"
         }
@@ -1549,9 +1584,6 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
         }
         "  `Esc` close" => "  `Esc` đóng",
-        "  `j/k` newer/older · `i` write a comment · `Enter` send one that failed again · `y` copy · `g/G` oldest/newest · `Esc` close" => {
-            "  `j/k` mới hơn/cũ hơn · `i` viết bình luận · `Enter` gửi lại bình luận bị lỗi · `y` sao chép · `g/G` cũ nhất/mới nhất · `Esc` đóng"
-        }
         " VISUAL " => " CHỌN ",
         "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
             "  `y` sao chép · `h/j/k/l` `w/b/e` `0/$` `g/G` dời điểm cuối · `v` hoặc `Esc` thôi chọn"
@@ -1642,6 +1674,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "`gm` mention" => "`gm` lượt nhắc đến",
         "`Enter` send again" => "`Enter` gửi lại",
+        "`Tab` post" => "`Tab` bài đăng",
+        "`l` comments" => "`l` bình luận",
+        "`h` comments" => "`h` bình luận",
         "chat list" => "danh sách trò chuyện",
         "  Closing… (q again to force)" => "  Đang đóng… (nhấn q lần nữa để thoát ngay)",
         "  Downloading… opens when done" => "  Đang tải xuống… sẽ mở khi xong",
@@ -1733,6 +1768,9 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
         // app.rs
         "A channel with {n} members." => &["Kênh có {n} người đăng ký."],
         "A group with {n} members." => &["Nhóm có {n} thành viên."],
+        "Not sent ({why}): it's back where you wrote it, but for {n} files that are gone" => &[
+            "Chưa gửi được ({why}): nội dung đã được trả lại chỗ bạn viết, trừ {n} tệp không còn nữa",
+        ],
         // attach.rs
         // buttons.rs
         // chats.rs
@@ -1780,6 +1818,7 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
         "{n} pinned" => &["{n} tin nhắn đã ghim"],
         // ui/mod.rs
         "{n} people are {doing}…" => &["{n} người {doing}…"],
+        "{n} comments" => &["{n} bình luận"],
         "  topics {n} columns" => &["  chủ đề: {n} cột"],
         // ui/select.rs
         // ui/stickers.rs

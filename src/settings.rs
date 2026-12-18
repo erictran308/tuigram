@@ -67,6 +67,9 @@ pub struct Settings {
     pub language: String,
     /// How big a video message plays on Space; see [`VideoNoteSize`].
     pub video_note_size: VideoNoteSize,
+    /// A channel post's comments come up in a popup over the chat, not in
+    /// a pane beside it. A window too narrow for both has the popup anyway.
+    pub comments_in_popup: bool,
     /// The chat list's share of the window's width, in percent. Ctrl-r
     /// changes it; see [`Settings::list_width`].
     pub chat_list_width: u16,
@@ -107,6 +110,7 @@ impl Default for Settings {
             chat_list_side: Side::Left,
             language: "en".into(),
             video_note_size: VideoNoteSize::Small,
+            comments_in_popup: false,
             chat_list_width: DEFAULT_LIST_WIDTH,
             topics_width: DEFAULT_TOPICS_WIDTH,
             accept_secret_chats: false,
@@ -272,6 +276,7 @@ mod tests {
             normal_after_send: true,
             language: "en".into(),
             video_note_size: VideoNoteSize::Medium,
+            comments_in_popup: true,
             wrap_composer: false,
             block_gaps: false,
             chat_gaps: false,
@@ -286,7 +291,7 @@ mod tests {
         settings.save(&file).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap().trim(),
-            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_text = \"chat\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nunread_first = true\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
+            "theme = \"latte\"\ncorners = \"square\"\nnerd_font = true\nanimations = false\nhighlighted_chats = [-1001234567890, 42]\nnotifications = \"off\"\nnotification_text = \"chat\"\nnotification_sound = \"chime\"\nsound_when_focused = true\nnormal_after_send = true\nwrap_composer = false\nblock_gaps = false\nchat_gaps = false\nunread_first = true\nchat_list_side = \"right\"\nlanguage = \"en\"\nvideo_note_size = \"medium\"\ncomments_in_popup = true\nchat_list_width = 40\ntopics_width = 26\naccept_secret_chats = true"
         );
         assert_eq!(Settings::load(&file).unwrap(), settings);
 

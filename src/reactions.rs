@@ -237,6 +237,8 @@ impl From<AvailableReactions> for Available {
 /// The `R` popup: a grid of emoji for the message under the cursor. Enter
 /// adds the one under the cursor, or takes it back if you already had.
 pub struct ReactMenu {
+    /// The chat the message is in, and the message.
+    pub chat_id: i64,
     pub message_id: i64,
     /// The message on one line, so it's clear which one gets the reaction.
     pub snippet: String,
@@ -254,8 +256,9 @@ pub struct ReactMenu {
 }
 
 impl ReactMenu {
-    pub fn new(message_id: i64, snippet: String) -> Self {
+    pub fn new(chat_id: i64, message_id: i64, snippet: String) -> Self {
         Self {
+            chat_id,
             message_id,
             snippet,
             choices: None,
@@ -480,14 +483,14 @@ mod tests {
 
     #[test]
     fn joined_emoji_are_left_out_of_the_popup_unless_theyre_yours() {
-        let mut menu = ReactMenu::new(1, "hi".into());
+        let mut menu = ReactMenu::new(1, 1, "hi".into());
         menu.set_choices(strings(&["👍", "❤‍🔥", "👨‍💻"]), &strings(&["👨‍💻"]));
         assert_eq!(menu.shown(), ["👍", "👨‍💻"]);
     }
 
     #[test]
     fn the_cursor_starts_on_your_reaction_and_goes_back_there_after_a_search() {
-        let mut menu = ReactMenu::new(1, "hi".into());
+        let mut menu = ReactMenu::new(1, 1, "hi".into());
         menu.set_choices(strings(&["👍", "❤", "🔥"]), &strings(&["🔥", "❤"]));
         assert_eq!(menu.current(), Some("❤"), "the first of yours in the grid");
         menu.edit_query(|q| q.push_str("thumbs"));
@@ -510,7 +513,7 @@ mod tests {
 
     #[test]
     fn the_cursor_stays_in_the_grid_and_a_new_search_starts_at_the_top() {
-        let mut menu = ReactMenu::new(1, "hi".into());
+        let mut menu = ReactMenu::new(1, 1, "hi".into());
         assert_eq!(menu.current(), None);
         menu.set_choices(strings(&["👍", "❤", "🔥", "💔"]), &[]);
         menu.move_by(COLUMNS as isize);
