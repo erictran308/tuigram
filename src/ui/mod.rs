@@ -17,7 +17,7 @@ use crate::app::{
 };
 use crate::attach::{self, Attachment, Kind};
 use crate::buttons::ButtonMenu;
-use crate::chats::{Badge, Chat, SendsAs};
+use crate::chats::{Badge, Chat, Chats, MUTE_FOR, MuteMenu, SendsAs};
 use crate::chime::Sounds;
 use crate::complete::Completion;
 use crate::config;
@@ -835,6 +835,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         let current = app.chats.auto_delete(menu.chat_id);
         let with = app.chats.title(menu.chat_id).unwrap_or_default();
         draw_timer(frame, chat_area, menu, with, current, colors);
+    }
+    if let Some(menu) = &app.mute_menu {
+        draw_mute(frame, chat_area, menu, &app.chats, colors);
     }
     if let Some(key) = &app.key_view {
         draw_key(frame, chat_area, key, colors);
@@ -2324,6 +2327,56 @@ fn draw_timer(
     );
 }
 
+/// The `m` popup: the chat, under what Telegram says about it as a
+/// [`Confirm`] has it, then how long to mute it for.
+fn draw_mute(frame: &mut Frame, area: Rect, menu: &MuteMenu, chats: &Chats, colors: &Colors) {
+    let title = lang::t(" Mute notifications ");
+    let keys = lang::t(" `Enter` mute · `Esc` cancel ");
+    let width = (title.width().max(hint_width(keys)) + 4).max(36);
+    let width = width.min(usize::from(area.width)) as u16;
+    let room = confirm_room(width);
+    let mut lines = Vec::new();
+    if let Some(badge) = chats.badge(menu.chat_id) {
+        let style = match badge {
+            Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
+            Badge::Official => Style::new().fg(colors.accent),
+        };
+        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
+            lines.push(Line::styled(format!(" {row}"), style));
+        }
+    }
+    let name = crate::messages::one_line(chats.title(menu.chat_id).unwrap_or_default());
+    lines.push(Line::from(format!(" {}", truncate(&name, room))).bold());
+    lines.push(Line::default());
+    let rows = MUTE_FOR.len() as u16;
+    let popup = center(area, width, lines.len() as u16 + rows + 2);
+    let block = popup_block(title, keys, colors);
+    let inner = block.inner(popup);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(block, popup);
+    let [about, list] =
+        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Fill(1)])
+            .areas(inner);
+    frame.render_widget(Paragraph::new(lines), about);
+    let items: Vec<ListItem> = MUTE_FOR
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, words))| {
+            let bar = if i == menu.selected {
+                Span::from("▌").fg(colors.accent)
+            } else {
+                Span::from(" ")
+            };
+            ListItem::new(Line::from(vec![bar, Span::from(lang::t(words))]))
+        })
+        .collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(colors.selection)),
+        list,
+        &mut ListState::default().with_selected(Some(menu.selected)),
+    );
+}
+
 /// The `:key` popup: the picture Telegram's apps draw from a secret chat's
 /// key, two columns a pixel so it's square, with the key in numbers beside
 /// it, and what to do with them.
@@ -3450,6 +3503,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         _ if app.timer_menu.is_some() => (
             normal,
             lang::t("  `j/k` choose · `Enter` set the timer · `Esc` cancel"),
+        ),
+        _ if app.mute_menu.is_some() => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` mute for that long · `Esc` cancel"),
         ),
         _ if app.key_view.is_some() => (normal, lang::t("  `Enter` or `Esc` close")),
         _ if app

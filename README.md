@@ -33,7 +33,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Forward.** `f` sends the selected message, or a whole album, to another chat, with "Forwarded from" as in Telegram.
 - **Polls and link previews.** Polls show their answers, and how people voted once you have; `Enter` votes. Links show the page's title and a few lines of it, under the site they really go to, beside a small picture where the terminal shows images.
 - **Write faster.** `@` and a few letters suggests people in the group, `:` and a few letters suggests emoji (`:tada` 🎉), and `/` starting a message lists the bots' commands; `Tab` puts one in.
-- **Pin, mute, archive.** `p` pins a chat to the top, `m` mutes it and `a` archives it, on Telegram, so your other devices follow.
+- **Pin, mute, archive.** `p` pins a chat to the top, `m` mutes it, for an hour, 8 hours, 2 days or for good, and `a` archives it, on Telegram, so your other devices follow.
 - **Drafts.** What you leave written in a chat stays there as its draft, on your phone too, and the chat list shows it in place of the last message. Come back and it's in the composer, reply and all.
 - **Works where Telegram is blocked.** `:proxy` takes a SOCKS5, HTTP or MTProto proxy (a `t.me/proxy` link in a message asks to use it), and the status bar says while tuigram is offline or connecting. [More below](#proxy).
 - **Not sent? Send again.** A message that didn't go out says "not sent", and `Enter` sends it again.
@@ -200,7 +200,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `/` | Search chat names, or messages in the open chat. In a chat, filters go with the words: `from:@alice` (or `from:me`, or part of a name), `has:photo` (also `video`, `media`, `file`, `link`, `voice`, `gif`, `audio`), `before:2025-10-01` and `after:2025-09-01` (that day counts), e.g. `/from:@alice has:photo trail`. `Tab` finishes a filter's name and what it takes. A `has:photo`, `has:video`, `has:media` or `has:note` search shows a grid of previews: `h`/`l` a cell, `j`/`k` a row, `Ctrl-d/u` a page, `-`/`=` change the columns (3 to 5) |
 | `n` / `N` | Next older / newer match |
 | `H` | Highlight a chat |
-| `p` / `m` | Pin the selected chat to the top, or mute it, on Telegram, so your phone shows the same; again to undo. Pinned chats show 📌, muted ones 🔕 and a grey unread count |
+| `p` / `m` | Pin the selected chat to the top, or mute it (`m` asks for how long: an hour, 8 hours, 2 days or for good), on Telegram, so your phone shows the same; again to undo. Pinned chats show 📌, muted ones 🔕 and a grey unread count |
 | `a` | Archive the selected chat, or in the archive, move it back to the main list |
 | `R` | Mark every message in the selected chat as read, without opening it (asks first: `y` confirms): Telegram marks it read on all your devices, and a chat you marked as unread by hand loses its marker too. A forum is read topic by topic: `R` on a topic in its topics reads that one. A secret chat is read by opening it, so its self-destruct timers don't start unseen. The cursor goes on to the next unread chat below that `R` can read, so it goes down the list one chat after another, or else stays on its row (with **Unread chats first** on, the chat read drops below the unread ones) |
 | `s` | Find a chat or person: type a name, an `@username` or a `t.me` link, then `Enter` opens it. In a public group or channel you're not in, `i` asks to join |

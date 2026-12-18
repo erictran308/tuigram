@@ -237,6 +237,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "В канал пишут только его администраторы",
         "Scheduled for {when}" => "Запланировано на {when}",
+        "Muted until {when}: {chat}" => "Уведомления выключены до {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram планирует сообщения не больше чем на год вперёд"
         }
@@ -515,6 +516,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This button's link isn't a web address" => "Ссылка этой кнопки — не веб-адрес",
         "Open link" => "Открыть ссылку",
         // chats.rs
+        "For 1 hour" => "На 1 час",
+        "For 8 hours" => "На 8 часов",
+        "For 2 days" => "На 2 дня",
+        "Forever" => "Навсегда",
         "typing" => "печатает",
         "several|typing" => "печатают",
         "recording a video" => "записывает видео",
@@ -995,7 +1000,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pin or unpin the chat (on all your devices)" => {
             "Закрепить / открепить чат (на всех устройствах)"
         }
-        "Mute or unmute the chat" => "Выключить / включить уведомления чата",
+        "Mute the chat (asks for how long), or unmute it" => {
+            "Выключить уведомления чата (спросит, на сколько) или включить их"
+        }
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
         "Mark the whole chat as read (asks first), and go to the next unread one" => {
             "Отметить весь чат прочитанным (сначала спросит) и перейти к следующему непрочитанному"
@@ -1469,6 +1476,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Self-destruct timer · " => " Таймер самоуничтожения · ",
         " `Enter` set · `Esc` cancel " => " `Enter` задать · `Esc` отмена ",
+        " Mute notifications " => " Выключить уведомления ",
+        " `Enter` mute · `Esc` cancel " => " `Enter` выключить · `Esc` отмена ",
         " Make the window bigger to compare the key." => " Увеличьте окно, чтобы сверить ключ.",
         "Make the window bigger to read all of this." => {
             "Увеличьте окно, чтобы прочитать всё целиком."
@@ -1631,6 +1640,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` set the timer · `Esc` cancel" => {
             "  `j/k` выбор · `Enter` задать таймер · `Esc` отмена"
+        }
+        "  `j/k` choose · `Enter` mute for that long · `Esc` cancel" => {
+            "  `j/k` выбор · `Enter` выключить уведомления на это время · `Esc` отмена"
         }
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
