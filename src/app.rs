@@ -29,6 +29,7 @@ use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
 use crate::config::{self, ApiKeys};
 use crate::draft::{self, Draft};
+use crate::global_search::{GlobalSearch, Hit};
 use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
@@ -162,6 +163,7 @@ enum Layer {
     Select,
     Menu,
     Picker,
+    GlobalSearch,
     Resize,
     Prompt,
     Stickers,
@@ -1139,6 +1141,11 @@ pub struct App {
     pub text_select: Option<TextSelect>,
     /// `f` to forward a message, or `s` to find a chat to open.
     pub picker: Option<ChatPicker>,
+    /// `S`: every chat's messages searched at once.
+    pub global_search: Option<GlobalSearch>,
+    /// The last page `S` asked for, counted across searches and popups,
+    /// so an answer to an older one is dropped.
+    global_asked: u32,
     /// A chat being looked up to open. Opening another chat meanwhile
     /// drops the answer.
     pub finding: Option<Finding>,
@@ -1349,6 +1356,8 @@ impl App {
             asking_read: None,
             text_select: None,
             picker: None,
+            global_search: None,
+            global_asked: 0,
             finding: None,
             opening_web_app: None,
             web_app: None,
@@ -1548,6 +1557,7 @@ impl App {
             {
                 self.tg.find_chats(query);
             }
+            self.search_everywhere(Instant::now());
             if let Some(chat_id) = self.focused().map(|o| o.chat_id)
                 && let Some(query) = self
                     .completion
@@ -1625,7 +1635,7 @@ impl App {
             let deadline = self.quit_deadline;
             // Wakes up to take the toast down, to go offline when idle, to
             // send notifications that had to wait, to search Telegram once
-            // typing in the `s` picker pauses, to count down messages that
+            // typing in the `s` picker or `S` pauses, to count down messages that
             // self-destruct, to follow a voice message playing, and to move
             // what's animated on.
             let countdown = self
@@ -1663,6 +1673,9 @@ impl App {
                 self.online.then_some(self.last_input + IDLE_AFTER),
                 self.notifier.next_at(),
                 self.picker.as_ref().and_then(ChatPicker::search_at),
+                self.global_search
+                    .as_ref()
+                    .and_then(GlobalSearch::search_at),
                 self.completion.as_ref().and_then(Completion::search_at),
                 self.tmux_check_at,
                 // The status bar stops saying a web app is opening.
@@ -1823,6 +1836,12 @@ impl App {
                     picker.edit_query(|q| q.push_str(text.trim()), Instant::now());
                 }
             }
+            Event::Paste(text) if self.layer() == Layer::GlobalSearch => {
+                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                if let Some(search) = self.global_search.as_mut() {
+                    search.edit_query(|q| q.push_str(text.trim()), Instant::now());
+                }
+            }
             Event::Paste(text) if self.prompt.is_some() => {
                 if let Some(prompt) = self.prompt.as_mut() {
                     prompt.input.insert_str(text.replace(['\r', '\n'], " "));
@@ -1904,6 +1923,20 @@ impl App {
                 query,
                 found,
             } => self.on_found((chat_id, topic), &query, found),
+            TgEvent::FoundEverywhere {
+                request,
+                query,
+                page,
+            } => {
+                let page =
+                    page.map(|(messages, next)| (messages.iter().map(Hit::of).collect(), next));
+                if let Some(search) = self.global_search.as_mut()
+                    && search.add_page(request, &query, page)
+                    && let Some(why) = &search.error
+                {
+                    self.status = Some(why.clone());
+                }
+            }
             TgEvent::CommentThread {
                 chat_id,
                 message_id,
@@ -2773,6 +2806,9 @@ impl App {
                 for open in self.shown_of(u.chat_id) {
                     open.set_content(u.message_id, &u.new_content);
                 }
+                if let Some(search) = self.global_search.as_mut() {
+                    search.edited(u.chat_id, u.message_id, &u.new_content);
+                }
                 if let Some(open) = self.showing(u.chat_id) {
                     // Edited to another photo, or to no photo at all.
                     let msg = open.messages.get(&u.message_id);
@@ -2834,6 +2870,9 @@ impl App {
                 self.refresh_reacted(u.chat_id, u.message_id);
             }
             Update::DeleteMessages(u) if u.is_permanent => {
+                if let Some(search) = self.global_search.as_mut() {
+                    search.deleted(u.chat_id, &u.message_ids);
+                }
                 if u.message_ids
                     .iter()
                     .any(|&id| self.player.is_on(u.chat_id, id))
@@ -3051,6 +3090,7 @@ impl App {
             Layer::Select => self.on_select_key(key, ctrl),
             Layer::Menu => self.on_menu_key(key),
             Layer::Picker => self.on_picker_key(key, ctrl),
+            Layer::GlobalSearch => self.on_global_search_key(key, ctrl),
             Layer::Resize => self.on_resize_key(key, ctrl),
             Layer::Prompt => self.on_prompt_key(key, ctrl),
             Layer::Stickers => self.on_sticker_key(key, ctrl),
@@ -3270,6 +3310,7 @@ impl App {
             (self.text_select.is_some(), Layer::Select),
             (self.menu.is_some(), Layer::Menu),
             (self.picker.is_some(), Layer::Picker),
+            (self.global_search.is_some(), Layer::GlobalSearch),
             (self.resizing.is_some(), Layer::Resize),
             (self.prompt.is_some(), Layer::Prompt),
             (input && self.stickers.is_some(), Layer::Stickers),
@@ -3301,7 +3342,7 @@ impl App {
             // What comes up over the composer isn't answered by a word being
             // written as it does.
             _ if self.focus.is_insert() => (true, true),
-            Layer::Prompt | Layer::Picker => (true, true),
+            Layer::Prompt | Layer::Picker | Layer::GlobalSearch => (true, true),
             Layer::Settings if self.searching_settings() => (true, true),
             Layer::React if searching_reactions => (true, true),
             _ => (false, false),
@@ -3557,6 +3598,7 @@ impl App {
             (Focus::Chats, KeyCode::Tab) => self.switch_list(1),
             (Focus::Chats, KeyCode::BackTab) => self.switch_list(-1),
             (_, KeyCode::Char('s')) => self.picker = Some(ChatPicker::new(Purpose::Open)),
+            (_, KeyCode::Char('S')) => self.global_search = Some(GlobalSearch::new()),
             (Focus::Chats, KeyCode::Char('/')) => self.open_prompt(PromptKind::Chats),
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
             (Focus::Messages, KeyCode::Char('n')) => self.next_match(1),
@@ -4098,7 +4140,7 @@ impl App {
             (KeyCode::Char('G'), false) => self.scroll_post(isize::MAX),
             (KeyCode::Char('i'), false) => self.start_writing(),
             // About a recording, the window or the app, not a comment.
-            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'I' | 'V'), false)
+            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'S' | 'I' | 'V'), false)
             | (KeyCode::Char('r'), true) => return false,
             _ => {}
         }
@@ -5993,6 +6035,7 @@ impl App {
         self.notice = None;
         self.settings_menu = None;
         self.picker = None;
+        self.global_search = None;
     }
 
     /// Closes the popups about the open chat and its messages, and the
@@ -7364,6 +7407,77 @@ impl App {
             KeyCode::Char('u' | 'w') if ctrl => picker.edit_query(String::clear, now),
             KeyCode::Char(c) if !ctrl => picker.edit_query(|q| q.push(c), now),
             _ => {}
+        }
+    }
+
+    /// `S` takes all keys while it's up: they type the search, and the
+    /// arrows (or Ctrl-n / Ctrl-p, Tab) move through what it found.
+    fn on_global_search_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(search) = self.global_search.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        match key.code {
+            KeyCode::Enter => self.open_found(),
+            KeyCode::Esc => self.global_search = None,
+            KeyCode::Char('c') if ctrl => self.global_search = None,
+            KeyCode::Up | KeyCode::BackTab => search.move_by(-1),
+            KeyCode::Down | KeyCode::Tab => search.move_by(1),
+            KeyCode::Char('p') if ctrl => search.move_by(-1),
+            KeyCode::Char('n') if ctrl => search.move_by(1),
+            KeyCode::PageUp => search.move_by(-HALF_PAGE),
+            KeyCode::PageDown => search.move_by(HALF_PAGE),
+            KeyCode::Backspace => search.edit_query(
+                |q| {
+                    q.pop();
+                },
+                now,
+            ),
+            KeyCode::Char('u' | 'w') if ctrl => search.edit_query(String::clear, now),
+            KeyCode::Char(c) if !ctrl => search.edit_query(|q| q.push(c), now),
+            _ => {}
+        }
+    }
+
+    /// Asks TDLib for the page `S` wants now, if it wants one: the first
+    /// once typing pauses, more as the cursor nears the end.
+    fn search_everywhere(&mut self, now: Instant) {
+        let request = self.global_asked.wrapping_add(1);
+        if let Some(asked) = self
+            .global_search
+            .as_mut()
+            .and_then(|s| s.page_to_ask(request, now))
+        {
+            self.global_asked = request;
+            self.tg.search_everywhere(asked);
+        }
+    }
+
+    /// Enter in `S`: the chat of the message under the cursor opens at it,
+    /// in its forum topic if TDLib named one. Ctrl-o comes back.
+    fn open_found(&mut self) {
+        let Some(hit) = self.global_search.take().and_then(|s| s.current().cloned()) else {
+            return;
+        };
+        if let Some(here) = self.here() {
+            self.jumps.leave(here);
+        }
+        self.enter_chat(hit.chat_id);
+        let forum = self
+            .forum
+            .as_ref()
+            .is_some_and(|f| f.chat_id == hit.chat_id);
+        let topic = hit.topic.filter(|_| forum);
+        if let Some(topic) = topic {
+            self.enter_topic(topic);
+        }
+        // In a forum without a topic named, its topics, whichever was open.
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.place() == (hit.chat_id, topic))
+        {
+            self.jump_to_message(Pane::Chat, hit.message_id);
         }
     }
 
@@ -8787,6 +8901,7 @@ impl App {
             || self.notice.is_some()
             || self.settings_menu.is_some()
             || self.picker.is_some()
+            || self.global_search.is_some()
             || self.menu.is_some()
             || self.delete_menu.is_some()
             || self.react_menu.is_some()
@@ -17010,6 +17125,207 @@ mod tests {
         assert!(picker.search_at().is_none(), "links aren't searched for");
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.picker.is_none(), "Ctrl-c closes it");
+        assert!(app.quit_deadline.is_none(), "without quitting");
+    }
+
+    /// `S` (unless it's up already) typed `typed` and paused, which asked
+    /// TDLib for the first page.
+    fn search_everywhere_for(app: &mut App, typed: &str) {
+        if app.global_search.is_none() {
+            press(app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+            assert!(app.global_search.is_some(), "S opens it");
+        }
+        for c in typed.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now() + picker::SEARCH_AFTER);
+        assert_eq!(app.global_asked, asked + 1, "asked once typing paused");
+    }
+
+    fn found_everywhere(
+        app: &App,
+        query: &str,
+        messages: Vec<tdlib_rs::types::Message>,
+    ) -> TgEvent {
+        TgEvent::FoundEverywhere {
+            request: app.global_asked,
+            query: query.into(),
+            page: Ok((messages, String::new())),
+        }
+    }
+
+    #[test]
+    fn capital_s_lists_messages_found_in_every_chat_with_the_words_lit() {
+        let mut app = test_app("search-everywhere");
+        app.focus = Focus::Chats;
+        let open = app.open.as_ref().unwrap().chat_id;
+        let other = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.get(id).is_some_and(|c| c.is_private) && !app.chats.is_secret(id))
+            .unwrap();
+        // Letters are typed as they are, `j` and `k` too.
+        search_everywhere_for(&mut app, "tokyo jk");
+        assert_eq!(app.global_search.as_ref().unwrap().query, "tokyo jk");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        search_everywhere_for(&mut app, "tokyo");
+        assert!(app.popup_open(), "nothing is read under it");
+
+        let found = vec![
+            tdlib_text(other, 901, "Landing in Tokyo at nine"),
+            tdlib_text(open, 77, "see you"),
+        ];
+        // An answer to an older request is dropped.
+        let mut stale = found_everywhere(&app, "tokyo", found.clone());
+        if let TgEvent::FoundEverywhere { request, .. } = &mut stale {
+            *request -= 1;
+        }
+        app.on_tg(stale);
+        assert!(app.global_search.as_ref().unwrap().rows.is_empty());
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+
+        // Its colors as they are, not fading in.
+        app.settings.animations = false;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let title = app.chats.title(other).unwrap();
+        assert!(
+            rows.iter().any(|r| r.contains("Search all chats")),
+            "{rows:#?}"
+        );
+        let message = (rows.iter())
+            .position(|r| r.contains("Landing in Tokyo at nine"))
+            .unwrap();
+        assert!(
+            rows[message - 1].contains(title),
+            "the message under its chat: {rows:#?}"
+        );
+        assert!(
+            rows[message + 2].contains("Maya Chen: see you"),
+            "who sent it in a group: {rows:#?}"
+        );
+        let lit: String = buf
+            .content()
+            .iter()
+            .filter(|c| c.bg == app.colors.search)
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(lit, "Tokyo", "only the word, as the message has it");
+        let hints = rows.last().unwrap();
+        assert!(hints.contains("Enter go to it"), "{hints}");
+    }
+
+    #[test]
+    fn enter_on_a_message_found_everywhere_opens_its_chat_there_and_ctrl_o_comes_back() {
+        let mut app = test_app("search-everywhere-enter");
+        app.focus = Focus::Chats;
+        let open = app.open.as_ref().unwrap().chat_id;
+        let other = (app.chats.ids().iter().copied())
+            .find(|&id| id != open && !app.chats.is_forum(id) && !app.chats.is_saved(id))
+            .unwrap();
+        search_everywhere_for(&mut app, "tokyo");
+        let found = vec![
+            tdlib_text(open, 77, "tokyo"),
+            tdlib_text(other, 901, "tokyo"),
+        ];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_none());
+        let now_open = app.open.as_ref().unwrap();
+        assert_eq!(now_open.chat_id, other);
+        assert_eq!(now_open.loading, Some(Page::Around(901)), "at the message");
+        assert_eq!(app.focus, Focus::Messages);
+
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.open.as_ref().unwrap().chat_id,
+            open,
+            "Ctrl-o comes back"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_message_found_in_a_forum_opens_its_topic() {
+        let mut app = test_app("search-everywhere-forum");
+        let forum = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        let mut in_topic = tdlib_text(forum, 500, "tokyo");
+        in_topic.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
+            tdlib_rs::types::MessageTopicForum { forum_topic_id: 31 },
+        ));
+        search_everywhere_for(&mut app, "tokyo");
+        let found = vec![in_topic, tdlib_text(forum, 400, "tokyo")];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.place(), (forum, Some(31)));
+        assert_eq!(open.loading, Some(Page::Around(500)));
+
+        // Without a topic named, the forum's topics, whichever was open.
+        search_everywhere_for(&mut app, "tokyo");
+        app.on_tg(found_everywhere(
+            &app,
+            "tokyo",
+            vec![tdlib_text(forum, 400, "tokyo")],
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Topics);
+        let open = app.open.as_ref().unwrap();
+        assert_ne!(open.loading, Some(Page::Around(400)), "not in topic 31");
+    }
+
+    #[test]
+    fn the_search_of_every_chat_says_a_refusal_only_while_awaited_and_follows_deletions() {
+        let mut app = test_app("search-everywhere-updates");
+        let open = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hints = |app: &mut App| screen_of(app, 120).last().unwrap().clone();
+        assert!(!hints(&mut app).contains("Enter"), "nothing to open yet");
+        let refused = |request| TgEvent::FoundEverywhere {
+            request,
+            query: "tokyo".into(),
+            page: Err("Too Many Requests".into()),
+        };
+        app.on_tg(refused(app.global_asked + 1));
+        assert_eq!(app.status, None, "not the page awaited");
+        app.on_tg(refused(app.global_asked));
+        assert_eq!(app.status.as_deref(), Some("Too Many Requests"));
+        assert!(hints(&mut app).contains("arrows try again"));
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked, "not again at once");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked + 1, "again once the cursor moved");
+
+        let found = vec![tdlib_text(open, 77, "tokyo"), tdlib_text(open, 78, "tokyo")];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        assert!(hints(&mut app).contains("Enter go to it"));
+        app.on_tg(deleted(open, vec![77]));
+        let rows = &app.global_search.as_ref().unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.message_id).collect::<Vec<_>>(), [78]);
+    }
+
+    #[test]
+    fn the_search_of_every_chat_takes_pastes_on_one_line_and_ctrl_c_closes_it() {
+        let mut app = test_app("search-everywhere-keys");
+        press(&mut app, KeyCode::Char('S'), KeyModifiers::NONE);
+        // Letters of another layout are typed as they are; other Ctrl
+        // letters do nothing.
+        press(&mut app, KeyCode::Char('ж'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(app.global_search.as_ref().unwrap().query, "ж");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.on_terminal_event(Event::Paste("trip\nplans".into()));
+        assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.global_search.is_none(), "Ctrl-c closes it");
         assert!(app.quit_deadline.is_none(), "without quitting");
     }
 

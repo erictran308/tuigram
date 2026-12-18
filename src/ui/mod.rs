@@ -70,6 +70,7 @@ fn lock_spans(colors: &Colors) -> [Span<'static>; 2] {
 }
 
 mod chat_list;
+mod global_search;
 mod help;
 mod info;
 mod messages;
@@ -171,9 +172,20 @@ fn match_style(colors: &Colors) -> Style {
 
 /// `text` as spans in `style`, with the parts matching `query` highlighted.
 fn highlight(text: &str, query: &str, style: Style, colors: &Colors) -> Vec<Span<'static>> {
+    highlight_at(text, search::find(text, query), style, colors)
+}
+
+/// `text` as spans in `style`, with byte ranges `found` (in order, not
+/// overlapping) highlighted.
+fn highlight_at(
+    text: &str,
+    found: Vec<std::ops::Range<usize>>,
+    style: Style,
+    colors: &Colors,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut done = 0;
-    for range in search::find(text, query) {
+    for range in found {
         if range.start > done {
             spans.push(Span::styled(text[done..range.start].to_string(), style));
         }
@@ -890,6 +902,13 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             chats: &app.chats,
         };
         draw_picker(frame, chat_area, picker, &names, colors);
+    }
+    if let Some(search) = &app.global_search {
+        let names = messages::Names {
+            users: &app.users,
+            chats: &app.chats,
+        };
+        global_search::draw(frame, chat_area, search, &names, colors);
     }
     if let Some(view) = &mut app.photo_view {
         viewer::draw(frame, body, view, &mut app.images, colors);
@@ -3530,6 +3549,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 "  type a name, @username or t.me link · `arrows` choose · `Enter` open · `Esc` cancel",
             ),
         ),
+        _ if app.global_search.is_some() => (normal, global_search::hints(app)),
         Focus::Chats if !app.chats.filter().is_empty() => (
             normal,
             lang::t(
@@ -3539,19 +3559,19 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Chats if !app.chats.tabs().is_empty() => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Chats => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Topics => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `S` search messages · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Comments if app.reading_post() => (

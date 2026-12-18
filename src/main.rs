@@ -11,6 +11,7 @@ mod config;
 mod demo;
 mod dice;
 mod draft;
+mod global_search;
 mod images;
 mod info;
 mod lang;
