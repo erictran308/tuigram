@@ -237,6 +237,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "Chỉ quản trị viên của kênh mới đăng bài được",
         "Scheduled for {when}" => "Đã hẹn gửi lúc {when}",
+        "Muted until {when}: {chat}" => "Đã tắt thông báo đến {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram chỉ hẹn giờ gửi tin nhắn trong vòng một năm"
         }
@@ -490,6 +491,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This button's link isn't a web address" => "Liên kết của nút này không phải địa chỉ web",
         "Open link" => "Mở liên kết",
         // chats.rs
+        "For 1 hour" => "Trong 1 giờ",
+        "For 8 hours" => "Trong 8 giờ",
+        "For 2 days" => "Trong 2 ngày",
+        "Forever" => "Vĩnh viễn",
         "typing" => "đang soạn tin",
         "recording a video" => "đang quay video",
         "sending a video" => "đang gửi video",
@@ -938,7 +943,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pin or unpin the chat (on all your devices)" => {
             "Ghim hoặc bỏ ghim cuộc trò chuyện (trên mọi thiết bị của bạn)"
         }
-        "Mute or unmute the chat" => "Tắt hoặc bật thông báo cho cuộc trò chuyện",
+        "Mute the chat (asks for how long), or unmute it" => {
+            "Tắt thông báo cho cuộc trò chuyện (hỏi tắt trong bao lâu) hoặc bật lại"
+        }
         "Archive the chat, or move it out of the archive" => {
             "Lưu trữ cuộc trò chuyện, hoặc đưa ra khỏi lưu trữ"
         }
@@ -1415,6 +1422,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Self-destruct timer · " => " Hẹn giờ tự hủy · ",
         " `Enter` set · `Esc` cancel " => " `Enter` đặt · `Esc` hủy ",
+        " Mute notifications " => " Tắt thông báo ",
+        " `Enter` mute · `Esc` cancel " => " `Enter` tắt · `Esc` hủy ",
         " Make the window bigger to compare the key." => " Hãy phóng to cửa sổ để so sánh khóa.",
         "Make the window bigger to read all of this." => {
             "Hãy phóng to cửa sổ để đọc hết nội dung này."
@@ -1579,6 +1588,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` set the timer · `Esc` cancel" => {
             "  `j/k` chọn · `Enter` đặt hẹn giờ · `Esc` hủy"
+        }
+        "  `j/k` choose · `Enter` mute for that long · `Esc` cancel" => {
+            "  `j/k` chọn · `Enter` tắt thông báo trong khoảng đó · `Esc` hủy"
         }
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"

@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
-use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
+use crate::chats::{Badge, Chat, Chats, List, MUTE_FOR, MuteMenu, Peer, Presence};
 use crate::chime::{Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
@@ -156,6 +156,7 @@ enum Layer {
     Media,
     Pinned,
     Timer,
+    Mute,
     Info,
     Seen,
     WhoReacted,
@@ -1105,6 +1106,8 @@ pub struct App {
     pub media_columns: usize,
     /// `:timer`: how long messages in a secret chat last.
     pub timer_menu: Option<TimerMenu>,
+    /// `m` on a chat that isn't muted: how long to mute it for.
+    pub mute_menu: Option<MuteMenu>,
     /// `:key`: a secret chat's key, to compare.
     pub key_view: Option<KeyView>,
     /// Enter on a photo: it, as big as the window allows.
@@ -1337,6 +1340,7 @@ impl App {
             media_menu: None,
             media_columns: search::GRID_DEFAULT_COLUMNS,
             timer_menu: None,
+            mute_menu: None,
             key_view: None,
             photo_view: None,
             video_view: None,
@@ -1491,13 +1495,7 @@ impl App {
             {
                 self.toast = None;
             }
-            self.chats.refresh();
-            if self
-                .selected
-                .is_none_or(|id| !self.chats.ids().contains(&id))
-            {
-                self.selected = self.chats.ids().first().copied();
-            }
+            self.follow_the_list();
             self.cover_unseen();
             // Sixel and iTerm2 pictures stay on screen until every cell of
             // them is drawn over, which tmux may skip for blank ones: the
@@ -3045,6 +3043,7 @@ impl App {
             Layer::Media => self.on_media_key(key, ctrl),
             Layer::Pinned => self.on_pinned_key(key),
             Layer::Timer => self.on_timer_key(key),
+            Layer::Mute => self.on_mute_key(key),
             Layer::Info => self.on_info_key(key, ctrl),
             Layer::Seen => self.on_seen_key(key, ctrl),
             Layer::WhoReacted => self.on_reacted_key(key),
@@ -3264,6 +3263,7 @@ impl App {
             (self.media_menu.is_some(), Layer::Media),
             (self.pinned_menu.is_some(), Layer::Pinned),
             (self.timer_menu.is_some(), Layer::Timer),
+            (self.mute_menu.is_some(), Layer::Mute),
             (self.chat_info.is_some(), Layer::Info),
             (self.seen.is_some(), Layer::Seen),
             (self.who_reacted.is_some(), Layer::WhoReacted),
@@ -5993,6 +5993,7 @@ impl App {
         self.notice = None;
         self.settings_menu = None;
         self.picker = None;
+        self.mute_menu = None;
     }
 
     /// Closes the popups about the open chat and its messages, and the
@@ -8796,6 +8797,7 @@ impl App {
             || self.pinned_menu.is_some()
             || self.media_menu.is_some()
             || self.timer_menu.is_some()
+            || self.mute_menu.is_some()
             || self.key_view.is_some()
             || self.photo_view.is_some()
             || self.video_view.is_some()
@@ -10073,15 +10075,71 @@ impl App {
         self.tg.pin_chat(self.chats.shown(), chat_id, !pinned);
     }
 
-    /// `m` in the list: mutes the selected chat for good, or unmutes it, on
-    /// Telegram.
+    /// After the list changed: the cursor stays on a chat in it, and `m`'s
+    /// popup goes once its chat is gone from it.
+    fn follow_the_list(&mut self) {
+        self.chats.refresh();
+        if self
+            .selected
+            .is_none_or(|id| !self.chats.ids().contains(&id))
+        {
+            self.selected = self.chats.ids().first().copied();
+        }
+        if (self.mute_menu.as_ref()).is_some_and(|m| !self.chats.ids().contains(&m.chat_id)) {
+            self.mute_menu = None;
+        }
+    }
+
+    /// `m` in the list: unmutes the selected chat, or asks how long to
+    /// mute it for, on Telegram.
     fn toggle_mute(&mut self) {
         let Some(chat_id) = self.selected else {
             return;
         };
-        let mute = !self.chats.muted(chat_id);
-        if let Some(settings) = self.chats.with_mute(chat_id, mute) {
-            self.tg.set_notifications(chat_id, settings);
+        if self.chats.muted(chat_id) {
+            self.mute(chat_id, 0);
+        } else {
+            self.mute_menu = Some(MuteMenu::new(chat_id));
+        }
+    }
+
+    /// Mutes a chat for `mute_for` seconds; 0 unmutes it. TDLib then sends
+    /// `updateChatNotificationSettings`, and again once the mute runs out.
+    fn mute(&mut self, chat_id: i64, mute_for: i32) {
+        let Some(settings) = self.chats.with_mute(chat_id, mute_for) else {
+            return;
+        };
+        self.tg.set_notifications(chat_id, settings);
+        if mute_for > 0 && mute_for != crate::chats::MUTE_FOREVER {
+            let now = chrono::Local::now();
+            let when = schedule::describe(now.timestamp() as i32 + mute_for, &now);
+            let chat = one_line(self.chats.title(chat_id).unwrap_or_default());
+            let words = lang::f(
+                "Muted until {when}: {chat}",
+                &[("when", &when), ("chat", &chat)],
+            );
+            self.status = Some(words);
+        }
+    }
+
+    /// The `m` popup takes all keys while it's up.
+    fn on_mute_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.mute_menu.as_mut() else {
+            return;
+        };
+        let last = MUTE_FOR.len() - 1;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.selected = (menu.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Char('g') => menu.selected = 0,
+            KeyCode::Char('G') => menu.selected = last,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let (chat_id, mute_for) = menu.choice();
+                self.mute_menu = None;
+                self.mute(chat_id, mute_for);
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'h') => self.mute_menu = None,
+            _ => {}
         }
     }
 
@@ -17903,6 +17961,156 @@ mod tests {
         assert!(app.confirm.is_none(), "read");
         // The open chat's view follows it: its timers went on time.
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
+    }
+
+    /// TDLib's word on how a chat notifies: muted for `mute_for` seconds
+    /// more, as TDLib counts them when it sends the update.
+    fn notifies(app: &mut App, chat_id: i64, mute_for: i32) {
+        app.on_update(Update::ChatNotificationSettings(
+            tdlib_rs::types::UpdateChatNotificationSettings {
+                chat_id,
+                notification_settings: tdlib_rs::types::ChatNotificationSettings {
+                    mute_for,
+                    ..Default::default()
+                },
+            },
+        ));
+    }
+
+    /// TDLib moves a chat in the main list; order 0 takes it out.
+    fn move_in_list(app: &mut App, chat_id: i64, order: i64) {
+        let position = tdlib_rs::types::ChatPosition {
+            list: tdlib_rs::enums::ChatList::Main,
+            order,
+            is_pinned: false,
+            source: None,
+        };
+        app.on_update(Update::ChatPosition(tdlib_rs::types::UpdateChatPosition {
+            chat_id,
+            position,
+        }));
+        app.follow_the_list();
+    }
+
+    /// The list's cursor on a new chat called `title`, at the top.
+    fn chat_on_top(app: &mut App, chat_id: i64, title: &str, order: i64) {
+        app.chats.add_local(chat_id, title, None);
+        move_in_list(app, chat_id, order);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+    }
+
+    #[test]
+    fn m_on_a_chat_that_isnt_muted_asks_how_long_naming_the_chat() {
+        let mut app = test_app("mute-asks");
+        let chat_id = 9201;
+        app.chats.add_local(chat_id, "Quiet Corner", None).peer = Some(Peer::User(9201));
+        app.chats.set_badge(Peer::User(9201), Some(Badge::Scam));
+        move_in_list(&mut app, chat_id, 9_000_000);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let menu = app.mute_menu.as_ref().expect("asks how long");
+        // On Forever, what one tap on mute does in Telegram's apps.
+        assert_eq!(menu.choice(), (chat_id, i32::MAX));
+        let rows = screen(&mut app);
+        let verdict = rows
+            .iter()
+            .position(|r| r.contains("Telegram marks it as a SCAM"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[verdict + 1].contains("Quiet Corner"),
+            "the name under its verdict: {rows:#?}"
+        );
+        let choices = ["For 1 hour", "For 8 hours", "For 2 days", "Forever"];
+        let at: Vec<usize> = choices
+            .iter()
+            .map(|c| rows.iter().position(|r| r.contains(c)).unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{rows:#?}");
+        assert!(rows[at[3]].contains("▌Forever"), "the cursor: {rows:#?}");
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(app.status.is_none(), "nothing muted");
+    }
+
+    #[test]
+    fn enter_mutes_the_chat_the_popup_names_for_as_long_as_picked_whatever_the_list_did() {
+        let mut app = test_app("mute-8-hours");
+        let (named, other) = (9211, 9212);
+        chat_on_top(&mut app, other, "Other Room", 9_000_000);
+        chat_on_top(&mut app, named, "Named Room", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+
+        // A message in the other chat puts it on top, and the list's cursor
+        // ends up on it.
+        move_in_list(&mut app, other, 9_000_002);
+        assert_eq!(app.chats.ids().first(), Some(&other));
+        app.selected = Some(other);
+
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.mute_menu.as_ref().unwrap().choice(), (named, 28800));
+        let rows = screen(&mut app);
+        let first = rows.iter().position(|r| r.contains("For 1 hour")).unwrap();
+        assert!(rows[first - 2].contains("Named Room"), "{rows:#?}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.starts_with("Muted until "), "{status}");
+        assert!(status.ends_with(": Named Room"), "{status}");
+    }
+
+    #[test]
+    fn m_on_a_muted_chat_unmutes_it_without_asking() {
+        let mut app = test_app("mute-unmute");
+        let chat_id = 9221;
+        chat_on_top(&mut app, chat_id, "Loud Room", 9_000_000);
+        notifies(&mut app, chat_id, 3600);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+    }
+
+    #[test]
+    fn the_mute_popup_closes_once_its_chat_leaves_the_list_or_on_logging_out() {
+        let mut app = test_app("mute-gone");
+        let (gone, kept) = (9231, 9232);
+        chat_on_top(&mut app, kept, "Kept", 9_000_000);
+        chat_on_top(&mut app, gone, "Gone", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        move_in_list(&mut app, kept, 9_000_002);
+        assert!(app.mute_menu.is_some(), "it only moved");
+        move_in_list(&mut app, gone, 0);
+        assert!(app.mute_menu.is_none());
+
+        app.selected = Some(kept);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_some());
+        app.forget_session();
+        assert!(app.mute_menu.is_none());
+    }
+
+    #[test]
+    fn a_chat_comes_back_from_muted_in_the_list_once_tdlib_says_its_mute_ran_out() {
+        let mut app = test_app("mute-ran-out");
+        let chat_id = 9241;
+        chat_on_top(&mut app, chat_id, "Back Soon", 9_000_000);
+        app.chats.set_unread(chat_id, 3);
+        let row = |app: &mut App| {
+            let rows = screen(app);
+            rows.into_iter().find(|r| r.contains("Back Soon")).unwrap()
+        };
+        assert!(!row(&mut app).contains('🔕'));
+        notifies(&mut app, chat_id, 3600);
+        assert!(row(&mut app).contains('🔕'));
+        // TDLib's own update when the hour is up.
+        notifies(&mut app, chat_id, 0);
+        assert!(!row(&mut app).contains('🔕'));
     }
 
     /// An app with these chats last in its list, by id and unread count,

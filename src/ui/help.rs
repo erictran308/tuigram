@@ -81,7 +81,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "p",
                 lang::key("Pin or unpin the chat (on all your devices)"),
             ),
-            ("m", lang::key("Mute or unmute the chat")),
+            (
+                "m",
+                lang::key("Mute the chat (asks for how long), or unmute it"),
+            ),
             (
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
