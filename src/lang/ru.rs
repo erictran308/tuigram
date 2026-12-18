@@ -296,6 +296,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "The edit came while something else was open: e edits again" => {
             "Правка пришла, пока было открыто другое: e правит снова"
         }
+        "The edit came after you left the messages: e edits again" => {
+            "Правка пришла, когда вы уже ушли из сообщений: e правит снова"
+        }
         "You can't edit this message" => "Это сообщение нельзя изменить",
         "Edit and lose some formatting?" => "Изменить и потерять часть форматирования?",
         "Some of its formatting can't be written in Markdown" => {
@@ -1023,6 +1026,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages in secret chats have no links" => "У сообщений в секретных чатах нет ссылок",
         "No link to this message: " => "Нет ссылки на это сообщение: ",
         "Copy the text, a link, or the photo or file" => "Скопировать текст, ссылку, фото или файл",
+        "A channel post's comments (💬 by its time; l too, h if the list is on the right), beside the chat or in a popup: h/l go between, and the chat's keys work on them (i, r, R, e, d, v, y…); Esc closes" => {
+            "Комментарии к посту канала (💬 у времени; также l, или h, если список справа), рядом с чатом или во всплывающем окне: h/l — переход между ними, клавиши чата работают и в них (i, r, R, e, d, v, y…); Esc закрывает"
+        }
+        "In a post's comments as a popup: go between the post over them, which j/k then scroll, and the comments" => {
+            "В комментариях к посту во всплывающем окне: переход между постом над ними, который затем листают j/k, и комментариями"
+        }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
         "Show the text to select part of it and copy that" => {
             "Выделить часть текста и скопировать её"
@@ -1414,6 +1423,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " [medium] " => " [средний] ",
         " [large] " => " [большой] ",
         "Video messages play on Space" => "Видеосообщения воспроизводятся по Space",
+        "A post's comments in a popup, not beside the chat" => {
+            "Комментарии к посту во всплывающем окне, а не рядом с чатом"
+        }
         " Look" => " Вид",
         "Round corners (turn off if they look broken)" => {
             "Круглые углы (выключите, если выглядят сломанными)"
@@ -1493,6 +1505,26 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Press `i` to add a caption" => "Нажмите `i`, чтобы добавить подпись",
         "Press `i` to write your reply" => "Нажмите `i`, чтобы написать ответ",
         "Press `i` to write a message" => "Нажмите `i`, чтобы написать сообщение",
+        "  `j/k` newer/older · `i` write a comment · `r` reply · `R` react · `y` copy · `Esc` close · `h` back · `e` edit · `d` delete · `f` forward · `X` unreact · `gr` who reacted · `gs` who saw it · `Enter` open/play media · `a` attach · `p` paste · `gg/G` oldest/newest" => {
+            "  `j/k` новее/старее · `i` написать комментарий · `r` ответить · `R` реакция · `y` скопировать · `Esc` закрыть · `h` назад · `e` изменить · `d` удалить · `f` переслать · `X` снять реакцию · `gr` кто отреагировал · `gs` кто видел · `Enter` открыть/играть · `a` прикрепить · `p` вставить · `gg/G` старейшее/новейшее"
+        }
+        "  `j/k` scroll · `Tab` or `Esc` the comments · `i` write a comment · `gg/G` top/bottom · `Ctrl-d/u` half page" => {
+            "  `j/k` листать · `Tab` или `Esc` к комментариям · `i` написать комментарий · `gg/G` вверх/вниз · `Ctrl-d/u` полстраницы"
+        }
+        ":{name} is for the chat, not its comments" => ":{name} — для чата, а не для комментариев",
+        "Not sent ({why}): it's back where you wrote it" => {
+            "Не отправлено ({why}): текст снова там, где вы его писали"
+        }
+        "That message isn't among these comments" => "Этого сообщения нет среди этих комментариев",
+        "Web apps open from a chat, not its comments" => {
+            "Веб-приложения открываются из чата, а не из комментариев"
+        }
+        "Write a comment… · `Tab` for stickers" => "Напишите комментарий… · `Tab` — стикеры",
+        "sent anonymously, as the group " => "отправится анонимно, от имени группы ",
+        "sent as {name} " => "отправится от имени {name} ",
+        "sent as one of your channels " => "отправится от имени вашего канала ",
+        "Press `i` to write a comment" => "Нажмите `i`, чтобы написать комментарий",
+        "no comments yet" => "комментариев пока нет",
         "File, uncompressed" => "Файл, без сжатия",
         "↩ Reply to " => "↩ Ответ: ",
         "✎ Edit message" => "✎ Изменение сообщения",
@@ -1510,6 +1542,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Tab` дополнить · `Enter` прикрепить · `Esc` отмена "
         }
         " PROXY " => " ПРОКСИ ",
+        "No comments: {why}" => "Нет комментариев: {why}",
+        "Still asking Telegram where the comments are" => {
+            "Telegram ещё не ответил, где комментарии"
+        }
+        "What you wrote in the comments waits for c on their post" => {
+            "Написанное в комментариях вернётся по c на их посте"
+        }
+        "Its post was deleted: Esc closes the comments" => "Пост удалён: Esc закрывает комментарии",
+        "Only channel posts that take comments have them" => {
+            "Комментарии есть только у постов каналов, где они включены"
+        }
         " SCHEDULE " => " ОТЛОЖЕННОЕ ",
         "  HH:MM, YYYY-MM-DD HH:MM or +N minutes · `Enter` schedule · `Esc` cancel " => {
             "  ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут · `Enter` запланировать · `Esc` отмена "
@@ -1683,6 +1726,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "`gm` mention" => "`gm` упоминание",
         "`Enter` send again" => "`Enter` отправить снова",
+        "`Tab` post" => "`Tab` пост",
+        "`l` comments" => "`l` комментарии",
+        "`h` comments" => "`h` комментарии",
         "chat list" => "список чатов",
         "  Closing… (q again to force)" => "  Закрытие… (q ещё раз — не ждать)",
         "  Downloading… opens when done" => "  Скачивание… откроется по готовности",
@@ -1778,6 +1824,11 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
             "Группа, {n} участника.",
             "Группа, {n} участников.",
         ],
+        "Not sent ({why}): it's back where you wrote it, but for {n} files that are gone" => &[
+            "Не отправлено ({why}): всё снова там, где вы писали, кроме {n} файла, которого больше нет",
+            "Не отправлено ({why}): всё снова там, где вы писали, кроме {n} файлов, которых больше нет",
+            "Не отправлено ({why}): всё снова там, где вы писали, кроме {n} файлов, которых больше нет",
+        ],
         // attach.rs
         // buttons.rs
         // chats.rs
@@ -1855,6 +1906,7 @@ pub(super) fn forms(en: &str) -> Option<&'static [&'static str]> {
             "{n} человека {doing}…",
             "{n} человек {doing}…",
         ],
+        "{n} comments" => &["{n} комментарий", "{n} комментария", "{n} комментариев"],
         "  topics {n} columns" => &[
             "  темы: {n} колонка",
             "  темы: {n} колонки",

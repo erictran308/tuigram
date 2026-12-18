@@ -13,11 +13,11 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 
 use crate::app::{
     App, Command, Confirm, DeleteMenu, Focus, HelpTab, Jumps, Login, LoginStep, MenuAction, Notice,
-    PickMenu, PromptKind, Resizing, Screen, SettingsMenu, Target, Toast,
+    Pane, PickMenu, PromptKind, Resizing, Screen, SettingsMenu, Target, Toast,
 };
 use crate::attach::{self, Attachment, Kind};
 use crate::buttons::ButtonMenu;
-use crate::chats::{Badge, Chat};
+use crate::chats::{Badge, Chat, SendsAs};
 use crate::chime::Sounds;
 use crate::complete::Completion;
 use crate::config;
@@ -45,6 +45,15 @@ const BAR_ROWS: u16 = 2;
 /// Files waiting to be sent get a row each in the composer, up to this
 /// many; the last row then counts the rest.
 const MAX_ATTACHMENT_ROWS: usize = 3;
+/// A post's comments' pane is never narrower, and keeps the messages at
+/// least `MESSAGES_WIDTH` beside it, else it goes over them.
+const COMMENTS_WIDTH: u16 = 36;
+const MESSAGES_WIDTH: u16 = 40;
+/// Columns between the comments popup's edges and the boxes in it.
+const POPUP_PAD: u16 = 1;
+/// The box of a post over its comments is at least this tall inside, if
+/// its bubble is, for a line of it under its date in a small window.
+const POST_ROWS: usize = 3;
 /// Before a secret chat's title, which is the other person's name, as is
 /// the title of the chat with them that isn't secret: see [`lock_spans`].
 const LOCK: &str = "🔒";
@@ -527,10 +536,21 @@ fn draw_qr_login(frame: &mut Frame, login: &Login, code: Vec<Line<'static>>, col
     frame.render_widget(footer_line, footer);
 }
 
-fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
-    let now = tokio::time::Instant::now();
-    let [body, status] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+/// Where the main screen's panes go in a window of `area`.
+struct Panes {
+    body: Rect,
+    status: Rect,
+    list: Rect,
+    topics: Option<Rect>,
+    chat: Rect,
+    /// The comments' pane, where they fit beside the chat and the settings
+    /// don't want a popup.
+    comments: Option<Rect>,
+    beside: bool,
+}
+
+fn panes(app: &App, area: Rect) -> Panes {
+    let [body, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
     let list_width = Constraint::Percentage(app.settings.list_width());
     let [list_area, chat_area] = match app.settings.chat_list_side {
         Side::Left => Layout::horizontal([list_width, Constraint::Fill(1)]).areas(body),
@@ -561,6 +581,88 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         }
         None => (None, chat_area),
     };
+    // A post's comments go on the side away from the chat list, where
+    // there's room and the settings don't want a popup.
+    let beside =
+        !app.settings.comments_in_popup && chat_area.width >= COMMENTS_WIDTH + MESSAGES_WIDTH;
+    let (comments_area, chat_area) = match &app.comments {
+        Some(_) if beside => {
+            let width = Constraint::Length((chat_area.width * 2 / 5).max(COMMENTS_WIDTH));
+            match app.settings.chat_list_side {
+                Side::Left => {
+                    let [chat, comments] =
+                        Layout::horizontal([Constraint::Fill(1), width]).areas(chat_area);
+                    (Some(comments), chat)
+                }
+                Side::Right => {
+                    let [comments, chat] =
+                        Layout::horizontal([width, Constraint::Fill(1)]).areas(chat_area);
+                    (Some(comments), chat)
+                }
+            }
+        }
+        _ => (None, chat_area),
+    };
+    Panes {
+        body,
+        status,
+        list: list_area,
+        topics: topics_area,
+        chat: chat_area,
+        comments: comments_area,
+        beside,
+    }
+}
+
+/// Whether popups may be over the chat's pane and over the comments', so
+/// that sixel's pictures there wait.
+pub struct Covers {
+    pub chat: bool,
+    pub comments: bool,
+}
+
+/// Popups drawn over the messages. Not the toast, which only says what just
+/// happened: holding photos back under it would blank them all on every
+/// copy. Suggestions are over the composer they're for, in its pane.
+pub fn covers(app: &App) -> Covers {
+    let suggests =
+        |focus| app.focus == focus && app.completion.as_ref().is_some_and(|c| !c.items.is_empty());
+    let over_both = app.popup_over_comments()
+        || (app.prompt.as_ref())
+            .is_some_and(|p| p.kind == PromptKind::Command || !p.completions.is_empty());
+    Covers {
+        chat: over_both || suggests(Focus::Input) || app.comments_popup(),
+        comments: over_both || suggests(Focus::CommentInput),
+    }
+}
+
+/// Puts the comments beside the chat or in a popup, as a frame of `area`
+/// will: before it's drawn, so sixel's pictures can be cleared as they move.
+pub fn place_comments(app: &mut App, area: Rect) {
+    let beside = panes(app, area).beside;
+    if let Some(comments) = app.comments.as_mut() {
+        comments.beside = beside;
+    }
+    // The post over them keeps the keys only while they stay on it shown,
+    // however they left: a paste, `h`, a resize beside the chat.
+    let reading = app.reading_post();
+    if let Some(comments) = app.comments.as_mut() {
+        comments.on_post &= reading;
+    }
+}
+
+fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
+    let now = tokio::time::Instant::now();
+    place_comments(app, frame.area());
+    let Panes {
+        body,
+        status,
+        list: list_area,
+        topics: topics_area,
+        chat: chat_area,
+        comments: comments_area,
+        ..
+    } = panes(app, frame.area());
     // Before the chat list, which it may reach over: a pane too small for all
     // of it gives it the whole window.
     let mut confirm_area = chat_area;
@@ -612,7 +714,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     let mut keys_in = match app.focus {
         Focus::Chats => Some(list_area),
         Focus::Topics => topics_area,
-        Focus::Messages | Focus::Input => None,
+        Focus::Messages | Focus::Input | Focus::Comments | Focus::CommentInput => None,
     };
     if let (Some(area), Some(forum)) = (topics_area, &app.forum) {
         let names = messages::Names {
@@ -628,111 +730,18 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         };
         topics::draw(frame, area, &pane, colors, &mut app.mouse);
     }
-    // Popups drawn over the messages, below. Not the toast, which only says
-    // what just happened: holding photos back under it would blank them all
-    // on every copy.
+    let Covers {
+        chat: popup_over_chat,
+        comments: over_comments,
+    } = covers(app);
     let suggesting =
-        app.focus == Focus::Input && app.completion.as_ref().is_some_and(|c| !c.items.is_empty());
-    let popup_over_chat = suggesting
-        || app.popup_open()
-        || app
-            .prompt
-            .as_ref()
-            .is_some_and(|p| p.kind == PromptKind::Command || !p.completions.is_empty());
-    // Where the composer is, for the suggestions over it.
+        app.focus.is_insert() && app.completion.as_ref().is_some_and(|c| !c.items.is_empty());
+    // Where the composer with the keys is, for the suggestions over it.
     let mut suggestions_at = None;
-    match app.open.as_mut() {
-        Some(open) => {
-            let names = messages::Names {
-                users: &app.users,
-                chats: &app.chats,
-            };
-            let wrap = match app.settings.wrap_composer {
-                true => WrapMode::WordOrGlyph,
-                false => WrapMode::None,
-            };
-            if app.composer.wrap_mode() != wrap {
-                app.composer.set_wrap_mode(wrap);
-            }
-            // Inside the border and the column of padding on each side.
-            let width = chat_area.width.saturating_sub(4);
-            let mut rows = text_rows(&app.composer, width).clamp(1, MAX_COMPOSER_ROWS) as u16;
-            if ComposerBar::of(open).is_some() {
-                rows += BAR_ROWS;
-            }
-            rows += preview_rows(&open.attachments, &app.images);
-            rows += attachment_rows(&open.attachments);
-            let panel = app.stickers.as_mut().filter(|_| app.focus == Focus::Input);
-            let panel_rows = match panel {
-                Some(_) => stickers::height(chat_area.height.saturating_sub(rows + 2)),
-                None => 0,
-            };
-            let [history, panel_area, composer] = Layout::vertical([
-                Constraint::Fill(1),
-                Constraint::Length(panel_rows),
-                Constraint::Length(rows + 2),
-            ])
-            .areas(chat_area);
-            let playing = app.player.playback(open.chat_id);
-            // Empty with animations off: nothing is added then, and turning
-            // them off clears what was (`Motion::stop`).
-            let glowing = app.motion.glowing(open.chat_id, now);
-            // A topic opened from a link may not be loaded yet: its name
-            // shows as "…" until it is.
-            let loading = open
-                .topic
-                .filter(|&id| app.forum.as_ref().is_none_or(|f| f.get(id).is_none()))
-                .map(|id| Topic::local(id, "…", 0, 0, ""));
-            let topic = app
-                .forum
-                .as_ref()
-                .zip(open.topic)
-                .and_then(|(forum, id)| forum.get(id))
-                .or(loading.as_ref());
-            messages::draw(
-                frame,
-                history,
-                open,
-                topic,
-                &names,
-                &mut app.images,
-                app.focus == Focus::Messages,
-                popup_over_chat,
-                colors,
-                app.settings.block_gaps,
-                playing,
-                &glowing,
-                &mut app.inline_video,
-                &mut app.mouse,
-            );
-            app.mouse.history = history;
-            app.mouse.composer = composer;
-            if let Some(panel) = panel {
-                stickers::draw(frame, panel_area, panel, &mut app.images, colors);
-            }
-            // While the sticker panel is open, keys go there, not to the text.
-            suggestions_at = Some(composer);
-            draw_composer(
-                frame,
-                &mut app.composer,
-                app.chats.is_secret(open.chat_id),
-                ComposerBar::of(open),
-                &open.attachments,
-                open.as_files,
-                &names,
-                composer,
-                app.focus == Focus::Input && panel_rows == 0,
-                app.recording.as_ref().map(|r| r.duration()),
-                &mut app.images,
-                popup_over_chat,
-                colors,
-            );
-            match app.focus {
-                Focus::Messages => keys_in = Some(history),
-                Focus::Input if panel_rows > 0 => keys_in = Some(panel_area),
-                Focus::Input => keys_in = Some(composer),
-                Focus::Chats | Focus::Topics => {}
-            }
+    match draw_pane(frame, chat_area, app, Pane::Chat, popup_over_chat, colors) {
+        Some(drawn) => {
+            suggestions_at = suggestions_at.or(drawn.composer);
+            keys_in = keys_in.or(drawn.keys);
         }
         None => frame.render_widget(
             Paragraph::new(match app.forum {
@@ -745,6 +754,12 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             chat_area,
         ),
     }
+    if let Some(area) = comments_area
+        && let Some(drawn) = draw_comments(frame, area, app, over_comments, false, colors)
+    {
+        suggestions_at = suggestions_at.or(drawn.composer);
+        keys_in = keys_in.or(drawn.keys);
+    }
     // Under the popups, drawn next. With one up, the keys are in it, and
     // where there's no pane to go round either, the lights stop rather
     // than keep the run loop drawing frames for them.
@@ -754,6 +769,17 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
                 motion::lights(frame.buffer_mut(), area, elapsed, colors);
             }
             _ => app.motion.focused = None,
+        }
+    }
+    // The lowest of the popups: any other comes up over it.
+    if app.comments_popup() {
+        let width = chat_area
+            .width
+            .saturating_sub(4)
+            .clamp(chat_area.width.min(20), 100);
+        let area = center(chat_area, width, chat_area.height.saturating_sub(2));
+        if let Some(drawn) = draw_comments(frame, area, app, over_comments, true, colors) {
+            suggestions_at = suggestions_at.or(drawn.composer);
         }
     }
     if suggesting && let (Some(composer), Some(completion)) = (suggestions_at, &app.completion) {
@@ -770,15 +796,14 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     if let Some(prompt) = app.prompt.as_ref().filter(|p| !p.completions.is_empty()) {
         draw_completions(frame, body, &prompt.completions, colors);
     }
-    // Popups fade in over what they come up over. Not the photo viewer: a
-    // changed cell would send its picture to the terminal again.
-    // Told whether one is up even with animations off, so turning them on
-    // in `?` doesn't fade the popup it's in again.
-    let up = app.popup_open();
+    // Told even with animations off, so turning them on in `?` doesn't fade
+    // the popup it's in again. The comments are a pane, drawn already.
+    let up = app.popup_over_comments();
     // The media grid pops up at once: fading its cells in would change
     // kitty's placeholder colors, sending its pictures again.
     let media_grid =
         app.media_menu.as_ref().is_some_and(|m| m.wants_grid()) && app.images.draws_photos();
+    // Not the photo viewer: a changed cell would send its picture again.
     let fading = app.motion.popup(
         up,
         app.settings.animations
@@ -848,13 +873,14 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     if app.media_menu.is_some() {
         draw_media(frame, chat_area, app, colors);
     }
+    // From the pane its message is in: the chat's or the comments'.
+    let yours: Vec<String> = (app.react_menu.as_ref())
+        .and_then(|m| Some((app.showing(m.chat_id)?, m.message_id)))
+        .into_iter()
+        .flat_map(|(open, id)| open.your_emoji(id))
+        .map(|(_, emoji)| emoji)
+        .collect();
     if let Some(menu) = &mut app.react_menu {
-        let yours: Vec<String> = app
-            .open
-            .iter()
-            .flat_map(|o| o.your_emoji(menu.message_id))
-            .map(|(_, emoji)| emoji)
-            .collect();
         let yours: Vec<&str> = yours.iter().map(String::as_str).collect();
         draw_react(frame, chat_area, menu, &yours, colors);
     }
@@ -1527,6 +1553,10 @@ pub fn setting_labels(sounds: &Sounds, themes: &Themes) -> Vec<(&'static str, St
         ),
         (messages, lang::t("Video messages play on Space")),
         (
+            messages,
+            lang::t("A post's comments in a popup, not beside the chat"),
+        ),
+        (
             look,
             lang::t("Round corners (turn off if they look broken)"),
         ),
@@ -1776,6 +1806,8 @@ fn draw_settings(
         VideoNoteSize::Large => lang::t(" [large] "),
     };
     rows.add(SettingsMenu::VIDEO_SIZE, size);
+    let in_popup = check(settings.comments_in_popup);
+    rows.add(SettingsMenu::COMMENTS_POPUP, in_popup);
     rows.add(SettingsMenu::CORNERS, check(colors.rounded));
     rows.add(SettingsMenu::PILLS, check(colors.pills));
     rows.add(SettingsMenu::ANIMATIONS, check(settings.animations));
@@ -2749,17 +2781,22 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &PickMenu, colors: &Colors) {
     );
 }
 
-/// The box messages are written in. While replying, a bar at its top says
-/// which message the reply answers, and files to send are listed under it,
-/// after a picture of each photo. `covered`: a popup may be over it.
+/// What a composer writes: a chat's messages or a post's comments, and
+/// whom they go out as, when it isn't you.
+struct Writes {
+    pane: Pane,
+    sends_as: Option<SendsAs>,
+}
+
+/// The box messages are written in, under the messages of `open`. While
+/// replying, a bar at its top says which message the reply answers, and
+/// files to send are listed under it, after a picture of each photo.
+/// `covered`: a popup may be over it.
 #[allow(clippy::too_many_arguments)]
 fn draw_composer(
     frame: &mut Frame,
-    composer: &mut TextArea<'static>,
-    secret: bool,
-    bar: Option<ComposerBar>,
-    attachments: &[Attachment],
-    as_files: bool,
+    open: &mut OpenChat,
+    writes: Writes,
     names: &messages::Names,
     area: Rect,
     insert: bool,
@@ -2779,12 +2816,31 @@ fn draw_composer(
         .padding(Padding::horizontal(1));
     // Where it matters most what kind of chat it is: what you write goes
     // only to the other person's device, or into Telegram's cloud.
-    if secret {
-        let mut title = vec![Span::from(" ")];
+    let mut title = vec![Span::from(" ")];
+    if names.chats.is_secret(open.chat_id) {
         title.extend(lock_spans(colors));
         title.push(Span::from(lang::t("secret chat ")).fg(colors.secret));
+    }
+    // As the group, as Telegram says, for its anonymous admins.
+    let sent_as = match writes.sends_as {
+        Some(SendsAs::Group) => Some(lang::t("sent anonymously, as the group ").into()),
+        Some(SendsAs::Chat(id)) => Some(match names.chats.title(id) {
+            Some(name) => lang::f(
+                "sent as {name} ",
+                &[("name", &crate::messages::one_line(name))],
+            ),
+            None => lang::t("sent as one of your channels ").into(),
+        }),
+        None => None,
+    };
+    if let Some(sent_as) = sent_as {
+        title.push(Span::from(sent_as).fg(colors.warning));
+    }
+    if title.len() > 1 {
         block = block.title(Line::from(title));
     }
+    let bar = ComposerBar::of(open);
+    let attachments = &open.attachments;
     let mut text = block.inner(area);
     frame.render_widget(block, area);
     if let Some(bar) = &bar {
@@ -2801,18 +2857,15 @@ fn draw_composer(
         ])
         .areas(text);
         draw_previews(frame, attachments, photos, images, covered, colors);
-        let lines = attachment_lines(attachments, as_files, files.width as usize, colors);
+        let lines = attachment_lines(attachments, open.as_files, files.width as usize, colors);
         frame.render_widget(Paragraph::new(lines), files);
         text = rest;
     }
-    // The cursor only shows in Insert mode, so it's obvious where keys go.
-    composer.set_cursor_style(if insert {
-        Style::new().reversed()
-    } else {
-        Style::new()
-    });
-    frame.render_widget(&*composer, text);
-    if !composer.is_empty() {
+    let empty = open.composer.is_empty();
+    let caption = !attachments.is_empty();
+    let bar = bar.map(|b| matches!(b, ComposerBar::Edit(_)));
+    draw_text(frame, &mut open.composer, text, insert);
+    if !empty {
         return;
     }
     // A recording's own line instead of the placeholder, where it's seen,
@@ -2823,22 +2876,35 @@ fn draw_composer(
         frame.render_widget(Line::from(hint_spans(&line, warning, colors)), text);
         return;
     }
-    let caption = !attachments.is_empty();
-    let placeholder = match (insert, &bar) {
-        (true, Some(ComposerBar::Edit(_))) => lang::t("Write the new text…"),
-        (true, _) if caption => lang::t("Add a caption…"),
+    // `bar`: whether it's an edit, else a reply.
+    let placeholder = match (insert, bar, writes.pane) {
+        (true, Some(true), _) => lang::t("Write the new text…"),
+        (true, _, _) if caption => lang::t("Add a caption…"),
         // Where it's seen, for those who don't read the status bar.
-        (true, Some(ComposerBar::Reply(_))) => lang::t("Write a reply… · `Tab` for stickers"),
-        (true, None) => lang::t("Write a message… · `Tab` for stickers"),
-        (false, Some(ComposerBar::Edit(_))) => lang::t("Press `i` to edit"),
-        (false, _) if caption => lang::t("Press `i` to add a caption"),
-        (false, Some(ComposerBar::Reply(_))) => lang::t("Press `i` to write your reply"),
-        (false, None) => lang::t("Press `i` to write a message"),
+        (true, Some(false), _) => lang::t("Write a reply… · `Tab` for stickers"),
+        (true, None, Pane::Chat) => lang::t("Write a message… · `Tab` for stickers"),
+        (true, None, Pane::Comments) => lang::t("Write a comment… · `Tab` for stickers"),
+        (false, Some(true), _) => lang::t("Press `i` to edit"),
+        (false, _, _) if caption => lang::t("Press `i` to add a caption"),
+        (false, Some(false), _) => lang::t("Press `i` to write your reply"),
+        (false, None, Pane::Chat) => lang::t("Press `i` to write a message"),
+        (false, None, Pane::Comments) => lang::t("Press `i` to write a comment"),
     };
     // Drawn over the empty text area rather than as its own placeholder,
     // which can't make the keys stand out. The cursor's look stays.
     let muted = Style::new().fg(colors.muted);
     frame.render_widget(Line::from(hint_spans(placeholder, muted, colors)), text);
+}
+
+/// What's being written, with the cursor showing only in Insert mode, so
+/// it's obvious where keys go.
+fn draw_text(frame: &mut Frame, text: &mut TextArea<'static>, area: Rect, insert: bool) {
+    text.set_cursor_style(if insert {
+        Style::new().reversed()
+    } else {
+        Style::new()
+    });
+    frame.render_widget(&*text, area);
 }
 
 /// Rows a text area's text takes `width` columns wide: one a line, or as
@@ -3282,11 +3348,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     let normal = Span::from(lang::t(" NORMAL "))
         .fg(colors.bg)
         .bg(colors.primary);
-    let searching = app.open.as_ref().is_some_and(|o| o.search.is_some());
-    let replying = app.open.as_ref().is_some_and(|o| o.reply.is_some());
-    let editing = app.open.as_ref().is_some_and(|o| o.editing.is_some());
-    let attaching = app.open.as_ref().is_some_and(|o| !o.attachments.is_empty());
-    let dropped = app.open.as_ref().is_some_and(|o| o.dropped.is_some());
+    // Of the pane with the keys: the chat's or the comments'.
+    let pane = app.focused();
+    let searching = pane.is_some_and(|o| o.search.is_some());
+    let replying = pane.is_some_and(|o| o.reply.is_some());
+    let editing = pane.is_some_and(|o| o.editing.is_some());
+    let attaching = pane.is_some_and(|o| !o.attachments.is_empty());
+    let dropped = pane.is_some_and(|o| o.dropped.is_some());
+    let reading = matches!(app.focus, Focus::Messages | Focus::Comments);
+    let writing = app.focus.is_insert();
     // Viewing a public group or channel from outside: it can be joined.
     let joinable = app
         .open
@@ -3298,7 +3368,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     let sticker = Span::from(lang::t(" STICKERS "))
         .fg(colors.bg)
         .bg(colors.insert);
-    let picking = app.focus == Focus::Input && app.stickers.is_some();
+    let picking = writing && app.stickers.is_some();
     let confirming = app.confirm.as_ref().map(|confirm| match confirm.cut {
         true => lang::t("  `n` or `Esc` cancel").to_string(),
         false => {
@@ -3484,25 +3554,31 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
+        Focus::Comments if app.reading_post() => (
+            normal,
+            lang::t(
+                "  `j/k` scroll · `Tab` or `Esc` the comments · `i` write a comment · `gg/G` top/bottom · `Ctrl-d/u` half page",
+            ),
+        ),
         Focus::Messages if searching => (
             normal,
             lang::t(
                 "  `n/N` older/newer match · `Esc` end search · `/` search again · `j/k` newer/older · `Enter` open/play media · `r` reply · `i` write · `h` back",
             ),
         ),
-        Focus::Messages if editing => (
+        _ if reading && editing => (
             normal,
             lang::t(
                 "  `i` edit · `Esc` cancel edit · `e` edit selected instead · `j/k` newer/older · `h` back",
             ),
         ),
-        Focus::Messages if attaching => (
+        _ if reading && attaching => (
             normal,
             lang::t(
                 "  `i` add caption · `Esc` remove files · `a` attach more · `p` paste more · `r` reply · `j/k` newer/older · `h` back",
             ),
         ),
-        Focus::Messages if replying => (
+        _ if reading && replying => (
             normal,
             lang::t(
                 "  `i` write reply · `Esc` cancel reply · `r` reply to selected instead · `j/k` newer/older · `Enter` open/play media · `h` back",
@@ -3512,6 +3588,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t(
                 "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back",
+            ),
+        ),
+        Focus::Comments => (
+            normal,
+            lang::t(
+                "  `j/k` newer/older · `i` write a comment · `r` reply · `R` react · `y` copy · `Esc` close · `h` back · `e` edit · `d` delete · `f` forward · `X` unreact · `gr` who reacted · `gs` who saw it · `Enter` open/play media · `a` attach · `p` paste · `gg/G` oldest/newest",
             ),
         ),
         Focus::Messages => (
@@ -3532,53 +3614,54 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 "  `h/j/k/l` choose · `H/L` previous/next tab · `Enter` send · `/` search · `Tab` or `Esc` back to writing",
             ),
         ),
-        Focus::Input if app.completion.as_ref().is_some_and(|c| !c.items.is_empty()) => (
+        _ if writing && app.completion.as_ref().is_some_and(|c| !c.items.is_empty()) => (
             insert,
             lang::t(
                 "  `Tab` insert · `arrows` choose · keep typing to narrow it down · `Enter` send · `Esc` normal mode",
             ),
         ),
-        Focus::Input if editing => (
+        _ if writing && editing => (
             insert,
             lang::t(
                 "  `Enter` save · `Alt-Enter` or `Ctrl-j` new line · `Esc` normal mode · `Esc Esc` cancel edit",
             ),
         ),
-        Focus::Input if dropped => (
+        _ if writing && dropped => (
             insert,
             lang::t(
                 "  `Enter` send · `Ctrl-z` paste as text instead · `Alt-Enter` or `Ctrl-j` new line · `Esc` normal mode · `Esc Esc` remove files",
             ),
         ),
-        Focus::Input if attaching => (
+        _ if writing && attaching => (
             insert,
             lang::t(
                 "  `Enter` send · `Ctrl-v` paste more · `Alt-Enter` or `Ctrl-j` new line · `Esc` normal mode · `Esc Esc` remove files",
             ),
         ),
-        Focus::Input if replying => (
+        _ if writing && replying => (
             insert,
             lang::t(
                 "  `Enter` send reply · `Alt-Enter` or `Ctrl-j` new line · `Tab` stickers · `Esc` normal mode · `Esc Esc` cancel reply",
             ),
         ),
-        Focus::Input => (
+        _ => (
             insert,
             lang::t(
                 "  `Enter` send · `Alt-Enter` or `Ctrl-j` new line · `Tab` stickers · `Ctrl-v` paste photo or file · `Esc` normal mode",
             ),
         ),
     };
-    // `l` goes back to a chat list on the right.
+    // Hints say "back" in the same words as the `R` popup.
+    let back = format!("`h` {}", lang::t("back"));
     let hints = match app.settings.chat_list_side {
+        // Comments as a popup keep the keys until Esc.
+        _ if app.comments_popup() => hints.replace(&format!(" · {back}"), ""),
         Side::Left => hints.to_string(),
-        // Hints say "back" in the same words as the `R` popup.
-        Side::Right => {
-            let back = lang::t("back");
-            hints.replace(&format!("`h` {back}"), &format!("`l` {back}"))
-        }
+        // `l` goes back to a chat list on the right.
+        Side::Right => hints.replace(&back, &format!("`l` {}", lang::t("back"))),
     };
-    let popup = app.popup_open() || app.resizing.is_some();
+    // The comments' popup is their pane: only what's over it hides its hints.
+    let popup = app.popup_over_comments() || app.resizing.is_some();
     let mut context = match &app.open {
         Some(open) if app.focus == Focus::Messages && !popup => jump_hints(open, &app.jumps),
         _ => Vec::new(),
@@ -3586,20 +3669,35 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     if app.focus == Focus::Messages && !popup && app.unread_mentions() > 0 {
         context.insert(0, lang::t("`gm` mention"));
     }
-    let retry = app.open.as_ref().is_some_and(|o| {
+    let retry = pane.is_some_and(|o| {
         o.cursor_id()
             .and_then(|id| o.messages.get(&id))
             .is_some_and(|m| m.state == SendState::Failed { can_retry: true })
     });
-    if app.focus == Focus::Messages && !popup && retry {
+    if reading && !popup && retry {
         context.insert(0, lang::t("`Enter` send again"));
     }
-    if let Some(open) = &app.open
-        && matches!(app.focus, Focus::Messages | Focus::Input)
+    if let Some(open) = pane
+        && (reading || writing)
         && !popup
         && let Some(hint) = as_files_hint(open)
     {
         context.insert(0, hint);
+    }
+    // The comments: where their pane is, or that the post has some.
+    if app.focus == Focus::Messages && !popup {
+        let to_comments = match app.settings.chat_list_side {
+            Side::Left => lang::t("`l` comments"),
+            Side::Right => lang::t("`h` comments"),
+        };
+        let has_comments = app.open.as_ref().is_some_and(|o| o.commented().is_some());
+        if app.comments.is_some() || has_comments {
+            context.insert(0, to_comments);
+        }
+    }
+    // In their popup, the post over them.
+    if app.focus == Focus::Comments && app.post_over_comments() && !app.reading_post() && !popup {
+        context.insert(0, lang::t("`Tab` post"));
     }
     let mut spans = pill(mode.bold(), Style::new(), colors);
     // First, where it can't be cut off: nothing goes out or comes in
@@ -3657,6 +3755,291 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         None => {}
     }
     frame.render_widget(Line::from(spans), area);
+}
+
+/// Where a pane of messages drew what the keys and the mouse go to.
+struct Drawn {
+    /// Where the keys are, if they're in this pane: the history, the
+    /// sticker panel or the composer, for the lights round it.
+    keys: Option<Rect>,
+    /// Its composer, shown only while the keys are in this pane.
+    composer: Option<Rect>,
+}
+
+/// A pane of messages, the chat's or a post's comments, drawn the same way:
+/// the history, then, while the keys are in this pane
+/// ([`App::focused_pane`]), the sticker panel and the composer under it, so
+/// only one composer is ever in sight. `None` with nothing open there.
+fn draw_pane(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    pane: Pane,
+    covered: bool,
+    colors: &Colors,
+) -> Option<Drawn> {
+    let now = tokio::time::Instant::now();
+    // The post of the comments beside the chat stays marked there: as the
+    // cursor was while they have the keys, else as their box's border.
+    let beside = pane == Pane::Chat && !app.comments_popup();
+    let about = (app.comments.as_ref())
+        .filter(|c| beside && app.open.as_ref().is_some_and(|o| o.chat_id == c.post.0))
+        .map(|c| {
+            (
+                c.post.1,
+                match app.focused_pane() {
+                    Pane::Comments => colors.accent,
+                    Pane::Chat => colors.border,
+                },
+            )
+        });
+    let here = app.focused_pane() == pane;
+    // Not the comments while the post over them has the keys.
+    let on_post = pane == Pane::Comments && app.reading_post();
+    let (reading, writing) = (
+        app.focus == pane.reading() && !on_post,
+        app.focus == pane.writing(),
+    );
+    let open = match pane {
+        Pane::Chat => app.open.as_mut()?,
+        Pane::Comments => &mut app.comments.as_mut()?.open,
+    };
+    let names = messages::Names {
+        users: &app.users,
+        chats: &app.chats,
+    };
+    let wrap = match app.settings.wrap_composer {
+        true => WrapMode::WordOrGlyph,
+        false => WrapMode::None,
+    };
+    if open.composer.wrap_mode() != wrap {
+        open.composer.set_wrap_mode(wrap);
+    }
+    // Inside the border and the column of padding on each side.
+    let width = area.width.saturating_sub(4);
+    let mut rows = text_rows(&open.composer, width).clamp(1, MAX_COMPOSER_ROWS) as u16;
+    if ComposerBar::of(open).is_some() {
+        rows += BAR_ROWS;
+    }
+    rows += preview_rows(&open.attachments, &app.images);
+    rows += attachment_rows(&open.attachments);
+    let rows = if here { rows + 2 } else { 0 };
+    let panel = app.stickers.as_mut().filter(|_| writing);
+    let panel_rows = match panel {
+        Some(_) => stickers::height(area.height.saturating_sub(rows)),
+        None => 0,
+    };
+    let [history, panel_area, composer] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(panel_rows),
+        Constraint::Length(rows),
+    ])
+    .areas(area);
+    let playing = app.player.playback(open.chat_id);
+    // Empty with animations off: nothing is added then, and turning
+    // them off clears what was (`Motion::stop`).
+    let glowing = app.motion.glowing(open.chat_id, now);
+    // A topic opened from a link may not be loaded yet: its name
+    // shows as "…" until it is.
+    let loading = open
+        .topic
+        .filter(|&id| app.forum.as_ref().is_none_or(|f| f.get(id).is_none()))
+        .map(|id| Topic::local(id, "…", 0, 0, ""));
+    let topic = app
+        .forum
+        .as_ref()
+        .zip(open.topic)
+        .and_then(|(forum, id)| forum.get(id))
+        .or(loading.as_ref());
+    // Videos play inline only in the chat; the comments keep their rows
+    // for the mouse apart.
+    let (mut no_video, mut rows_of) = (None, crate::mouse::Map::default());
+    let (inline, mouse) = match pane {
+        Pane::Chat => (&mut app.inline_video, &mut app.mouse),
+        Pane::Comments => (&mut no_video, &mut rows_of),
+    };
+    messages::draw(
+        frame,
+        history,
+        open,
+        topic,
+        &names,
+        &mut app.images,
+        reading,
+        covered,
+        colors,
+        app.settings.block_gaps,
+        playing,
+        &glowing,
+        inline,
+        mouse,
+        about,
+    );
+    if let Some(panel) = panel {
+        stickers::draw(frame, panel_area, panel, &mut app.images, colors);
+    }
+    let recording = match pane {
+        Pane::Chat => app.recording.as_ref().map(|r| r.duration()),
+        Pane::Comments => None,
+    };
+    if here {
+        let sends_as = (app.chats.sends_as(open.chat_id))
+            .filter(|_| app.chats.get(open.chat_id).is_some_and(|c| !c.is_channel));
+        draw_composer(
+            frame,
+            open,
+            Writes { pane, sends_as },
+            &names,
+            composer,
+            // While the sticker panel is open, keys go there, not to the text.
+            writing && panel_rows == 0,
+            recording,
+            &mut app.images,
+            covered,
+            colors,
+        );
+    }
+    let composer = here.then_some(composer);
+    match pane {
+        Pane::Chat => {
+            app.mouse.history = history;
+            app.mouse.composer = composer.unwrap_or_default();
+        }
+        Pane::Comments => {
+            app.mouse.comment_rows = rows_of.message_rows;
+            app.mouse.comment_box = composer;
+        }
+    }
+    let keys = match (reading, writing) {
+        (true, _) => Some(history),
+        (_, true) if panel_rows > 0 => Some(panel_area),
+        (_, true) => composer,
+        _ => None,
+    };
+    Some(Drawn { keys, composer })
+}
+
+/// A post's comments, in their pane or a popup: a pane of messages like
+/// the chat's ([`draw_pane`]), every comment on the left. In a popup their
+/// post is over them as it is in the chat, in a box named after its
+/// channel; beside the chat, it's the one marked there.
+fn draw_comments(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    covered: bool,
+    popup: bool,
+    colors: &Colors,
+) -> Option<Drawn> {
+    let on_post = app.reading_post();
+    let comments = app.comments.as_mut()?;
+    // A cleared cell has the terminal's own background, which can be a
+    // picture: the theme's goes back, as on the panes beside it.
+    frame.render_widget(Cover, area);
+    let background = match popup {
+        true => popup_style(colors),
+        false => Style::new().fg(colors.fg).bg(colors.bg),
+    };
+    frame.render_widget(Block::new().style(background), area);
+    app.mouse.comments = Some(area);
+    // The post while it's loaded; else as it was last seen.
+    let post = comments.post;
+    let live = (app.open.as_ref())
+        .filter(|o| o.chat_id == post.0)
+        .and_then(|o| o.excerpt(post.1));
+    comments.about = live.or(comments.about.take());
+    if !popup {
+        return draw_pane(frame, area, app, Pane::Comments, covered, colors);
+    }
+    let area = area.inner(ratatui::layout::Margin::new(POPUP_PAD, 0));
+    let names = messages::Names {
+        users: &app.users,
+        chats: &app.chats,
+    };
+    let block = bordered(colors).border_style(border(on_post, colors));
+    let width = block.inner(area).width;
+    // A quarter of the popup, or three quarters while it has the keys, for
+    // a post that long: it shows from the row it's scrolled to.
+    let share = match on_post {
+        true => area.height * 3 / 4,
+        false => area.height / 4,
+    };
+    let most = usize::from(share.saturating_sub(2)).max(POST_ROWS);
+    let rows = comments.about.as_ref().map_or(0, |about| {
+        messages::rows(
+            about,
+            &names,
+            width,
+            &app.images,
+            colors,
+            app.settings.block_gaps,
+        )
+    });
+    let count = (comments.about.as_ref())
+        .and_then(|about| about.messages.values().filter_map(|m| m.comments).max());
+    let [over, rest] = Layout::vertical([
+        Constraint::Length(rows.min(most) as u16 + 2),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let block = block.title(post_title(&app.chats, post.0, count, over.width, colors));
+    let inner = block.inner(over);
+    frame.render_widget(block, over);
+    if let Some(about) = comments.about.as_mut() {
+        // Nothing plays in it, and the mouse's map of it is `post`.
+        let (mut no_video, mut mouse) = (None, crate::mouse::Map::default());
+        messages::history(
+            frame,
+            inner,
+            about,
+            &names,
+            &mut app.images,
+            false,
+            covered,
+            colors,
+            app.settings.block_gaps,
+            None,
+            &[],
+            &mut no_video,
+            &mut mouse,
+            None,
+            Some(comments.post_top),
+        );
+    }
+    // A click on it gives it the keys, which Tab gives only to a post shown.
+    app.mouse.post = app.post_over_comments().then_some(over);
+    draw_pane(frame, rest, app, Pane::Comments, covered, colors)
+}
+
+/// The box over the comments is named after the post's channel, with
+/// Telegram's verdict on it and how many comments it has after it, which
+/// the name is cut to keep.
+fn post_title(
+    chats: &crate::chats::Chats,
+    channel: i64,
+    count: Option<i32>,
+    width: u16,
+    colors: &Colors,
+) -> Line<'static> {
+    let count = match count {
+        Some(0) => Some(lang::t("no comments yet").to_string()),
+        Some(n) => Some(lang::n(n.into(), "{n} comment", "{n} comments", &[])),
+        None => None,
+    };
+    let count = count.map(|c| format!("· {c} "));
+    let badge = chats.badge(channel);
+    let room = usize::from(width.saturating_sub(4))
+        .saturating_sub(count.as_ref().map_or(0, |c| c.width()))
+        .saturating_sub(badge.map_or(0, |b| b.mark().width()));
+    let name = truncate(chats.title(channel).unwrap_or_default(), room);
+    let mut title = vec![
+        Span::from(" "),
+        Span::from(name).style(title_style(chats, channel, colors)),
+    ];
+    title.extend(badge.map(|b| badge_span(b, colors)));
+    title.push(Span::from(" "));
+    title.extend(count.map(|c| Span::from(c).fg(colors.muted)));
+    Line::from(title)
 }
 
 fn center(area: Rect, width: u16, height: u16) -> Rect {
@@ -3756,6 +4139,19 @@ mod tests {
             ratatui_image::picker::Picker::halfblocks(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[test]
+    fn the_box_over_the_comments_cuts_its_channels_name_to_keep_its_verdict() {
+        use crate::chats::{Badge, Chats, Peer};
+        let mut chats = Chats::default();
+        let name = "Official Wallet Support and Refunds for Every Customer Worldwide";
+        chats.add_local(42, name, None).peer = Some(Peer::Supergroup(1));
+        chats.set_badge(Peer::Supergroup(1), Some(Badge::Fake));
+        let title = post_title(&chats, 42, Some(5), 40, &Colors::default());
+        let text: String = title.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("… FAKE · 5 comments"), "{text:?}");
+        assert!(text.width() <= 40 - 2, "between the corners: {text:?}");
     }
 
     #[test]
@@ -4095,19 +4491,19 @@ mod tests {
             reply: None,
             attachments: Vec::new(),
         };
-        let mut composer = TextArea::default();
+        let mut open = OpenChat::new(1);
+        open.editing = Some(editing);
         let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
         terminal
             .draw(|f| {
                 let area = f.area();
-                let bar = Some(ComposerBar::Edit(&editing));
                 draw_composer(
                     f,
-                    &mut composer,
-                    false,
-                    bar,
-                    &[],
-                    false,
+                    &mut open,
+                    Writes {
+                        pane: Pane::Chat,
+                        sends_as: None,
+                    },
                     &names,
                     area,
                     true,
@@ -4139,7 +4535,7 @@ mod tests {
             users: &users,
             chats: &chats,
         };
-        let mut composer = TextArea::default();
+        let mut open = OpenChat::new(1);
         let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
         let mut draw = |insert| {
             terminal
@@ -4147,11 +4543,11 @@ mod tests {
                     let area = f.area();
                     draw_composer(
                         f,
-                        &mut composer,
-                        false,
-                        None,
-                        &[],
-                        false,
+                        &mut open,
+                        Writes {
+                            pane: Pane::Chat,
+                            sends_as: None,
+                        },
                         &names,
                         area,
                         insert,
@@ -4193,18 +4589,19 @@ mod tests {
             outgoing: false,
             snippet: "are we still on for a very long dinner tonight at the usual place".into(),
         };
-        let mut composer = TextArea::default();
+        let mut open = OpenChat::new(1);
+        open.reply = Some(reply);
         let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
         terminal
             .draw(|f| {
                 let area = f.area();
                 draw_composer(
                     f,
-                    &mut composer,
-                    false,
-                    Some(ComposerBar::Reply(&reply)),
-                    &[],
-                    false,
+                    &mut open,
+                    Writes {
+                        pane: Pane::Chat,
+                        sends_as: None,
+                    },
                     &names,
                     area,
                     true,
@@ -4272,20 +4669,22 @@ mod tests {
         ];
         let mut images = no_images();
         let mut draw = |attachments: &[Attachment], as_files| {
-            let mut composer = TextArea::default();
+            let mut open = OpenChat::new(1);
+            open.reply = Some(reply.clone());
+            open.attachments = attachments.to_vec();
+            open.as_files = as_files;
             let rows = 2 + BAR_ROWS + attachment_rows(attachments) + 1;
             let mut terminal = Terminal::new(TestBackend::new(48, rows)).unwrap();
             terminal
                 .draw(|f| {
-                    let bar = Some(ComposerBar::Reply(&reply));
                     let area = f.area();
                     draw_composer(
                         f,
-                        &mut composer,
-                        false,
-                        bar,
-                        attachments,
-                        as_files,
+                        &mut open,
+                        Writes {
+                            pane: Pane::Chat,
+                            sends_as: None,
+                        },
                         &names,
                         area,
                         true,
@@ -4386,7 +4785,8 @@ mod tests {
         }
         assert_eq!(preview_rows(&attachments, &images), 4);
         let mut draw = |width| {
-            let mut composer = TextArea::default();
+            let mut open = OpenChat::new(1);
+            open.attachments = attachments.to_vec();
             let rows = 2 + 4 + attachment_rows(&attachments) + 1;
             let mut terminal = Terminal::new(TestBackend::new(width, rows)).unwrap();
             terminal
@@ -4394,11 +4794,11 @@ mod tests {
                     let area = f.area();
                     draw_composer(
                         f,
-                        &mut composer,
-                        false,
-                        None,
-                        &attachments,
-                        false,
+                        &mut open,
+                        Writes {
+                            pane: Pane::Chat,
+                            sends_as: None,
+                        },
                         &names,
                         area,
                         true,
@@ -4478,6 +4878,7 @@ mod tests {
         use crate::tg::Deletable;
         let colors = Colors::default();
         let mut menu = DeleteMenu {
+            chat_id: 1,
             message_id: 5,
             snippet: "see you at 7".into(),
             choices: Vec::new(),
@@ -4523,7 +4924,7 @@ mod tests {
     #[test]
     fn the_reaction_popup_marks_the_cursor_and_yours_and_searches_by_name() {
         let colors = Colors::default();
-        let mut menu = ReactMenu::new(5, "see you at 7".into());
+        let mut menu = ReactMenu::new(1, 5, "see you at 7".into());
         let render = |menu: &mut ReactMenu| {
             let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
             terminal
@@ -4599,6 +5000,8 @@ mod tests {
             album: 0,
             reactions: Vec::new(),
             can_list_reactions: false,
+            comments: None,
+            channel_post: false,
             keyboard: None,
             via_bot: 0,
             game: None,
@@ -5420,6 +5823,7 @@ mod tests {
             (SettingsMenu::LIST_RIGHT, "On the right side"),
             (SettingsMenu::BLOCK_GAPS, "A gap between messages"),
             (SettingsMenu::VIDEO_SIZE, "Video messages"),
+            (SettingsMenu::COMMENTS_POPUP, "A post's comments in a popup"),
             (SettingsMenu::CORNERS, "Round corners"),
             (SettingsMenu::PILLS, "Round pills"),
             (SettingsMenu::ANIMATIONS, "Animations"),
@@ -5660,6 +6064,7 @@ mod tests {
         let has = |rows: &[String], needle: &str| rows.iter().any(|r| r.contains(needle));
 
         let menu = DeleteMenu {
+            chat_id: 1,
             message_id: 5,
             snippet: "до встречи".into(),
             choices: Vec::new(),
@@ -5683,6 +6088,7 @@ mod tests {
         );
 
         let menu = VoteMenu {
+            chat_id: 1,
             message_id: 5,
             question: "Куда?".into(),
             answers: vec!["Сюда".into(), "Туда".into()],
@@ -5801,6 +6207,7 @@ mod tests {
         let has = |rows: &[String], needle: &str| rows.iter().any(|r| r.contains(needle));
 
         let menu = DeleteMenu {
+            chat_id: 1,
             message_id: 5,
             snippet: "hẹn gặp lại".into(),
             choices: Vec::new(),
@@ -5824,6 +6231,7 @@ mod tests {
         );
 
         let menu = VoteMenu {
+            chat_id: 1,
             message_id: 5,
             question: "Đi đâu?".into(),
             answers: vec!["Đây".into(), "Kia".into()],
@@ -5841,7 +6249,7 @@ mod tests {
         );
 
         // The `R` popup has a width of its own.
-        let mut menu = ReactMenu::new(5, "hẹn gặp lại".into());
+        let mut menu = ReactMenu::new(1, 5, "hẹn gặp lại".into());
         let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
         terminal
             .draw(|f| draw_react(f, f.area(), &mut menu, &["❤"], &colors))

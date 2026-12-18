@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::attach::Attachment;
 use crate::lang;
+use crate::tg::Topic;
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -51,10 +53,10 @@ pub struct Decoded {
     pub image: Result<RgbaImage, String>,
 }
 
-/// What the clipboard held when `p` asked, for the chat that was open then,
-/// and in a forum the topic.
+/// What the clipboard held when `p` asked, for where it was asked: a chat,
+/// and its forum topic or comments thread ([`crate::messages::OpenChat::destination`]).
 pub struct Pasted {
-    pub place: (i64, Option<i32>),
+    pub place: (i64, Option<Topic>),
     pub content: Result<Paste, String>,
 }
 
@@ -97,6 +99,26 @@ impl Clipboard {
             tdlib_dirs,
             pastes: Arc::new(()),
         }
+    }
+
+    /// A file to send, as the composer lists it: an image pasted here by
+    /// what it is, not by the made-up name it was saved under.
+    pub fn attachment(&self, path: &Path) -> Result<Attachment, String> {
+        let mut attachment = Attachment::new(path)?;
+        let pasted = path.parent() == Some(self.outbox.as_path())
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_pasted);
+        if pasted {
+            attachment.name = lang::t("Pasted image").into();
+        }
+        Ok(attachment)
+    }
+
+    #[cfg(test)]
+    pub fn outbox(&self) -> &Path {
+        &self.outbox
     }
 
     fn system(&mut self) -> Result<&mut arboard::Clipboard, arboard::Error> {
@@ -157,7 +179,7 @@ impl Clipboard {
     /// convert and save. It comes back as a [`Pasted`] for `place`: files
     /// first, as a file manager copies an icon image along with them, then
     /// an image, then text.
-    pub fn paste(&self, place: (i64, Option<i32>)) {
+    pub fn paste(&self, place: (i64, Option<Topic>)) {
         let outbox = self.outbox.clone();
         self.paste_from(place, PASTE_TIMEOUT, move || read(&outbox));
     }
@@ -165,7 +187,7 @@ impl Clipboard {
     /// [`paste`](Self::paste), of what `read` gives within `timeout`.
     fn paste_from(
         &self,
-        place: (i64, Option<i32>),
+        place: (i64, Option<Topic>),
         timeout: Duration,
         read: impl FnOnce() -> Result<Paste, String> + Send + 'static,
     ) {
@@ -281,6 +303,13 @@ pub(crate) fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Whether a file in the outbox is named as [`save_image`] names them.
+fn is_pasted(name: &str) -> bool {
+    name.strip_prefix("pasted-")
+        .and_then(|n| n.strip_suffix(".png").or_else(|| n.strip_suffix(".jpg")))
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Removes pasted images older than [`OUTBOX_KEEP`]. Errors don't matter:
 /// it's tried again on the next start. Only files named as tuigram names
 /// them go: the data folder can be set from a `.env` file, so this folder
@@ -291,11 +320,7 @@ pub fn clean_outbox(outbox: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let ours = name.to_str().is_some_and(|name| {
-            name.strip_prefix("pasted-")
-                .and_then(|n| n.strip_suffix(".png").or_else(|| n.strip_suffix(".jpg")))
-                .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
-        });
+        let ours = name.to_str().is_some_and(is_pasted);
         // The entry itself, not what a link points to.
         let old = entry
             .metadata()

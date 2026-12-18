@@ -52,9 +52,25 @@ pub enum TgEvent {
     /// A page of history, newest first. `None` if the request failed.
     History {
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         page: Page,
         messages: Option<Vec<types::Message>>,
+    },
+    /// Where a channel post's comments are: the discussion group's chat and
+    /// the thread's id there, or why Telegram has none.
+    CommentThread {
+        chat_id: i64,
+        message_id: i64,
+        thread: Result<(i64, i64), String>,
+    },
+    /// A message Telegram wouldn't take, with what it answered: you can't
+    /// write in that group, say.
+    Refused {
+        chat_id: i64,
+        topic: Option<Topic>,
+        /// Boxed, as every event is as big as the biggest.
+        unsent: Box<Unsent>,
+        why: String,
     },
     /// A page of message search results. `Err` is why the request failed.
     Found {
@@ -206,8 +222,8 @@ pub enum TgEvent {
     /// Empty when it only changed its message.
     BotAnswer {
         chat_id: i64,
-        /// In a forum, the topic the button was pressed in.
-        topic: Option<i32>,
+        /// The forum's topic, or the comments' thread, it was pressed in.
+        topic: Option<Topic>,
         /// The button's words.
         label: String,
         text: String,
@@ -317,6 +333,14 @@ pub enum Page {
     Newer(i64),
     /// This message and the ones on both sides of it.
     Around(i64),
+}
+
+/// Where in a chat a message goes: a forum's topic, or a channel post's
+/// comments, a thread in its discussion group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topic {
+    Forum(i32),
+    Thread(i64),
 }
 
 /// Which messages that mention you, or answer yours, `gm` and `gM` ask
@@ -862,23 +886,23 @@ impl Tg {
     }
 
     /// Fetches a page of history, up to `limit` (at most 100) messages:
-    /// of the whole chat, or of one of a forum's topics. TDLib may return
-    /// fewer.
-    pub fn load_history(&self, chat_id: i64, topic: Option<i32>, page: Page, limit: i32) {
-        // A negative offset adds that many messages newer than `from`.
-        let (from, offset) = match page {
-            Page::Latest => (0, 0),
-            Page::Older(id) => (id, 0),
-            Page::Newer(id) => (id, 1 - limit),
-            Page::Around(id) => (id, -limit / 2),
-        };
+    /// of the whole chat, one of a forum's topics, or a post's comments.
+    /// TDLib may return fewer.
+    pub fn load_history(&self, chat_id: i64, topic: Option<Topic>, page: Page, limit: i32) {
+        let (from, offset) = from_and_offset(page, limit);
         let tx = self.tx.clone();
         let client_id = self.client_id;
         self.task(async move {
             let result = match topic {
-                Some(topic) => {
+                Some(Topic::Forum(topic)) => {
                     functions::get_forum_topic_history(
                         chat_id, topic, from, offset, limit, client_id,
+                    )
+                    .await
+                }
+                Some(Topic::Thread(thread)) => {
+                    functions::get_message_thread_history(
+                        chat_id, thread, from, offset, limit, client_id,
                     )
                     .await
                 }
@@ -1381,20 +1405,38 @@ impl Tg {
     /// Sends a message, its Markdown made formatting (see [`markdown`]), as
     /// a reply to message `reply_to` if given. TDLib first reports it with a
     /// temporary id (`updateNewMessage`), then `updateMessageSendSucceeded`
-    /// or `…Failed`. In a `secret` chat, links go without a preview (see
-    /// [`text_content`]). Given `schedule_at` (a unix time), it's a
+    /// or `…Failed`; one it refuses outright comes back as
+    /// [`TgEvent::Refused`]. In a `secret` chat, links go without a preview
+    /// (see [`text_content`]). Given `schedule_at` (a unix time), it's a
     /// scheduled message instead, sent by Telegram when that time comes.
     pub fn send_text(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         text: String,
         reply_to: Option<i64>,
         secret: bool,
         schedule_at: Option<i32>,
     ) {
-        let content = text_content(markdown(text), secret);
-        self.send_content(chat_id, topic, content, reply_to, schedule_at);
+        let content = text_content(markdown(text.clone()), secret);
+        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let tx = self.tx.clone();
+        self.task(async move {
+            if let Err(e) = send.await {
+                let unsent = Box::new(Unsent {
+                    text,
+                    reply_to,
+                    ..Unsent::default()
+                });
+                let why = e.message;
+                let _ = tx.send(TgEvent::Refused {
+                    chat_id,
+                    topic,
+                    unsent,
+                    why,
+                });
+            }
+        });
     }
 
     /// Rolls a die: Telegram picks the value, which TDLib brings once it
@@ -1402,7 +1444,7 @@ impl Tg {
     pub fn send_dice(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         reply_to: Option<i64>,
         schedule_at: Option<i32>,
     ) {
@@ -1410,7 +1452,24 @@ impl Tg {
             emoji: crate::dice::EMOJI.into(),
             clear_draft: true,
         });
-        self.send_content(chat_id, topic, content, reply_to, schedule_at);
+        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let tx = self.tx.clone();
+        self.task(async move {
+            if let Err(e) = send.await {
+                let unsent = Box::new(Unsent {
+                    text: crate::dice::EMOJI.into(),
+                    reply_to,
+                    ..Unsent::default()
+                });
+                let why = e.message;
+                let _ = tx.send(TgEvent::Refused {
+                    chat_id,
+                    topic,
+                    unsent,
+                    why,
+                });
+            }
+        });
     }
 
     /// Sends text as it is, without making its Markdown formatting: a
@@ -1418,7 +1477,7 @@ impl Tg {
     pub fn send_plain(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         text: String,
         reply_to: Option<i64>,
     ) {
@@ -1429,11 +1488,22 @@ impl Tg {
     fn send_content(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         content: enums::InputMessageContent,
         reply_to: Option<i64>,
         schedule_at: Option<i32>,
     ) {
+        self.spawn(self.send_message(chat_id, topic, content, reply_to, schedule_at));
+    }
+
+    fn send_message(
+        &self,
+        chat_id: i64,
+        topic: Option<Topic>,
+        content: enums::InputMessageContent,
+        reply_to: Option<i64>,
+        schedule_at: Option<i32>,
+    ) -> impl Future<Output = Result<enums::Message, types::Error>> + Send + 'static {
         let options = schedule_at.map(|send_date| types::MessageSendOptions {
             scheduling_state: Some(enums::MessageSchedulingState::SendAtDate(
                 types::MessageSchedulingStateSendAtDate {
@@ -1444,14 +1514,14 @@ impl Tg {
             ..Default::default()
         });
         let reply_to = reply_to.map(reply_to_message);
-        self.spawn(functions::send_message(
+        functions::send_message(
             chat_id,
-            forum_topic(topic),
+            message_topic(topic),
             reply_to,
             options,
             content,
             self.client_id,
-        ));
+        )
     }
 
     /// A page of who added reaction `kind` to a message, or any reaction,
@@ -1507,11 +1577,31 @@ impl Tg {
         });
     }
 
+    /// Asks where channel post `message_id`'s comments are: they're a
+    /// thread in the channel's discussion group.
+    pub fn comment_thread(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let thread = functions::get_message_thread(chat_id, message_id, client_id)
+                .await
+                .map(|enums::MessageThreadInfo::MessageThreadInfo(t)| {
+                    (t.chat_id, t.message_thread_id)
+                })
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::CommentThread {
+                chat_id,
+                message_id,
+                thread,
+            });
+        });
+    }
+
     /// Sends a sticker, as a reply to message `reply_to` if given.
     pub fn send_sticker(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         sticker: &Sticker,
         reply_to: Option<i64>,
     ) {
@@ -1535,7 +1625,7 @@ impl Tg {
     pub fn send_voice(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         temp: PathBuf,
         duration: i32,
         waveform: String,
@@ -1556,7 +1646,7 @@ impl Tg {
         self.task(async move {
             let result = functions::send_message(
                 chat_id,
-                forum_topic(topic),
+                message_topic(topic),
                 None,
                 None,
                 content,
@@ -1646,36 +1736,49 @@ impl Tg {
     /// message), each request waiting for the one before so they arrive in
     /// that order. The caption goes under the first file, and the first
     /// group answers message `reply_to` if given. Uploads continue after
-    /// TDLib reports the messages, like a text message's sending.
+    /// TDLib reports the messages, like a text message's sending. A group
+    /// Telegram refuses outright comes back, with the files after it, and
+    /// the caption and the reply if they didn't go, as [`TgEvent::Refused`];
+    /// `as_files` is Ctrl-t's, for that.
     pub fn send_files(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         groups: Vec<Vec<Upload>>,
         caption: String,
         reply_to: Option<i64>,
+        as_files: bool,
     ) {
         let tx = self.tx.clone();
         let client_id = self.client_id;
+        let text = caption.clone();
         let mut caption = (!caption.is_empty()).then(|| markdown(caption));
         self.task(async move {
-            let mut reply_to = reply_to.map(reply_to_message);
-            for group in groups {
+            let mut reply_id = reply_to;
+            let mut groups = groups.into_iter();
+            while let Some(group) = groups.next() {
+                let files: Vec<String> = group.iter().map(|u| u.path().to_string()).collect();
+                let text = if caption.is_some() {
+                    text.clone()
+                } else {
+                    String::new()
+                };
                 let mut contents: Vec<_> = group
                     .into_iter()
                     .map(|upload| upload.content(caption.take()))
                     .collect();
-                let reply_to = reply_to.take();
+                let answers = reply_id.take();
+                let reply_to = answers.map(reply_to_message);
                 let result = if contents.len() == 1 {
                     let content = contents.remove(0);
-                    let topic = forum_topic(topic);
+                    let topic = message_topic(topic);
                     functions::send_message(chat_id, topic, reply_to, None, content, client_id)
                         .await
                         .map(drop)
                 } else {
                     functions::send_message_album(
                         chat_id,
-                        forum_topic(topic),
+                        message_topic(topic),
                         reply_to,
                         None,
                         contents,
@@ -1686,7 +1789,21 @@ impl Tg {
                 };
                 // What failed once (no right to send media, say) fails again.
                 if let Err(e) = result {
-                    let _ = tx.send(TgEvent::Error(e.message));
+                    let rest = groups.flatten().map(|u| u.path().to_string());
+                    let files = files.into_iter().chain(rest).collect();
+                    let unsent = Box::new(Unsent {
+                        text,
+                        files,
+                        as_files,
+                        reply_to: answers,
+                    });
+                    let why = e.message;
+                    let _ = tx.send(TgEvent::Refused {
+                        chat_id,
+                        topic,
+                        unsent,
+                        why,
+                    });
                     break;
                 }
             }
@@ -1978,7 +2095,7 @@ impl Tg {
     pub fn send_poll(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         question: String,
         answers: Vec<String>,
         anonymous: bool,
@@ -1994,7 +2111,7 @@ impl Tg {
         });
         self.spawn(functions::send_message(
             chat_id,
-            forum_topic(topic),
+            message_topic(topic),
             None,
             None,
             content,
@@ -2019,7 +2136,7 @@ impl Tg {
     pub fn press_button(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         message_id: i64,
         data: String,
         label: String,
@@ -2033,7 +2150,7 @@ impl Tg {
     pub fn play_game(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         message_id: i64,
         game_short_name: String,
         label: String,
@@ -2046,7 +2163,7 @@ impl Tg {
     fn ask_bot(
         &self,
         chat_id: i64,
-        topic: Option<i32>,
+        topic: Option<Topic>,
         message_id: i64,
         payload: enums::CallbackQueryPayload,
         label: String,
@@ -2253,11 +2370,11 @@ impl Tg {
     /// Tells the chat you're typing, or that you stopped. Others see it for
     /// about 5 seconds unless it's sent again. Failing is harmless (TDLib
     /// already skips chats you can't write in), so errors aren't shown.
-    pub fn send_typing(&self, chat_id: i64, topic: Option<i32>, typing: bool) {
+    pub fn send_typing(&self, chat_id: i64, topic: Option<Topic>, typing: bool) {
         let action = typing.then_some(enums::ChatAction::Typing);
         let client_id = self.client_id;
         self.task(async move {
-            let topic = forum_topic(topic);
+            let topic = message_topic(topic);
             let _ = functions::send_chat_action(chat_id, topic, action, client_id).await;
         });
     }
@@ -2499,6 +2616,18 @@ impl Tg {
     }
 }
 
+/// What a message Telegram refused held, to give back where it was written.
+#[derive(Default)]
+pub struct Unsent {
+    pub text: String,
+    /// The files' paths, in order.
+    pub files: Vec<String>,
+    /// Their photos were to go as files (Ctrl-t).
+    pub as_files: bool,
+    /// The message it answered.
+    pub reply_to: Option<i64>,
+}
+
 /// A file to send, and how Telegram shows it.
 pub enum Upload {
     /// Compressed and shown in the chat. The size is the image's, for TDLib
@@ -2513,6 +2642,12 @@ pub enum Upload {
 }
 
 impl Upload {
+    fn path(&self) -> &str {
+        match self {
+            Upload::Photo { path, .. } | Upload::File { path } => path,
+        }
+    }
+
     fn content(self, caption: Option<types::FormattedText>) -> enums::InputMessageContent {
         let local = |path| enums::InputFile::Local(types::InputFileLocal { path });
         match self {
@@ -2714,11 +2849,21 @@ fn topic_of(message: &types::Message, general: i32) -> i32 {
     }
 }
 
-/// A forum's topic, as TDLib takes it where messages go or come from.
-fn forum_topic(topic: Option<i32>) -> Option<enums::MessageTopic> {
-    topic.map(|forum_topic_id| {
-        enums::MessageTopic::Forum(types::MessageTopicForum { forum_topic_id })
+/// Where messages go or come from, as TDLib takes it.
+fn message_topic(topic: Option<Topic>) -> Option<enums::MessageTopic> {
+    topic.map(|topic| match topic {
+        Topic::Forum(forum_topic_id) => {
+            enums::MessageTopic::Forum(types::MessageTopicForum { forum_topic_id })
+        }
+        Topic::Thread(message_thread_id) => {
+            enums::MessageTopic::Thread(types::MessageTopicThread { message_thread_id })
+        }
     })
+}
+
+/// A forum's topic, as TDLib takes it where messages come from.
+fn forum_topic(topic: Option<i32>) -> Option<enums::MessageTopic> {
+    message_topic(topic.map(Topic::Forum))
 }
 
 fn user_sender(user_id: i64) -> enums::MessageSender {
@@ -2832,6 +2977,17 @@ pub fn reply_to_message(message_id: i64) -> enums::InputMessageReplyTo {
         quote: None,
         checklist_task_id: 0,
     })
+}
+
+/// Where a page of `limit` messages of history starts, and its offset from
+/// there: a negative one adds that many messages newer than it.
+fn from_and_offset(page: Page, limit: i32) -> (i64, i32) {
+    match page {
+        Page::Latest => (0, 0),
+        Page::Older(id) => (id, 0),
+        Page::Newer(id) => (id, 1 - limit),
+        Page::Around(id) => (id, -limit / 2),
+    }
 }
 
 /// A text message. With `no_preview`, as in a secret chat, links go without

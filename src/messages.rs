@@ -26,7 +26,7 @@ use crate::search::MessageSearch;
 use crate::secret::Destruct;
 use crate::service::Service;
 use crate::text;
-use crate::tg::{Mentions, Page};
+use crate::tg::{Mentions, Page, Topic};
 use crate::voice::Voice;
 
 /// Download the smallest size at least this big (TDLib's "x", ~800px), sharp
@@ -56,7 +56,7 @@ pub enum Sender {
     Chat(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendState {
     Sent,
     /// Still on its way to the server, under a temporary id.
@@ -290,6 +290,7 @@ pub fn decode_minithumbnail(mini: Option<&types::Minithumbnail>) -> Option<Thumb
         .map(Thumbnail::from)
 }
 
+#[derive(Clone)]
 pub struct Msg {
     pub sender: Sender,
     pub outgoing: bool,
@@ -338,6 +339,12 @@ pub struct Msg {
     pub reactions: Vec<Reaction>,
     /// Telegram shows who added them (`gr`).
     pub can_list_reactions: bool,
+    /// How many comments a channel post has, `c` lists them; `None` where
+    /// it takes none.
+    pub comments: Option<i32>,
+    /// It's a channel's post, which takes comments once its channel has a
+    /// discussion group, whether or not TDLib said so with it.
+    pub channel_post: bool,
     /// A bot's buttons, which Enter lists to press.
     pub keyboard: Option<Keyboard>,
     /// The bot whose inline results it was sent through, else 0: the buttons
@@ -380,6 +387,7 @@ pub struct Msg {
 /// or a short self-destruct timer), which Telegram blurs until it's tapped:
 /// the bubble names it until Enter opens it, and it's covered again once
 /// the cursor leaves it.
+#[derive(Clone)]
 pub struct Hidden {
     /// The message as it shows the other way: open while it's covered, and
     /// covered while it's open.
@@ -752,6 +760,7 @@ impl From<&str> for Link {
 }
 
 /// What a reply answers.
+#[derive(Clone)]
 pub struct ReplyTo {
     /// The answered message, if it's in this chat. Replies to another chat's
     /// messages only get them from TDLib, since ids are per chat.
@@ -805,6 +814,7 @@ pub struct ImageFile {
     pub size: u64,
 }
 
+#[derive(Clone)]
 struct Body {
     text: String,
     source_text: String,
@@ -1327,6 +1337,20 @@ impl From<&MessageSender> for Sender {
     }
 }
 
+/// How many comments a channel post has, if its channel takes them: it has
+/// a discussion group, which TDLib says by giving the post `reply_info`.
+fn comments(channel_post: bool, info: Option<&types::MessageInteractionInfo>) -> Option<i32> {
+    let replies = info?.reply_info.as_ref()?;
+    channel_post.then_some(replies.reply_count)
+}
+
+/// Which of a bubble's messages counts its comments, and how many. In an
+/// album, the photo with the most: one TDLib left behind may say 0.
+pub fn commented(bubble: &[(i64, &Msg)]) -> Option<(i64, i32)> {
+    let counted = bubble.iter().filter_map(|&(id, m)| Some((id, m.comments?)));
+    counted.rev().max_by_key(|&(_, n)| n)
+}
+
 impl From<Message> for Msg {
     fn from(message: Message) -> Self {
         let destruct = Destruct::of(&message, SystemTime::now());
@@ -1372,6 +1396,8 @@ impl From<Message> for Msg {
             album: message.media_album_id,
             reactions: reactions::from_info(message.interaction_info.as_ref()),
             can_list_reactions: reactions::listed(message.interaction_info.as_ref()),
+            comments: comments(message.is_channel_post, message.interaction_info.as_ref()),
+            channel_post: message.is_channel_post,
             keyboard: Keyboard::of(message.reply_markup.as_ref()),
             via_bot: message.via_bot_user_id,
             game: body.game,
@@ -1396,6 +1422,7 @@ impl From<Message> for Msg {
 }
 
 /// A replied message that isn't loaded, asked of TDLib.
+#[derive(Clone)]
 pub enum Fetched {
     Loading,
     Found(Replied),
@@ -1421,6 +1448,14 @@ pub struct LineLayout {
     pub height: usize,
 }
 
+impl LineLayout {
+    /// The furthest down the view's top goes: the last line at the bottom.
+    pub fn max_top(&self) -> usize {
+        let total = self.spans.last().map_or(0, |(_, _, end)| *end);
+        total.saturating_sub(self.height)
+    }
+}
+
 /// The loaded messages are one unbroken stretch of the history. It usually
 /// runs up to the newest message, but jumping to an old search match starts a
 /// new stretch around it, and scrolling down then loads the newer ones.
@@ -1429,6 +1464,10 @@ pub struct OpenChat {
     /// In a forum, the topic open: only its messages are loaded, and what's
     /// sent goes there.
     pub topic: Option<i32>,
+    /// A post's comments: the root of their thread in the discussion group,
+    /// the post's copy there. Every comment is drawn on the left, and a
+    /// reply to the root (the post the comments are about) quotes nothing.
+    pub thread: Option<i64>,
     /// The newest message a read receipt was sent for.
     pub seen: i64,
     pub messages: BTreeMap<i64, Msg>,
@@ -1503,6 +1542,8 @@ pub struct OpenChat {
     /// The message the draft answers, while it's fetched to show over the
     /// composer.
     pub draft_reply: Option<i64>,
+    /// What's being written under the messages, to send there.
+    pub composer: ratatui_textarea::TextArea<'static>,
 }
 
 impl OpenChat {
@@ -1510,6 +1551,7 @@ impl OpenChat {
         Self {
             chat_id,
             topic: None,
+            thread: None,
             seen: 0,
             messages: BTreeMap::new(),
             selected: None,
@@ -1537,12 +1579,38 @@ impl OpenChat {
             mentions_asked: None,
             draft: (String::new(), None),
             draft_reply: None,
+            composer: crate::app::new_composer(),
         }
     }
 
     /// The chat, and in a forum the topic: what TDLib's answers are for.
     pub fn place(&self) -> (i64, Option<i32>) {
         (self.chat_id, self.topic)
+    }
+
+    /// Where what's written here goes: the chat, and the forum topic or
+    /// the comments' thread in it.
+    pub fn destination(&self) -> (i64, Option<Topic>) {
+        let topic = self.thread.map(Topic::Thread);
+        (self.chat_id, topic.or(self.topic.map(Topic::Forum)))
+    }
+
+    /// What's written here: the composer's text, or during an edit what it
+    /// held before, and the message it answers. Only spaces is nothing.
+    pub fn written(&self) -> (String, Option<i64>) {
+        let (text, reply) = match &self.editing {
+            Some(editing) => (editing.draft.clone(), editing.reply.as_ref().map(|r| r.id)),
+            None => (
+                self.composer.lines().join("\n"),
+                self.reply.as_ref().map(|r| r.id).or(self.draft_reply),
+            ),
+        };
+        let text = if text.trim().is_empty() {
+            String::new()
+        } else {
+            text
+        };
+        (text, reply)
     }
 
     /// What the message being sent answers: only the reply shown over the
@@ -1610,6 +1678,35 @@ impl OpenChat {
     pub fn caption_holder(&self) -> Option<(i64, &Msg)> {
         let id = self.edit_target()?;
         self.messages.get(&id).map(|msg| (id, msg))
+    }
+
+    /// The post in the bubble under the cursor that takes comments: in an
+    /// album, whichever photo Telegram counts them on.
+    pub fn commented(&self) -> Option<i64> {
+        let id = self.cursor_id()?;
+        commented(&self.bubble(id)).map(|(id, _)| id)
+    }
+
+    /// Post `id`'s bubble on its own, with what it answers for its quote:
+    /// what its comments show over them, drawn as it is in the chat.
+    pub fn excerpt(&self, id: i64) -> Option<OpenChat> {
+        let bubble = self.bubble(id);
+        let mut excerpt = OpenChat::new(self.chat_id);
+        for (id, msg) in bubble {
+            let answered = self.quoted(msg).and_then(|r| r.message_id);
+            let loaded = answered.and_then(|a| Some(Replied::new(a, self.messages.get(&a)?)));
+            let replied = loaded
+                .map(Fetched::Found)
+                .or(self.replied.get(&id).cloned());
+            if let Some(replied) = replied {
+                excerpt.replied.insert(id, replied);
+            }
+            excerpt.messages.insert(id, msg.clone());
+        }
+        // Shown from its top, should it be taller than its box.
+        excerpt.selected = Some(excerpt.oldest_id()?);
+        excerpt.all_loaded = true;
+        Some(excerpt)
     }
 
     /// The message under the cursor: the selected one, else the newest.
@@ -1775,6 +1872,7 @@ impl OpenChat {
         if let Some(msg) = self.messages.get_mut(&message_id) {
             msg.reactions = reactions::from_info(info);
             msg.can_list_reactions = reactions::listed(info);
+            msg.comments = comments(msg.channel_post, info);
         }
     }
 
@@ -1812,7 +1910,7 @@ impl OpenChat {
         let reply = self
             .messages
             .get(&from)
-            .and_then(|m| m.reply_to.as_ref())
+            .and_then(|m| self.quoted(m))
             .ok_or(lang::t("Not a reply"))?;
         let to = reply
             .message_id
@@ -1825,6 +1923,13 @@ impl OpenChat {
         Ok((from, to))
     }
 
+    /// What `msg` is shown answering, if anything: not the root of a
+    /// comment thread, which every comment answers.
+    pub fn quoted<'a>(&self, msg: &'a Msg) -> Option<&'a ReplyTo> {
+        let reply = msg.reply_to.as_ref()?;
+        (self.thread.is_none() || reply.message_id != self.thread).then_some(reply)
+    }
+
     /// Loaded replies whose answered message isn't loaded and hasn't been
     /// asked for yet. They're marked as loading; the caller asks TDLib.
     pub fn missing_replied(&mut self) -> Vec<i64> {
@@ -1835,7 +1940,7 @@ impl OpenChat {
                 // A message still sending has a temporary id TDLib can't look up.
                 msg.state == SendState::Sent
                     && !self.replied.contains_key(id)
-                    && msg.reply_to.as_ref().is_some_and(|r| {
+                    && self.quoted(msg).is_some_and(|r| {
                         r.message_id
                             .is_none_or(|answered| !self.messages.contains_key(&answered))
                     })
@@ -2242,10 +2347,11 @@ impl OpenChat {
     /// top and at the bottom of the view, so more history loads ahead of
     /// either.
     pub fn scroll_lines(&mut self, delta: isize) -> Option<(usize, usize)> {
-        let layout = self.layout.as_ref().filter(|l| l.height > 0)?;
-        let (spans, height) = (&layout.spans, layout.height);
-        let total = spans.last().map(|(_, _, end)| *end)?;
-        let max_top = total.saturating_sub(height);
+        let layout = self
+            .layout
+            .as_ref()
+            .filter(|l| l.height > 0 && !l.spans.is_empty())?;
+        let (spans, height, max_top) = (&layout.spans, layout.height, layout.max_top());
         // The top the last frame showed: the anchor it wrote. Without it,
         // or with its message gone, the view is at the bottom.
         let before = self
@@ -3416,6 +3522,8 @@ pub(crate) mod tests {
                     album: 0,
                     reactions: Vec::new(),
                     can_list_reactions: false,
+                    comments: None,
+                    channel_post: false,
                     keyboard: None,
                     via_bot: 0,
                     game: None,
@@ -3682,6 +3790,33 @@ pub(crate) mod tests {
         };
         open.set_reactions(2, Some(&info));
         assert!(open.messages[&2].reactions.is_empty());
+    }
+
+    #[test]
+    fn a_channel_post_that_came_without_its_comment_count_takes_a_later_one() {
+        let mut open = OpenChat::new(-100);
+        open.messages = page([1, 2]).into_iter().collect();
+        open.messages.get_mut(&1).unwrap().channel_post = true;
+        let info = types::MessageInteractionInfo {
+            view_count: 0,
+            forward_count: 0,
+            reply_info: Some(types::MessageReplyInfo {
+                reply_count: 4,
+                ..Default::default()
+            }),
+            reactions: None,
+        };
+        open.set_reactions(1, Some(&info));
+        open.set_reactions(2, Some(&info));
+        assert_eq!(open.messages[&1].comments, Some(4));
+        assert_eq!(open.messages[&2].comments, None, "not a channel's post");
+        // Its channel unlinked the group: it takes none any more.
+        let info = types::MessageInteractionInfo {
+            reply_info: None,
+            ..info
+        };
+        open.set_reactions(1, Some(&info));
+        assert_eq!(open.messages[&1].comments, None);
     }
 
     #[test]

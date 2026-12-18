@@ -19,7 +19,7 @@ use tdlib_rs::enums::{ChatAction, MessageSender};
 use tdlib_rs::types::{ChatFolderInfo, ChatFolderName, FormattedText, MessageSenderUser};
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::app::{self, App, Focus, HelpTab, Screen, SettingsMenu};
+use crate::app::{App, Focus, HelpTab, Screen, SettingsMenu};
 use crate::buttons::{Button, ButtonMenu, Keyboard, Press};
 use crate::chats::{Chat, ChatPhoto, Chats, List, Peer, Presence};
 use crate::clipboard::Clipboard;
@@ -300,7 +300,6 @@ fn change_theme(app: &mut App, step: isize) {
 
 fn show_scene(app: &mut App, scene: Scene) {
     app.focus = Focus::Messages;
-    app.composer = app::new_composer();
     app.settings_menu = match scene {
         Scene::Settings => Some(help(app, HelpTab::Settings)),
         Scene::Shortcuts => Some(help(app, HelpTab::Shortcuts)),
@@ -333,12 +332,15 @@ fn show_scene(app: &mut App, scene: Scene) {
                 .get(&PICK_UP)
                 .map(|msg| Replied::new(PICK_UP, msg));
             app.focus = Focus::Input;
-            app.composer.insert_str("Yes! I'll be outside at 6:55");
+            open.composer.insert_str("Yes! I'll be outside at 6:55");
         }
         Scene::Reacting => {
             open.selected = Some(SUNNY);
-            let mut menu =
-                ReactMenu::new(SUNNY, "Sunny all weekend! Eagle Ridge on Saturday?".into());
+            let mut menu = ReactMenu::new(
+                HIKE,
+                SUNNY,
+                "Sunny all weekend! Eagle Ridge on Saturday?".into(),
+            );
             let emoji = TELEGRAM_REACTIONS.iter().map(|e| e.to_string()).collect();
             menu.set_choices(emoji, &["👍".into()]);
             menu.selected = 3;
@@ -359,8 +361,14 @@ fn show_scene(app: &mut App, scene: Scene) {
             if let Some(msg) = open.messages.get(&CONDITIONS)
                 && let Some(keyboard) = &msg.keyboard
             {
-                let mut menu =
-                    ButtonMenu::new(CONDITIONS, msg.snippet(), keyboard, None, &msg.links);
+                let mut menu = ButtonMenu::new(
+                    TRAIL_BOT,
+                    CONDITIONS,
+                    msg.snippet(),
+                    keyboard,
+                    None,
+                    &msg.links,
+                );
                 menu.col = 1;
                 app.button_menu = Some(menu);
             }
@@ -690,6 +698,8 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         album: 0,
         reactions: Vec::new(),
         can_list_reactions: false,
+        comments: None,
+        channel_post: false,
         keyboard: None,
         via_bot: 0,
         game: None,

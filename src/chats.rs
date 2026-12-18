@@ -74,6 +74,9 @@ pub struct Chat {
     /// In a group, its members may send stickers, GIFs and dice (TDLib's
     /// `can_send_other_messages`).
     members_send_other: bool,
+    /// Who you send as there, if TDLib picked: you, a channel of yours, or
+    /// the group itself.
+    send_as: Option<Sender>,
 }
 
 /// A list of chats: the main one, the archive, or one of your folders.
@@ -244,6 +247,13 @@ fn saved_messages() -> &'static str {
     lang::t("Saved Messages")
 }
 
+/// Whom you send as where it isn't you ([`Chats::sends_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendsAs {
+    Group,
+    Chat(i64),
+}
+
 #[derive(Default)]
 pub struct Chats {
     by_id: HashMap<i64, Chat>,
@@ -288,6 +298,9 @@ pub struct Chats {
     /// you send stickers, GIFs and dice: yes as the owner or an admin, no
     /// when restricted from them.
     own_rights: HashMap<Peer, bool>,
+    /// Groups you're an anonymous admin of: what you send there goes out as
+    /// the group.
+    anonymous: HashSet<Peer>,
     /// Groups split into topics, by supergroup id.
     forums: HashSet<i64>,
     /// How long chats of each kind are muted for unless they say
@@ -373,6 +386,7 @@ impl Chats {
             secret_id,
             auto_delete: chat.message_auto_delete_time,
             members_send_other: chat.permissions.can_send_other_messages,
+            send_as: chat.message_sender_id.as_ref().map(Sender::from),
         };
         let entry = self.by_id.entry(chat.id).insert_entry(entry).into_mut();
         for position in &chat.positions {
@@ -914,6 +928,29 @@ impl Chats {
         }
     }
 
+    /// Who what you send in chat `chat_id` goes out as: TDLib's pick, from
+    /// `updateChatMessageSender`. `None` where it's for TDLib to decide.
+    pub fn set_send_as(&mut self, chat_id: i64, sender: Option<Sender>) {
+        if let Some(chat) = self.by_id.get_mut(&chat_id) {
+            chat.send_as = sender;
+        }
+    }
+
+    /// Whom what you send in chat `chat_id` goes out as, when it isn't you:
+    /// the group, as one of its anonymous admins or picked to send as, or
+    /// a channel of yours you picked in another app.
+    pub fn sends_as(&self, chat_id: i64) -> Option<SendsAs> {
+        let chat = self.by_id.get(&chat_id)?;
+        match chat.send_as {
+            Some(Sender::Chat(id)) if id == chat_id => Some(SendsAs::Group),
+            Some(Sender::Chat(id)) => Some(SendsAs::Chat(id)),
+            Some(Sender::User(_)) => None,
+            None => (chat.peer)
+                .is_some_and(|group| self.anonymous.contains(&group))
+                .then_some(SendsAs::Group),
+        }
+    }
+
     /// Your status in a group, from `updateSupergroup` or `updateBasicGroup`.
     pub fn set_status(&mut self, group: Peer, status: &ChatMemberStatus) {
         let rights = match status {
@@ -926,6 +963,15 @@ impl Chats {
         match rights {
             Some(rights) => self.own_rights.insert(group, rights),
             None => self.own_rights.remove(&group),
+        };
+        let anonymous = match status {
+            ChatMemberStatus::Creator(c) => c.is_anonymous,
+            ChatMemberStatus::Administrator(a) => a.rights.is_anonymous,
+            _ => false,
+        };
+        match anonymous {
+            true => self.anonymous.insert(group),
+            false => self.anonymous.remove(&group),
         };
     }
 
@@ -1146,6 +1192,7 @@ impl Chat {
             secret_id: None,
             auto_delete: 0,
             members_send_other: true,
+            send_as: None,
         }
     }
 }
@@ -1386,6 +1433,31 @@ fn call_text(call: &types::MessageCall, outgoing: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anonymous_admin_sends_as_the_group_unless_they_picked_themselves() {
+        let mut chats = Chats::default();
+        let group = Peer::Supergroup(5);
+        chats.add_local(-5, "Group", None).peer = Some(group);
+        assert_eq!(chats.sends_as(-5), None);
+        let admin = |is_anonymous| {
+            ChatMemberStatus::Administrator(types::ChatMemberStatusAdministrator {
+                custom_title: String::new(),
+                can_be_edited: false,
+                rights: types::ChatAdministratorRights {
+                    is_anonymous,
+                    ..Default::default()
+                },
+            })
+        };
+        chats.set_status(group, &admin(true));
+        assert_eq!(chats.sends_as(-5), Some(SendsAs::Group));
+        chats.set_send_as(-5, Some(Sender::User(1)));
+        assert_eq!(chats.sends_as(-5), None, "picked themselves");
+        chats.set_send_as(-5, None);
+        chats.set_status(group, &admin(false));
+        assert_eq!(chats.sends_as(-5), None, "no longer anonymous");
+    }
 
     #[test]
     fn messages_say_what_they_hold_rather_than_just_message() {

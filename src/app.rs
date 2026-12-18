@@ -53,7 +53,9 @@ use crate::settings::{self, NotificationText, Settings, Side, VideoNoteSize};
 use crate::stickers::{self, Source, StickerPanel};
 use crate::term::Terminal;
 use crate::text;
-use crate::tg::{Deletable, EditText, Found, Invite, Mentions, Missed, Page, Tagged, Tg, TgEvent};
+use crate::tg::{
+    Deletable, EditText, Found, Invite, Mentions, Missed, Page, Tagged, Tg, TgEvent, Topic, Unsent,
+};
 use crate::theme::{Colors, Corners, Themes};
 use crate::tmux;
 use crate::topics::{self, Forum, TopicRead, topic_read};
@@ -237,18 +239,22 @@ impl Login {
 pub enum Target {
     File(MediaFile),
     /// Message `message_id`'s voice, which tuigram plays itself; only ever
-    /// opened. It names its message: the cursor may have moved since.
+    /// opened. It names its chat and message: the cursor may have moved
+    /// since, or the keys to another pane.
     Voice {
+        chat_id: i64,
         message_id: i64,
         file: MediaFile,
     },
     /// Message `message_id`'s photo, which opens in the viewer.
     Photo {
+        chat_id: i64,
         message_id: i64,
         file: MediaFile,
     },
     /// Message `message_id`'s video message, which plays in the terminal.
     Video {
+        chat_id: i64,
         message_id: i64,
         file: MediaFile,
     },
@@ -358,9 +364,10 @@ impl Recording {
 pub enum Confirmed {
     OpenFile(String),
     OpenLink(String),
-    /// Edit this message, starting from this text, losing the formatting
-    /// Markdown can't write.
+    /// Edit this message of chat `chat_id`, starting from this text,
+    /// losing the formatting Markdown can't write.
     Edit {
+        chat_id: i64,
         id: i64,
         text: String,
     },
@@ -507,19 +514,22 @@ pub(crate) fn openable_file(msg: &crate::messages::Msg) -> Option<&MediaFile> {
 
 /// Opening message `id`'s `file`: its voice plays here, its photo shows in
 /// the viewer, anything else opens in its app.
-fn file_target(id: i64, msg: &crate::messages::Msg, file: MediaFile) -> Target {
+fn file_target(chat_id: i64, id: i64, msg: &crate::messages::Msg, file: MediaFile) -> Target {
     if msg.voice.as_ref().is_some_and(|v| v.file_id == file.id) {
         Target::Voice {
+            chat_id,
             message_id: id,
             file,
         }
     } else if msg.photo.as_ref().is_some_and(|p| p.file_id == file.id) {
         Target::Photo {
+            chat_id,
             message_id: id,
             file,
         }
     } else if msg.video.as_ref().is_some_and(|v| v.file_id == file.id) {
         Target::Video {
+            chat_id,
             message_id: id,
             file,
         }
@@ -588,6 +598,8 @@ impl DeleteChoice {
 
 /// The `d` popup, confirming which message goes and for whom.
 pub struct DeleteMenu {
+    /// The chat the message is in, and the message.
+    pub chat_id: i64,
     pub message_id: i64,
     /// The message on one line, so it's clear which one is deleted.
     pub snippet: String,
@@ -668,8 +680,10 @@ impl SettingsMenu {
     pub const BLOCK_GAPS: usize = Self::LIST_RIGHT + 1;
     /// The "video message size on Space" row.
     pub const VIDEO_SIZE: usize = Self::BLOCK_GAPS + 1;
+    /// The "comments in a popup" row.
+    pub const COMMENTS_POPUP: usize = Self::VIDEO_SIZE + 1;
     /// The "round corners" row.
-    pub const CORNERS: usize = Self::VIDEO_SIZE + 1;
+    pub const CORNERS: usize = Self::COMMENTS_POPUP + 1;
     /// The "round pills, with a Nerd Font" row.
     pub const PILLS: usize = Self::CORNERS + 1;
     /// The "animations" row.
@@ -963,14 +977,57 @@ pub enum Resizing {
     Topics,
 }
 
-/// Where keys go. `Input` is Insert mode; the others are Normal mode.
+/// The two panes of messages: the chat open, and a channel post's comments
+/// beside it. Each is an [`OpenChat`], its composer under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Chat,
+    Comments,
+}
+
+impl Pane {
+    /// Normal mode in it.
+    pub fn reading(self) -> Focus {
+        match self {
+            Pane::Chat => Focus::Messages,
+            Pane::Comments => Focus::Comments,
+        }
+    }
+
+    /// Insert mode in its composer.
+    pub fn writing(self) -> Focus {
+        match self {
+            Pane::Chat => Focus::Input,
+            Pane::Comments => Focus::CommentInput,
+        }
+    }
+}
+
+/// Where keys go. `Input` and `CommentInput` are Insert mode; the others
+/// are Normal mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Chats,
     /// A forum's topics, in the pane between the chats and the messages.
     Topics,
     Messages,
+    /// A channel post's comments, in the pane beside its messages.
+    Comments,
     Input,
+    /// Insert mode in the comments' own box.
+    CommentInput,
+}
+
+impl Focus {
+    /// Insert mode: a composer has the keys, the chat's or the comments'.
+    pub fn is_insert(self) -> bool {
+        matches!(self, Focus::Input | Focus::CommentInput)
+    }
+
+    /// The comments have the keys, to read them or to write in their box.
+    pub fn in_comments(self) -> bool {
+        matches!(self, Focus::Comments | Focus::CommentInput)
+    }
 }
 
 /// A forum read topic by topic after `R` in the chat list: the page of
@@ -1007,8 +1064,6 @@ pub struct App {
     /// A forum read topic by topic after `R` in the chat list, until TDLib
     /// has answered every page and every topic it had to ask about.
     read_forum: Option<ForumRead>,
-    /// The message being written. Cleared when switching chats.
-    pub composer: TextArea<'static>,
     pub images: Images,
     /// Plays voice messages.
     pub player: Player,
@@ -1160,6 +1215,11 @@ pub struct App {
     pending_g: bool,
     /// The message whose link `Y` asked for, by chat and id, until it comes.
     linking: Option<(i64, i64)>,
+    /// A channel post's comments, over the messages (`c`).
+    pub comments: Option<crate::comments::Comments>,
+    /// What was left written in a post's comments as they closed, by post,
+    /// for `c` on it again: they keep no drafts on Telegram.
+    comment_drafts: HashMap<(i64, i64), String>,
     /// Set once quitting started; we exit at this time even if TDLib never answers.
     pub quit_deadline: Option<Instant>,
     /// The terminal window has focus. Terminals that don't report focus
@@ -1175,9 +1235,9 @@ pub struct App {
     last_input_wall: SystemTime,
     /// What TDLib was last told: shown as online to others.
     online: bool,
-    /// The chat last told you're typing, and the topic in a forum, and
-    /// when. `None` once it was told you stopped.
-    typing: Option<((i64, Option<i32>), Instant)>,
+    /// Where TDLib was last told you're typing (a chat, and its forum topic
+    /// or comments thread), and when. `None` once it was told you stopped.
+    typing: Option<((i64, Option<Topic>), Instant)>,
     /// Tells the user about new messages while they're away from tuigram.
     notifier: Notifier,
     /// How notifications reach this terminal (never `Auto`).
@@ -1209,6 +1269,9 @@ pub struct App {
     /// The media grid the last frame showed, by its page and columns, when
     /// the terminal can draw it (Images::draws_photos).
     shown_media_grid: Option<(usize, usize)>,
+    /// Where the last frame showed comments ([`App::comments_shown`]): their
+    /// coming, going, post or place moves pictures beside or under them.
+    shown_comments: Option<((i64, i64), bool, bool)>,
     /// The terminal's cells changed size in pixels, so the next frame is
     /// drawn on a cleared screen: sixel and iTerm2 pictures drawn the old
     /// size would stay on it.
@@ -1253,7 +1316,6 @@ impl App {
             open: None,
             forum: None,
             read_forum: None,
-            composer: new_composer(),
             images,
             player,
             recording: None,
@@ -1328,6 +1390,8 @@ impl App {
             who_reacted_asked: 0,
             seen_asked: 0,
             linking: None,
+            comments: None,
+            comment_drafts: HashMap::new(),
             quit_deadline: None,
             terminal_focused: true,
             focus_reported: false,
@@ -1347,6 +1411,7 @@ impl App {
             shown_viewing: None,
             shown_in_viewer: None,
             shown_media_grid: None,
+            shown_comments: None,
             cells_resized: false,
             motion: Motion::default(),
             relogin: false,
@@ -1450,9 +1515,18 @@ impl App {
                 .as_ref()
                 .filter(|m| m.wants_grid() && self.images.draws_photos())
                 .map(|m| (m.selected / m.grid_page.max(1), self.media_columns));
+            // The comments as this frame will lay them out, not as the last did.
+            if let Ok(size) = terminal.size() {
+                ui::place_comments(
+                    &mut self,
+                    ratatui::layout::Rect::new(0, 0, size.width, size.height),
+                );
+            }
+            let comments = self.comments_shown();
             if ((self.shown_viewing.is_some() && viewing != self.shown_viewing)
                 || in_viewer != self.shown_in_viewer
-                || media_grid != self.shown_media_grid)
+                || media_grid != self.shown_media_grid
+                || comments != self.shown_comments)
                 && self.images.paints_over()
             {
                 let _ = terminal.clear();
@@ -1460,6 +1534,7 @@ impl App {
             self.shown_viewing = viewing;
             self.shown_in_viewer = in_viewer;
             self.shown_media_grid = media_grid;
+            self.shown_comments = comments;
             if std::mem::take(&mut self.cells_resized) {
                 let _ = terminal.clear();
             }
@@ -1473,13 +1548,13 @@ impl App {
             {
                 self.tg.find_chats(query);
             }
-            if let Some(open) = &self.open
+            if let Some(chat_id) = self.focused().map(|o| o.chat_id)
                 && let Some(query) = self
                     .completion
                     .as_mut()
                     .and_then(|c| c.due_search(Instant::now()))
             {
-                self.tg.find_members(open.chat_id, query);
+                self.tg.find_members(chat_id, query);
             }
             if self.tmux_check_at.is_some_and(|at| at <= Instant::now()) {
                 self.tmux_check_at = None;
@@ -1545,11 +1620,7 @@ impl App {
             }
             // Start downloads/encodes for photos the frame showed but didn't have.
             self.images.fetch(&self.tg);
-            if let Some(open) = self.open.as_mut() {
-                for id in open.missing_replied() {
-                    self.tg.get_replied_message(open.chat_id, id);
-                }
-            }
+            self.ask_replied();
 
             let deadline = self.quit_deadline;
             // Wakes up to take the toast down, to go offline when idle, to
@@ -1767,12 +1838,10 @@ impl App {
             }
             // Files attached and Insert mode under a popup would go out with
             // the next Enter or two, meant for the popup.
-            Event::Paste(_) if self.over_panes() => {
+            Event::Paste(_) if self.over_comments() => {
                 self.status = Some(lang::t("Close what's open to paste").into());
             }
-            Event::Paste(text) if matches!(self.focus, Focus::Input | Focus::Messages) => {
-                self.on_paste(text)
-            }
+            Event::Paste(text) if self.in_pane() => self.on_paste(text),
             _ => {}
         }
     }
@@ -1835,6 +1904,17 @@ impl App {
                 query,
                 found,
             } => self.on_found((chat_id, topic), &query, found),
+            TgEvent::CommentThread {
+                chat_id,
+                message_id,
+                thread,
+            } => self.on_comment_thread(chat_id, message_id, thread),
+            TgEvent::Refused {
+                chat_id,
+                topic,
+                unsent,
+                why,
+            } => self.give_back((chat_id, topic), *unsent, &why),
             TgEvent::Topics {
                 chat_id,
                 request,
@@ -1895,8 +1975,9 @@ impl App {
                 message_id,
                 replied,
             } => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
-                    open.set_replied(message_id, replied.map(|m| *m));
+                let replied = replied.map(|m| *m);
+                for open in self.shown_of(chat_id) {
+                    open.set_replied(message_id, replied.clone());
                 }
             }
             TgEvent::DraftReply {
@@ -2091,8 +2172,8 @@ impl App {
                 query,
                 user_ids,
             } => {
-                let open = self.open.as_ref().is_some_and(|o| o.chat_id == chat_id);
-                let Some(completion) = self.completion.as_mut().filter(|_| open) else {
+                let here = self.focused().is_some_and(|o| o.chat_id == chat_id);
+                let Some(completion) = self.completion.as_mut().filter(|_| here) else {
                     return;
                 };
                 if completion.set_found(&query, user_ids) {
@@ -2104,10 +2185,9 @@ impl App {
                 }
             }
             TgEvent::Commands { chat_id, commands } => {
-                let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else {
-                    return;
-                };
-                open.commands = Commands::Known(commands);
+                for open in self.shown_of(chat_id) {
+                    open.commands = Commands::Known(commands.clone());
+                }
                 let query = self
                     .completion
                     .as_ref()
@@ -2159,7 +2239,7 @@ impl App {
                             self.open_topic(topic);
                         }
                         if let Some(id) = spot.message_id {
-                            self.jump_to_message(id);
+                            self.jump_to_message(Pane::Chat, id);
                         }
                     }
                     (Err(Missed::Quiet), _) => {}
@@ -2274,51 +2354,57 @@ impl App {
 
     fn on_history(
         &mut self,
-        place: (i64, Option<i32>),
+        place: (i64, Option<Topic>),
         page: Page,
         messages: Option<Vec<tdlib_rs::types::Message>>,
     ) {
-        // Ignore pages for a chat or topic that was closed, or a request
-        // that was replaced (e.g. by jumping elsewhere), while it was in
-        // flight.
-        let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|o| o.place() == place && o.loading == Some(page))
-        else {
+        // Not a page for a chat, topic or comments since closed, or for a
+        // request since replaced (by jumping elsewhere, say).
+        let Some(pane) = self.pane_showing(place.0) else {
+            return;
+        };
+        let wants = |open: &OpenChat| open.destination() == place && open.loading == Some(page);
+        if !self.pane(pane).is_some_and(wants) {
+            return;
+        }
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, pane) else {
             return;
         };
         open.loading = None;
         let Some(messages) = messages else {
             return;
         };
-        // A topic's history has only its own messages: going to one of
-        // another topic (`gd` to what a reply answers) would land on a
-        // message near it instead, so the view stays.
+        // A topic or the comments hold only their own: `gd` to another's
+        // message would land near it instead, so the view stays.
         if let Page::Around(target) = page
-            && open.topic.is_some()
+            && place.1.is_some()
             && open.unread_after.is_none()
             && !messages.iter().any(|m| m.id == target)
         {
-            self.status = Some(lang::t("That message isn't in this topic").into());
+            self.status = Some(match pane {
+                Pane::Chat => lang::t("That message isn't in this topic").into(),
+                Pane::Comments => lang::t("That message isn't among these comments").into(),
+            });
             return;
         }
         open.add_page(
             page,
             messages.into_iter().map(|m| (m.id, m.into())).collect(),
         );
-        let newest = match open.topic {
-            Some(topic) => self
+        // TDLib names no thread's newest comment: a newest page takes it.
+        let newest = match place.1 {
+            Some(Topic::Forum(topic)) => self
                 .forum
                 .as_ref()
                 .and_then(|f| f.get(topic))
                 .map_or(0, |t| t.newest()),
+            Some(Topic::Thread(_)) => 0,
             None => self.chats.last_message(open.chat_id),
         };
         open.reached(newest);
         open.go_to_unread();
         if open.messages.len() < MIN_LOADED {
-            self.load_older_messages();
+            self.load_older_messages(pane);
         }
     }
 
@@ -2489,7 +2575,7 @@ impl App {
             Update::MessageMentionRead(u) => {
                 self.chats.set_mentions(u.chat_id, u.unread_mention_count);
                 self.recount_forum_of(u.chat_id);
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_mention_read(u.message_id);
                 }
             }
@@ -2518,7 +2604,7 @@ impl App {
                 .chats
                 .set_auto_delete(u.chat_id, u.message_auto_delete_time),
             Update::MessageContentOpened(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_opened(u.message_id);
                     open.start_timer(u.message_id, SystemTime::now());
                 }
@@ -2576,8 +2662,23 @@ impl App {
                     .set_status(Peer::BasicGroup(group.id), &group.status);
             }
             Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
+            Update::ChatMessageSender(u) => {
+                let sender = u.message_sender_id.as_ref().map(Sender::from);
+                self.chats.set_send_as(u.chat_id, sender);
+            }
             // A scheduled message arrives again, as a new one, once it's sent.
             Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
+            Update::NewMessage(u)
+                if self.comments.as_ref().is_some_and(|c| {
+                    c.takes(u.message.chat_id, crate::comments::thread_of(&u.message))
+                }) =>
+            {
+                if let Some(comments) = self.comments.as_mut()
+                    && comments.open.at_newest
+                {
+                    comments.open.insert(u.message);
+                }
+            }
             Update::NewMessage(u) => {
                 // In a forum, its topic moves up, and the message shows
                 // only in it.
@@ -2644,12 +2745,8 @@ impl App {
                     }
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::MessageSendFailed(u) => {
@@ -2663,51 +2760,44 @@ impl App {
                     self.give_back_scheduled(&u.message, &u.error.message);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                if let Some(open) = self
-                    .open
-                    .as_mut()
-                    .filter(|o| o.chat_id == u.message.chat_id)
-                {
-                    open.replace(u.old_message_id, u.message);
+                for open in self.shown_of(u.message.chat_id) {
+                    open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::File(u) => {
-                if let Some(open) = self.open.as_mut() {
+                for open in self.shown() {
                     open.set_upload(&u.file);
                 }
             }
             Update::MessageContent(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_content(u.message_id, &u.new_content);
+                }
+                if let Some(open) = self.showing(u.chat_id) {
                     // Edited to another photo, or to no photo at all.
                     let msg = open.messages.get(&u.message_id);
-                    if self
-                        .photo_view
-                        .as_ref()
-                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg))
-                    {
-                        self.photo_view = None;
-                    }
-                    if self
-                        .video_view
-                        .as_ref()
-                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg))
-                    {
-                        self.video_view = None;
-                    }
-                    if self
-                        .inline_video
-                        .as_ref()
-                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg))
-                    {
-                        self.inline_video = None;
-                    }
+                    let photo = (self.photo_view.as_ref())
+                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg));
+                    let video = (self.video_view.as_ref())
+                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg));
+                    let inline = (self.inline_video.as_ref())
+                        .is_some_and(|v| v.lost(u.chat_id, u.message_id, msg));
                     // Edited: what's selected may not be in it any more.
-                    if self.text_select.as_ref().is_some_and(|s| {
+                    let selected = self.text_select.as_ref().is_some_and(|s| {
                         s.chat_id == u.chat_id
                             && s.message_id == u.message_id
                             && msg.is_none_or(|m| m.source_text != s.source)
-                    }) {
+                    });
+                    if photo {
+                        self.photo_view = None;
+                    }
+                    if video {
+                        self.video_view = None;
+                    }
+                    if inline {
+                        self.inline_video = None;
+                    }
+                    if selected {
                         self.text_select = None;
                         self.status =
                             Some(lang::t("The message was edited: v selects again").into());
@@ -2715,30 +2805,33 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_edited(u.message_id);
                     open.set_keyboard(u.message_id, u.reply_markup.as_ref());
-                    // Its buttons may be other ones now.
-                    if self
-                        .button_menu
-                        .as_ref()
-                        .is_some_and(|m| m.message_id == u.message_id)
-                    {
-                        self.button_menu = None;
-                    }
                 }
+                // Its buttons may be other ones now.
+                (self.button_menu)
+                    .take_if(|m| (m.chat_id, m.message_id) == (u.chat_id, u.message_id));
             }
             Update::MessageIsPinned(u) => {
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
                     open.set_pinned(u.message_id, u.is_pinned);
                     self.ask_pinned();
                 }
+                // The comments have no pinned bar, only the 📌 by a comment's time.
+                let comments = self.comments.as_mut().map(|c| &mut c.open);
+                if let Some(msg) = comments
+                    .filter(|o| o.chat_id == u.chat_id)
+                    .and_then(|o| o.messages.get_mut(&u.message_id))
+                {
+                    msg.pinned = u.is_pinned;
+                }
             }
             Update::MessageInteractionInfo(u) => {
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
+                for open in self.shown_of(u.chat_id) {
                     open.set_reactions(u.message_id, u.interaction_info.as_ref());
-                    self.refresh_reacted(u.chat_id, u.message_id);
                 }
+                self.refresh_reacted(u.chat_id, u.message_id);
             }
             Update::DeleteMessages(u) if u.is_permanent => {
                 if u.message_ids
@@ -2799,35 +2892,24 @@ impl App {
                     self.seen = None;
                 }
                 self.asking_read.take_if(|&mut (c, m, _)| gone(&(c, m)));
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
-                    open.remove(&u.message_ids);
-                    // A popup about one of them would act on a message
-                    // that's gone.
-                    let gone = |id: i64| u.message_ids.contains(&id);
-                    if self
-                        .button_menu
-                        .as_ref()
-                        .is_some_and(|m| gone(m.message_id))
-                    {
-                        self.button_menu = None;
-                    }
-                    if self
-                        .delete_menu
-                        .as_ref()
-                        .is_some_and(|m| gone(m.message_id))
-                    {
-                        self.delete_menu = None;
-                    }
-                    if self.react_menu.as_ref().is_some_and(|m| gone(m.message_id)) {
-                        self.react_menu = None;
-                    }
-                    if self.vote_menu.as_ref().is_some_and(|m| gone(m.message_id)) {
-                        self.vote_menu = None;
-                    }
-                    if self.pin_menu.as_ref().is_some_and(|m| gone(m.message_id)) {
-                        self.pin_menu = None;
-                    }
+                if self.comments.as_ref().is_some_and(|c| gone(&c.post)) {
+                    self.post_gone();
                 }
+                for open in self.shown_of(u.chat_id) {
+                    open.remove(&u.message_ids);
+                }
+                // A popup about one of them would act on a message that's gone.
+                self.button_menu
+                    .take_if(|m| gone(&(m.chat_id, m.message_id)));
+                self.delete_menu
+                    .take_if(|m| gone(&(m.chat_id, m.message_id)));
+                self.react_menu
+                    .take_if(|m| gone(&(m.chat_id, m.message_id)));
+                self.vote_menu.take_if(|m| gone(&(m.chat_id, m.message_id)));
+                // Pinning is the chat's only.
+                let in_chat = self.open.as_ref().is_some_and(|o| o.chat_id == u.chat_id);
+                self.pin_menu
+                    .take_if(|m| in_chat && u.message_ids.contains(&m.message_id));
             }
             _ => {}
         }
@@ -2977,7 +3059,7 @@ impl App {
         }
         // The sticker panel and suggestions are part of Insert mode, and
         // close with it.
-        if self.focus != Focus::Input {
+        if !self.focus.is_insert() {
             self.stickers = None;
             self.completion = None;
         }
@@ -3132,20 +3214,26 @@ impl App {
     /// a chat or topic opens, a message becomes the cursor (and opens on a
     /// second click, as in Telegram's apps), the composer takes the keys.
     /// Popups and viewers keep their keys: clicks then do nothing, but in
-    /// the `?` popup, which takes them ([`App::on_settings_mouse`]).
+    /// the `?` popup, which takes them ([`App::on_settings_mouse`]), and
+    /// over the comments popup, as over their pane.
     fn on_mouse(&mut self, mouse: MouseEvent) {
         if self.settings_on_top() {
             self.on_settings_mouse(mouse);
             return;
         }
+        let (x, y) = (mouse.column, mouse.row);
+        let on_comments = self
+            .mouse
+            .comments
+            .is_some_and(|r| r.contains((x, y).into()));
         if !matches!(self.screen, Screen::Main)
-            || self.over_panes()
+            || self.over_comments()
+            || (self.comments_popup() && !on_comments)
             || self.photo_view.is_some()
             || self.video_view.is_some()
         {
             return;
         }
-        let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollDown => self.mouse_scroll(x, y, 1),
             MouseEventKind::ScrollUp => self.mouse_scroll(x, y, -1),
@@ -3160,7 +3248,7 @@ impl App {
         if let Screen::Login(_) = self.screen {
             return Layer::Login;
         }
-        let input = self.focus == Focus::Input;
+        let input = self.focus.is_insert();
         [
             (self.confirm.is_some(), Layer::Confirm),
             (self.notice.is_some(), Layer::Notice),
@@ -3212,7 +3300,7 @@ impl App {
             ),
             // What comes up over the composer isn't answered by a word being
             // written as it does.
-            _ if self.focus == Focus::Input => (true, true),
+            _ if self.focus.is_insert() => (true, true),
             Layer::Prompt | Layer::Picker => (true, true),
             Layer::Settings if self.searching_settings() => (true, true),
             Layer::React if searching_reactions => (true, true),
@@ -3274,14 +3362,20 @@ impl App {
         match self.mouse.pane_at(x, y) {
             Some(crate::mouse::Pane::Chats) => self.move_chat_cursor(delta),
             Some(crate::mouse::Pane::Topics) => self.move_topic_cursor(delta),
-            Some(crate::mouse::Pane::Messages) => self.wheel_messages(delta * WHEEL_LINES),
+            Some(crate::mouse::Pane::Messages) => {
+                self.wheel_messages(Pane::Chat, delta * WHEEL_LINES)
+            }
+            Some(crate::mouse::Pane::Comments) => {
+                self.wheel_messages(Pane::Comments, delta * WHEEL_LINES)
+            }
+            Some(crate::mouse::Pane::Post) => self.scroll_post(delta * WHEEL_LINES),
             None => {}
         }
     }
 
     fn mouse_click(&mut self, x: u16, y: u16) {
         if let Some(chat_id) = self.mouse.chat_at(x, y) {
-            self.focus = Focus::Chats;
+            self.focus_on(Focus::Chats);
             self.selected = Some(chat_id);
             if self.open.as_ref().is_none_or(|o| o.chat_id != chat_id) {
                 self.open_chat(chat_id);
@@ -3289,7 +3383,7 @@ impl App {
             return;
         }
         if let Some(topic_id) = self.mouse.topic_at(x, y) {
-            self.focus = Focus::Topics;
+            self.focus_on(Focus::Topics);
             if let Some(forum) = self.forum.as_mut() {
                 forum.selected = Some(topic_id);
             }
@@ -3298,35 +3392,55 @@ impl App {
             }
             return;
         }
-        if let Some(message_id) = self.mouse.message_at(x, y) {
-            let was_focused = self.focus == Focus::Messages;
-            let was_selected = self.open.as_ref().and_then(|o| o.selected);
-            if self.focus == Focus::Input {
-                self.leave_insert();
-            }
-            self.focus = Focus::Messages;
-            if let Some(open) = self.open.as_mut() {
-                open.selected = Some(message_id);
-            }
-            // A click on the message already under the cursor opens it, as
-            // Enter would: photos, videos, files. A video message plays as
-            // Space plays it, at the size the settings pick.
-            if was_focused && was_selected == Some(message_id) {
-                let is_note = self
-                    .open
-                    .as_ref()
-                    .and_then(|o| o.messages.get(&message_id))
-                    .is_some_and(|m| m.video.is_some());
-                if is_note {
-                    self.toggle_inline_video();
-                } else {
-                    self.open_selected_message();
-                }
+        // Never what's under them, when they're a popup over the chat.
+        if self
+            .mouse
+            .comments
+            .is_some_and(|r| r.contains((x, y).into()))
+        {
+            if self.mouse.post.is_some_and(|r| r.contains((x, y).into())) {
+                self.focus_on(Focus::Comments);
+                self.keys_on_post(self.focus == Focus::Comments);
+            } else if self.mouse.over_comment_box(x, y) && self.focus == Focus::Comments {
+                self.start_writing();
+            } else if let Some(comment_id) = self.mouse.comment_at(x, y) {
+                self.click_message(Pane::Comments, comment_id);
             }
             return;
         }
-        if self.mouse.over_composer(x, y) && self.open.is_some() {
+        if let Some(message_id) = self.mouse.message_at(x, y) {
+            self.click_message(Pane::Chat, message_id);
+            return;
+        }
+        // Only the pane with the keys shows its composer.
+        if self.mouse.over_composer(x, y) && self.focus != Focus::Input && self.open.is_some() {
             self.start_writing();
+        }
+    }
+
+    /// A click on message `id` in `pane`: the keys go there, the cursor on
+    /// it. On the message already under the cursor it opens it, as Enter
+    /// would: photos, videos, files. In the chat a video message plays as
+    /// Space plays it, at the size the settings pick.
+    fn click_message(&mut self, pane: Pane, id: i64) {
+        let again =
+            self.focus == pane.reading() && self.pane(pane).and_then(|o| o.selected) == Some(id);
+        self.focus_on(pane.reading());
+        // The comments went as you left their box.
+        if self.focus != pane.reading() {
+            return;
+        }
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        open.selected = Some(id);
+        if !again {
+            return;
+        }
+        let note = open.messages.get(&id).is_some_and(|m| m.video.is_some());
+        match pane {
+            Pane::Chat if note => self.toggle_inline_video(),
+            _ => self.open_selected_message(),
         }
     }
 
@@ -3339,6 +3453,25 @@ impl App {
             Side::Left => ('l', 'h'),
             Side::Right => ('h', 'l'),
         };
+        // In the comments' popup, Tab goes between their post and them, as
+        // Ctrl-k goes up to it and Ctrl-j down to them.
+        if self.focus == Focus::Comments && self.post_over_comments() {
+            let on_post = self.reading_post();
+            let to_post = match key.code {
+                _ if pending_g => None,
+                KeyCode::Tab | KeyCode::BackTab => Some(!on_post),
+                KeyCode::Char('k') if ctrl => Some(true),
+                KeyCode::Char('j') if ctrl => Some(false),
+                _ => None,
+            };
+            if let Some(on) = to_post {
+                self.keys_on_post(on);
+                return;
+            }
+            if on_post && self.on_post_key(key, ctrl, pending_g) {
+                return;
+            }
+        }
         // Motions work the same in both panes. In the message pane, down
         // (`j`, `G`) is newer and up (`k`, `gg`) is older, as on screen.
         let motion = match key.code {
@@ -3354,14 +3487,18 @@ impl App {
             match self.focus {
                 Focus::Chats => self.move_chat_cursor(delta),
                 Focus::Topics => self.move_topic_cursor(delta),
-                Focus::Messages => self.move_message_cursor(delta),
-                Focus::Input => {}
+                Focus::Messages => self.move_message_cursor(Pane::Chat, delta),
+                Focus::Comments => self.move_message_cursor(Pane::Comments, delta),
+                Focus::Input | Focus::CommentInput => {}
             }
             return;
         }
         match (self.focus, key.code) {
-            // While recording, Esc cancels it rather than leave the pane.
+            // While recording, Esc cancels it rather than leave the pane. It
+            // stops a lookup or a web app on its way too, even after a `g`.
             (_, KeyCode::Esc) if self.recording.is_some() => self.cancel_recording(),
+            (_, KeyCode::Esc) if self.finding.is_some() => self.finding = None,
+            (_, KeyCode::Esc) if self.web_app_wait().is_some() => self.opening_web_app = None,
             (_, KeyCode::Char('V')) if self.recording.is_some() => self.stop_recording(),
             // Before `r`, which replies.
             // In a forum's topics, the topics pane; else the chat list.
@@ -3383,6 +3520,19 @@ impl App {
                     self.go_to_mention(true);
                 }
             }
+            (Focus::Messages | Focus::Comments, KeyCode::Char('s')) if pending_g => self.ask_seen(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('r')) if pending_g => {
+                self.open_reacted()
+            }
+            (Focus::Messages | Focus::Comments, KeyCode::Char('d')) if pending_g => {
+                self.go_to_replied()
+            }
+            (Focus::Messages, KeyCode::Char('p')) if pending_g => self.open_pinned_menu(),
+            (Focus::Messages, KeyCode::Char('u')) if pending_g => self.go_to_unread(),
+            (Focus::Messages, KeyCode::Char('m')) if pending_g => self.go_to_mention(true),
+            (Focus::Messages, KeyCode::Char('M')) if pending_g => self.go_to_mention(false),
+            // As in vim, `g` and a key it doesn't go with is nothing, not the key.
+            _ if pending_g => {}
             (_, KeyCode::Char('q')) => self.quit(),
             (_, KeyCode::Char('H')) => self.toggle_highlight(),
             (_, KeyCode::Char('?')) => {
@@ -3397,6 +3547,8 @@ impl App {
                 self.settings_menu = Some(SettingsMenu::new(HelpTab::Shortcuts, &self.settings));
             }
             (_, KeyCode::Char(':')) => self.open_prompt(PromptKind::Command),
+            // Jumps are the chat's: from the comments, they'd close them.
+            (Focus::Comments, KeyCode::Char('o' | 'i')) if ctrl => {}
             (_, KeyCode::Char('o')) if ctrl => self.jump(true),
             // Before `i`, which writes. Terminals without the kitty keyboard
             // protocol send Ctrl-i as Tab, which goes forward in the chat too.
@@ -3404,78 +3556,76 @@ impl App {
             (Focus::Messages, KeyCode::Tab) => self.jump(false),
             (Focus::Chats, KeyCode::Tab) => self.switch_list(1),
             (Focus::Chats, KeyCode::BackTab) => self.switch_list(-1),
-            (Focus::Messages, KeyCode::Char('s')) if pending_g => self.ask_seen(),
             (_, KeyCode::Char('s')) => self.picker = Some(ChatPicker::new(Purpose::Open)),
             (Focus::Chats, KeyCode::Char('/')) => self.open_prompt(PromptKind::Chats),
             (Focus::Messages, KeyCode::Char('/')) => self.open_prompt(PromptKind::Messages),
             (Focus::Messages, KeyCode::Char('n')) => self.next_match(1),
             (Focus::Messages, KeyCode::Char('N')) => self.next_match(-1),
-            // Esc stops a lookup, or a web app on its way. In the chat pane it
-            // then ends a search, an edit, the files and a reply, one a press.
-            (_, KeyCode::Esc) if self.finding.is_some() => self.finding = None,
-            (_, KeyCode::Esc) if self.web_app_wait().is_some() => self.opening_web_app = None,
+            // Back to the comments from their post, before Esc ends anything
+            // in them.
+            (Focus::Comments, KeyCode::Esc) if self.reading_post() => self.keys_on_post(false),
             (Focus::Chats, KeyCode::Esc) => self.chats.set_filter(""),
             (Focus::Chats, KeyCode::Char('p')) if !ctrl => self.toggle_pin(),
             (Focus::Chats, KeyCode::Char('m')) if !ctrl => self.toggle_mute(),
             (Focus::Chats, KeyCode::Char('a')) if !ctrl => self.toggle_archive(),
             // `R` reads a chat without opening it; a forum's topic too.
             (Focus::Chats | Focus::Topics, KeyCode::Char('R')) if !ctrl => self.ask_to_read_chat(),
-            (Focus::Messages, KeyCode::Esc)
-                if self.open.as_ref().is_some_and(|o| o.search.is_some()) =>
+            // In either pane, Esc ends a search, an edit, the files and a
+            // reply, one a press, before it leaves the pane.
+            (Focus::Messages | Focus::Comments, KeyCode::Esc)
+                if self.focused().is_some_and(|o| o.search.is_some()) =>
             {
-                if let Some(open) = self.open.as_mut() {
+                if let Some(open) = self.focused_mut() {
                     open.search = None;
                 }
             }
-            (Focus::Messages, KeyCode::Esc)
-                if self.open.as_ref().is_some_and(|o| o.editing.is_some()) =>
+            (Focus::Messages | Focus::Comments, KeyCode::Esc)
+                if self.focused().is_some_and(|o| o.editing.is_some()) =>
             {
                 self.end_edit();
             }
-            (Focus::Messages, KeyCode::Esc)
-                if self
-                    .open
-                    .as_ref()
-                    .is_some_and(|o| !o.attachments.is_empty()) =>
+            (Focus::Messages | Focus::Comments, KeyCode::Esc)
+                if self.focused().is_some_and(|o| !o.attachments.is_empty()) =>
             {
-                if let Some(open) = self.open.as_mut() {
+                if let Some(open) = self.focused_mut() {
                     open.attachments.clear();
                     open.dropped = None;
                     open.as_files = false;
                 }
             }
-            (Focus::Messages, KeyCode::Esc)
-                if self.open.as_ref().is_some_and(|o| o.reply.is_some()) =>
+            (Focus::Messages | Focus::Comments, KeyCode::Esc)
+                if self.focused().is_some_and(|o| o.reply.is_some()) =>
             {
-                if let Some(open) = self.open.as_mut() {
+                if let Some(open) = self.focused_mut() {
                     open.reply = None;
                     open.draft_reply = None;
                 }
             }
-            (Focus::Messages, KeyCode::Char('r')) if pending_g => self.open_reacted(),
-            (Focus::Messages, KeyCode::Char('r')) => self.reply_to_selected(),
-            (Focus::Messages, KeyCode::Char('e')) => self.edit_selected(),
-            (Focus::Messages, KeyCode::Char('y')) => self.copy_selected(),
-            (Focus::Messages, KeyCode::Char('Y')) => self.copy_message_link(),
-            (Focus::Messages, KeyCode::Char('O')) => self.reveal_selected_file(),
-            (Focus::Messages, KeyCode::Char('v')) if !ctrl => self.open_text_select(),
-            (Focus::Messages, KeyCode::Char('a')) => self.open_prompt(PromptKind::Attach),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('r')) => self.reply_to_selected(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('e')) => self.edit_selected(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('y')) => self.copy_selected(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('Y')) => self.copy_message_link(),
+            (Focus::Messages, KeyCode::Char('c')) => self.open_comments(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('O')) => self.reveal_selected_file(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('v')) if !ctrl => {
+                self.open_text_select()
+            }
+            (Focus::Messages | Focus::Comments, KeyCode::Char('a')) => {
+                self.open_prompt(PromptKind::Attach)
+            }
             (Focus::Messages, KeyCode::Char('V')) => self.toggle_recording(),
-            (Focus::Messages, KeyCode::Char('p')) if pending_g => self.open_pinned_menu(),
-            (Focus::Messages, KeyCode::Char('u')) if pending_g => self.go_to_unread(),
-            (Focus::Messages, KeyCode::Char('m')) if pending_g => self.go_to_mention(true),
-            (Focus::Messages, KeyCode::Char('M')) if pending_g => self.go_to_mention(false),
             (_, KeyCode::Char('I')) => self.open_chat_info(),
-            (Focus::Messages, KeyCode::Char('p')) => self.paste_clipboard(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('p')) => self.paste_clipboard(),
             (Focus::Messages, KeyCode::Char('P')) => self.toggle_pin_message(),
-            (Focus::Messages, KeyCode::Char('t')) if ctrl => self.toggle_as_files(),
-            (Focus::Messages, KeyCode::Char('d')) if pending_g => self.go_to_replied(),
-            (Focus::Messages, KeyCode::Char('d')) => self.open_delete_menu(),
-            (Focus::Messages, KeyCode::Char('R')) => self.open_react_menu(),
-            (Focus::Messages, KeyCode::Char('X')) => self.remove_reactions(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('t')) if ctrl => {
+                self.toggle_as_files()
+            }
+            (Focus::Messages | Focus::Comments, KeyCode::Char('d')) => self.open_delete_menu(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('R')) => self.open_react_menu(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('X')) => self.remove_reactions(),
             (Focus::Messages, KeyCode::Char('J')) => self.join_open_chat(),
             (Focus::Messages, KeyCode::Char('Q')) => self.close_open_chat(),
-            (Focus::Messages, KeyCode::Char('f')) => self.forward_selected(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('f')) => self.forward_selected(),
             (Focus::Chats, KeyCode::Enter) => self.open_selected_chat(),
             (Focus::Chats, KeyCode::Char(c)) if c == to_chat => self.open_selected_chat(),
             (Focus::Chats, KeyCode::Char('i')) => {
@@ -3487,7 +3637,7 @@ impl App {
                 }
                 self.start_writing();
             }
-            (Focus::Messages, KeyCode::Char('i')) => self.start_writing(),
+            (Focus::Messages | Focus::Comments, KeyCode::Char('i')) => self.start_writing(),
             (Focus::Topics, KeyCode::Enter) => self.open_selected_topic(),
             (Focus::Topics, KeyCode::Char(c)) if c == to_chat => self.open_selected_topic(),
             (Focus::Topics, KeyCode::Char('i')) => {
@@ -3497,13 +3647,28 @@ impl App {
             (Focus::Topics, KeyCode::Esc) => self.focus = Focus::Chats,
             (Focus::Topics, KeyCode::Char('Q')) => self.close_open_chat(),
             (Focus::Topics, KeyCode::Char(c)) if c == to_list => self.focus = Focus::Chats,
-            (Focus::Messages, KeyCode::Enter) => self.open_selected_message(),
+            (Focus::Messages | Focus::Comments, KeyCode::Enter) => self.open_selected_message(),
             (Focus::Messages, KeyCode::Char(' ')) => self.toggle_inline_video(),
             (Focus::Messages, KeyCode::Char('z')) => self.zoom_inline_video(),
             (Focus::Messages, KeyCode::Esc) => self.focus = self.left_of_messages(),
             (Focus::Messages, KeyCode::Char(c)) if c == to_list => {
                 self.focus = self.left_of_messages();
             }
+            // The comments are on the side away from the chat list: those of
+            // the post under the cursor, as `c` opens them, else those open.
+            (Focus::Messages, KeyCode::Char(c))
+                if c == to_chat && self.open.as_ref().is_some_and(|o| o.commented().is_some()) =>
+            {
+                self.open_comments()
+            }
+            (Focus::Messages, KeyCode::Char(c)) if c == to_chat && self.comments.is_some() => {
+                self.focus = Focus::Comments;
+            }
+            // A popup keeps the keys until it's closed.
+            (Focus::Comments, KeyCode::Char(c)) if c == to_list && !self.comments_popup() => {
+                self.focus = Focus::Messages;
+            }
+            (Focus::Comments, KeyCode::Esc) => self.close_comments(),
             _ => {}
         }
     }
@@ -3546,14 +3711,14 @@ impl App {
             KeyCode::Char('c') if ctrl => self.leave_insert(),
             // Shift-Enter only arrives on terminals with the kitty keyboard protocol;
             // Alt-Enter and Ctrl-j work everywhere.
-            KeyCode::Enter if alt || shift => {
-                self.composer.insert_newline();
-                self.on_composer_edit();
-            }
-            KeyCode::Char('j') if ctrl => {
-                self.composer.insert_newline();
-                self.on_composer_edit();
-            }
+            KeyCode::Enter if alt || shift => self.edit_composer(|c| {
+                c.insert_newline();
+                true
+            }),
+            KeyCode::Char('j') if ctrl => self.edit_composer(|c| {
+                c.insert_newline();
+                true
+            }),
             KeyCode::Enter => self.send(None),
             // Ctrl-v pages down in the text area, which a composer this
             // small doesn't need.
@@ -3562,38 +3727,36 @@ impl App {
             KeyCode::Char('t') if ctrl => self.toggle_as_files(),
             // Ctrl-u deletes back to the start of the line, as in a shell,
             // instead of the text area's undo.
-            KeyCode::Char('u') if ctrl => {
-                if self.composer.delete_line_by_head() {
-                    self.on_composer_edit();
-                }
-            }
+            KeyCode::Char('u') if ctrl => self.edit_composer(|c| c.delete_line_by_head()),
             KeyCode::Tab => self.open_stickers(),
-            _ => {
-                if self.composer.input(key) {
-                    self.on_composer_edit();
-                }
-            }
+            _ => self.edit_composer(|c| c.input(key)),
         }
         self.update_completion();
+    }
+
+    /// Changes what's written in the pane with the keys, which `edit` says
+    /// whether it did.
+    fn edit_composer(&mut self, edit: impl FnOnce(&mut TextArea<'static>) -> bool) {
+        if self.focused_mut().is_some_and(|o| edit(&mut o.composer)) {
+            self.on_composer_edit();
+        }
     }
 
     /// Looks at the word before the cursor after each key in Insert mode,
     /// and suggests ways to finish it: emoji for `:smi`, people in the
     /// group for `@al`.
     fn update_completion(&mut self) {
-        let DataCursor(row, col) = self.composer.cursor();
-        let word = self
-            .composer
-            .lines()
+        let Some(open) = self.focused() else {
+            self.completion = None;
+            return;
+        };
+        let DataCursor(row, col) = open.composer.cursor();
+        let word = (open.composer.lines())
             .get(row)
             .and_then(|line| complete::word_at(line, col));
         // Nobody to mention in a chat with one person, and a command only
         // starts a message.
-        let group = self
-            .open
-            .as_ref()
-            .and_then(|o| self.chats.get(o.chat_id))
-            .is_some_and(|c| !c.is_private);
+        let group = self.chats.get(open.chat_id).is_some_and(|c| !c.is_private);
         let Some(word) = word.filter(|w| match w.kind {
             Kind::Emoji => true,
             Kind::Mention => group,
@@ -3628,23 +3791,22 @@ impl App {
     /// Asks once per open chat for the commands of its bots: the bot of a
     /// chat with one, or the bots in a group.
     fn ask_bot_commands(&mut self) {
-        let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|o| o.commands == Commands::NotAsked)
-        else {
+        let here = self.focused().filter(|o| o.commands == Commands::NotAsked);
+        let Some(chat_id) = here.map(|o| o.chat_id) else {
             return;
         };
-        let peer = self.chats.get(open.chat_id).and_then(|c| c.peer);
-        open.commands = match peer {
+        let commands = match self.chats.get(chat_id).and_then(|c| c.peer) {
             // A person takes no commands.
             Some(Peer::User(id)) if !self.chats.is_bot(id) => Commands::Known(Vec::new()),
             Some(peer) => {
-                self.tg.bot_commands(open.chat_id, peer);
+                self.tg.bot_commands(chat_id, peer);
                 Commands::Asked
             }
             None => Commands::Known(Vec::new()),
         };
+        if let Some(open) = self.focused_mut() {
+            open.commands = commands;
+        }
     }
 
     /// Whom Tab offers after `from:` in a search: you, then the @usernames
@@ -3739,7 +3901,7 @@ impl App {
 
     /// The commands of the open chat's bots that have `query` in them.
     fn command_items(&self, query: &str) -> Vec<Suggestion> {
-        let Some(Commands::Known(list)) = self.open.as_ref().map(|o| &o.commands) else {
+        let Some(Commands::Known(list)) = self.focused().map(|o| &o.commands) else {
             return Vec::new();
         };
         complete::commands(list, query, |bot| {
@@ -3751,7 +3913,7 @@ impl App {
     /// the senders of the messages loaded, newest first, then members
     /// Telegram found. Not you.
     fn mention_items(&self, query: &str, found: &[i64]) -> Vec<Suggestion> {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return Vec::new();
         };
         let senders = open.messages.values().rev().filter_map(|m| match m.sender {
@@ -3790,28 +3952,34 @@ impl App {
         let Some(suggestion) = completion.current() else {
             return;
         };
-        for _ in 0..completion.word.chars {
-            self.composer.delete_char();
-        }
-        self.composer.insert_str(&suggestion.insert);
-        self.on_composer_edit();
+        self.edit_composer(|c| {
+            for _ in 0..completion.word.chars {
+                c.delete_char();
+            }
+            c.insert_str(&suggestion.insert)
+        });
     }
 
     /// `i`: Insert mode, in a chat you can write in. In a public group or
-    /// channel you're not in, it asks to join first.
+    /// channel you're not in, it asks to join first; comments go without
+    /// joining their group, where Telegram lets them.
     fn start_writing(&mut self) {
-        let Some(open) = &self.open else {
+        if self.comments_unplaced() {
+            return;
+        }
+        let in_comments = self.in_comments();
+        let Some(chat_id) = self.focused().map(|o| o.chat_id) else {
             return;
         };
-        if let Some(why) = self.cant_send(open.chat_id) {
+        if let Some(why) = self.cant_send(chat_id) {
             self.status = Some(why);
             return;
         }
-        if self.chats.joined(open.chat_id) {
-            self.focus = Focus::Input;
+        if in_comments || self.chats.joined(chat_id) {
+            self.focus_on(self.writing());
             return;
         }
-        self.confirm_join(open.chat_id);
+        self.confirm_join(chat_id);
     }
 
     /// Asks to join the public group or channel `chat_id`, which joining
@@ -3873,30 +4041,86 @@ impl App {
     }
 
     fn leave_insert(&mut self) {
-        self.focus = Focus::Messages;
+        let in_comments = self.in_comments();
+        self.focus = self.reading();
+        // They're part of Insert mode, which they close with.
+        self.stickers = None;
+        self.completion = None;
         self.set_typing(false);
-        // Your other devices have it too, should you go on there.
-        self.keep_draft();
+        // Your other devices have it too, should you go on there. Comments
+        // keep none.
+        if !in_comments {
+            self.keep_draft();
+        }
+        // Their post went while you wrote in their box: they go as you leave it.
+        if self.comments.as_ref().is_some_and(|c| c.gone) {
+            self.close_comments();
+        }
     }
 
-    /// What's written in the open chat: the composer's text, or during an
-    /// edit what it held before, and the message it answers. Only spaces
-    /// is nothing.
+    /// The keys go to `focus`, out of the composer as Esc takes them: the
+    /// chat is told you stopped typing, and the draft is kept.
+    fn focus_on(&mut self, focus: Focus) {
+        if self.focus.is_insert() && focus != self.focus {
+            self.leave_insert();
+        }
+        // Not to comments that closed as you left their box.
+        if self.comments.is_some() || !focus.in_comments() {
+            self.focus = focus;
+        }
+        // Off the post over the comments: a click on it puts the keys back.
+        self.keys_on_post(false);
+    }
+
+    /// The keys go to the post over the comments' popup, or back to them.
+    fn keys_on_post(&mut self, on: bool) {
+        if let Some(comments) = self.comments.as_mut() {
+            comments.on_post = on;
+        }
+    }
+
+    /// A key on the post over the comments' popup ([`App::reading_post`]):
+    /// the motions scroll it and `i` writes a comment, as from them. Keys
+    /// about a comment do nothing, and Esc's stops and those about nothing
+    /// under the cursor go on as anywhere: the answer is whether it was taken.
+    fn on_post_key(&mut self, key: KeyEvent, ctrl: bool, pending_g: bool) -> bool {
+        let layout = (self.comments.as_ref()).and_then(|c| c.about.as_ref()?.layout.as_ref());
+        let half = layout.map_or(1, |l| (l.height / 2).max(1)) as isize;
+        match (key.code, ctrl) {
+            (KeyCode::Esc, _) => return false,
+            (KeyCode::Char('g'), false) if pending_g => self.scroll_post(isize::MIN),
+            _ if pending_g => {}
+            (KeyCode::Char('j'), false) | (KeyCode::Down, _) => self.scroll_post(1),
+            (KeyCode::Char('k'), false) | (KeyCode::Up, _) => self.scroll_post(-1),
+            (KeyCode::Char('d'), true) => self.scroll_post(half),
+            (KeyCode::Char('u'), true) => self.scroll_post(-half),
+            (KeyCode::Char('g'), false) => self.pending_g = true,
+            (KeyCode::Char('G'), false) => self.scroll_post(isize::MAX),
+            (KeyCode::Char('i'), false) => self.start_writing(),
+            // About a recording, the window or the app, not a comment.
+            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'I' | 'V'), false)
+            | (KeyCode::Char('r'), true) => return false,
+            _ => {}
+        }
+        true
+    }
+
+    /// Scrolls the post over the comments' popup `delta` rows, no further
+    /// than the last frame laid it out.
+    fn scroll_post(&mut self, delta: isize) {
+        let Some(comments) = self.comments.as_mut() else {
+            return;
+        };
+        let layout = comments.about.as_ref().and_then(|a| a.layout.as_ref());
+        let last = layout.map_or(0, crate::messages::LineLayout::max_top);
+        comments.post_top = (comments.post_top.min(last))
+            .saturating_add_signed(delta)
+            .min(last);
+    }
+
+    /// What's written in the open chat ([`OpenChat::written`]).
     fn written(&self) -> Option<(String, Option<i64>)> {
-        let open = self.open.as_ref()?;
-        let (text, reply) = match &open.editing {
-            Some(editing) => (editing.draft.clone(), editing.reply.as_ref().map(|r| r.id)),
-            None => (
-                self.composer.lines().join("\n"),
-                open.reply.as_ref().map(|r| r.id).or(open.draft_reply),
-            ),
-        };
-        let text = if text.trim().is_empty() {
-            String::new()
-        } else {
-            text
-        };
-        Some((text, reply))
+        self.open.as_ref().map(OpenChat::written)
     }
 
     /// Keeps what's written in the open chat as its draft, here at once,
@@ -3940,7 +4164,7 @@ impl App {
             open.reply = None;
             open.draft_reply = None;
             open.draft = Default::default();
-            self.composer = new_composer();
+            open.composer = new_composer();
         }
     }
 
@@ -3981,15 +4205,18 @@ impl App {
     /// You're typing while the composer has text, and stopped once it's empty.
     /// An edit to a sent message isn't typing.
     fn on_composer_edit(&mut self) {
-        let editing = self.open.as_ref().is_some_and(|o| o.editing.is_some());
-        let typing = !editing && self.composer.lines().iter().any(|l| !l.trim().is_empty());
+        let typing = !self.in_gone_comments()
+            && self.focused().is_some_and(|o| {
+                o.editing.is_none() && o.composer.lines().iter().any(|l| !l.trim().is_empty())
+            });
         self.set_typing(typing);
     }
 
-    /// Tells the open chat whether you're typing: again every
-    /// [`TYPING_EVERY`] while you are, and once when you stop.
+    /// Tells the chat, or its topic or comments, written in whether you're
+    /// typing: again every [`TYPING_EVERY`] while you are, and once when you
+    /// stop.
     fn set_typing(&mut self, typing: bool) {
-        let place = self.open.as_ref().map(|o| (o.chat_id, o.topic));
+        let place = self.focused().map(OpenChat::destination);
         if typing && let Some(place) = place {
             let told = self
                 .typing
@@ -4087,30 +4314,36 @@ impl App {
             return;
         }
         let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
-        self.tg.send_voice(chat_id, topic, temp, duration, waveform);
+        self.tg
+            .send_voice(chat_id, topic.map(Topic::Forum), temp, duration, waveform);
         if self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
             // Jump to the bottom to watch it arrive.
-            self.jump_to_newest();
+            self.jump_to_newest(Pane::Chat);
         }
     }
 
     fn send(&mut self, schedule_at: Option<i32>) {
-        if self.open.as_ref().is_some_and(|o| o.editing.is_some()) {
+        if self.refused_post_gone() {
+            return;
+        }
+        if self.focused().is_some_and(|o| o.editing.is_some()) {
             if schedule_at.is_none() {
                 self.save_edit();
             }
             return;
         }
-
-        let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
+        let Some((chat_id, text)) = self
+            .focused()
+            .map(|o| (o.chat_id, o.composer.lines().join("\n")))
+        else {
             return;
         };
         let cant_send = self.cant_send(chat_id);
         let secret = self.chats.is_secret(chat_id);
-        let text = self.composer.lines().join("\n");
         let text = text.trim().to_string();
         let rolls = self.rolls_die(chat_id, &text);
-        let Some(open) = self.open.as_mut() else {
+        let (reading, here) = (self.reading(), self.focused_pane());
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
         };
         if text.is_empty() && open.attachments.is_empty() {
@@ -4137,19 +4370,13 @@ impl App {
             return;
         }
         let reply_to = open.take_reply();
+        let (chat_id, topic) = open.destination();
         if rolls && open.attachments.is_empty() {
-            self.tg
-                .send_dice(open.chat_id, open.topic, reply_to, schedule_at);
+            self.tg.send_dice(chat_id, topic, reply_to, schedule_at);
             open.draft = (String::new(), None);
         } else if open.attachments.is_empty() {
-            self.tg.send_text(
-                open.chat_id,
-                open.topic,
-                text,
-                reply_to,
-                secret,
-                schedule_at,
-            );
+            self.tg
+                .send_text(chat_id, topic, text, reply_to, secret, schedule_at);
             // Sending a text clears the draft.
             open.draft = (String::new(), None);
         } else {
@@ -4158,15 +4385,14 @@ impl App {
                 .into_iter()
                 .map(|album| album.iter().map(|a| a.upload(as_files)).collect())
                 .collect();
-            self.tg
-                .send_files(open.chat_id, open.topic, groups, text, reply_to);
+            (self.tg).send_files(chat_id, topic, groups, text, reply_to, as_files);
             open.attachments.clear();
             open.dropped = None;
             open.as_files = false;
         }
-        self.composer = new_composer();
+        open.composer = new_composer();
         if self.settings.normal_after_send {
-            self.focus = Focus::Messages;
+            self.focus = reading;
         }
         if let Some(at) = schedule_at {
             // Nothing arrives now to end the typing status, or to watch, or
@@ -4178,7 +4404,7 @@ impl App {
             // The message arriving ends the typing status for everyone.
             self.typing = None;
             // Jump to the bottom to watch it arrive.
-            self.jump_to_newest();
+            self.jump_to_newest(self.focused_pane());
         }
     }
 
@@ -4204,22 +4430,21 @@ impl App {
         let topic = (self.forum.as_ref())
             .filter(|f| f.chat_id == message.chat_id)
             .map(|f| f.topic_of(message));
-        let here = self.open.as_ref().is_some_and(|o| {
+        let Some(open) = self.open.as_mut().filter(|o| {
             o.chat_id == message.chat_id
                 && o.editing.is_none()
                 && (o.topic.is_none() || o.topic == topic)
-        });
-        if !here || !self.composer.is_empty() {
+                && o.composer.is_empty()
+        }) else {
             return;
-        }
+        };
         let Some(written) = crate::tg::to_markdown(&written) else {
             return;
         };
-        self.composer.insert_str(written.markdown);
+        open.composer.insert_str(written.markdown);
         // Its reply too: at once if loaded, else fetched as a draft's is.
         if let Some(MessageReplyTo::Message(r)) = &message.reply_to
             && r.chat_id == message.chat_id
-            && let Some(open) = self.open.as_mut()
             && open.reply.is_none()
         {
             match open.messages.get(&r.message_id) {
@@ -4236,10 +4461,27 @@ impl App {
         ));
     }
 
+    /// A command that sends into the chat, refused with the keys in its
+    /// comments, where what's sent would be taken for a comment.
+    fn refused_in_comments(&mut self, command: Command) -> bool {
+        let refused = self.in_comments();
+        if refused {
+            let name = command.name();
+            self.status = Some(lang::f(
+                ":{name} is for the chat, not its comments",
+                &[("name", &name)],
+            ));
+        }
+        refused
+    }
+
     /// `:schedule`: asks when to send what the composer holds, which
     /// [`App::schedule_send`] then sends at that time. The status bar says
     /// why not when there's nothing to schedule.
     fn open_schedule_prompt(&mut self) {
+        if self.refused_in_comments(Command::Schedule) {
+            return;
+        }
         let Some(open) = self.open.as_ref() else {
             self.status = Some(lang::t("Open a chat to schedule a message in it").into());
             return;
@@ -4258,7 +4500,7 @@ impl App {
             );
             return;
         }
-        if self.composer.lines().join("\n").trim().is_empty() {
+        if open.composer.lines().join("\n").trim().is_empty() {
             self.status =
                 Some(lang::t("Write the message first, then :schedule when to send it").into());
             return;
@@ -4784,14 +5026,10 @@ impl App {
         }
     }
 
-    /// `:leave`: asks before leaving the chat the command is about, the
-    /// selected one in the list or else the open one. Only groups and
-    /// channels can be left.
+    /// `:leave`: asks before leaving the chat the command is about
+    /// ([`App::command_chat`]). Only groups and channels can be left.
     fn ask_to_leave(&mut self) {
-        let chat_id = match self.focus {
-            Focus::Chats => self.selected,
-            _ => self.open.as_ref().map(|o| o.chat_id),
-        };
+        let chat_id = self.command_chat();
         let Some((chat_id, chat)) = chat_id.and_then(|id| Some((id, self.chats.get(id)?))) else {
             self.status = Some(lang::t("Open the group or channel to leave first").into());
             return;
@@ -5164,11 +5402,11 @@ impl App {
     }
 
     /// The chat a command is about: the selected one in the list, or else
-    /// the open one.
+    /// the one of the pane with the keys, the comments' group in them.
     fn command_chat(&self) -> Option<i64> {
         match self.focus {
             Focus::Chats => self.selected,
-            _ => self.open.as_ref().map(|o| o.chat_id),
+            _ => self.focused().map(|o| o.chat_id),
         }
     }
 
@@ -5332,7 +5570,6 @@ impl App {
         // A read agreed to by the old account mustn't go on in the next.
         self.read_forum = None;
         self.focus = Focus::Chats;
-        self.composer = new_composer();
         self.images.forget_files();
         self.player.stop();
         self.recording = None;
@@ -5341,6 +5578,8 @@ impl App {
         self.revealing.clear();
         self.copying.clear();
         self.close_popups();
+        // After the comments close, which keeps what's written in them.
+        self.comment_drafts.clear();
         self.finding = None;
         self.asking_read = None;
         // Its launch went with the old client.
@@ -5391,7 +5630,7 @@ impl App {
         };
         if let Some(&id) = search.results.get(index) {
             search.current = Some(index);
-            self.jump_to_message(id);
+            self.jump_to_message(Pane::Chat, id);
         } else if !search.done {
             search.wanted = Some(index);
             if !search.loading {
@@ -5421,10 +5660,10 @@ impl App {
         }
     }
 
-    /// Puts the cursor on a message, loading the history around it if it's
-    /// not loaded.
-    fn jump_to_message(&mut self, id: i64) {
-        let Some(open) = self.open.as_mut() else {
+    /// Puts the cursor on a message in `pane`, loading the history around
+    /// it if it's not loaded.
+    fn jump_to_message(&mut self, pane: Pane, id: i64) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         open.unread_after = None;
@@ -5437,16 +5676,13 @@ impl App {
             return;
         }
         // The page replaces the loaded messages when it arrives.
-        let page = Page::Around(id);
-        open.loading = Some(page);
-        self.tg
-            .load_history(open.chat_id, open.topic, page, HISTORY_PAGE);
+        self.load(pane, Page::Around(id));
     }
 
     /// Back to following the newest message, reloading if an older part of
-    /// the chat is shown.
-    fn jump_to_newest(&mut self) {
-        let Some(open) = self.open.as_mut() else {
+    /// what `pane` shows is.
+    fn jump_to_newest(&mut self, pane: Pane) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         open.unread_after = None;
@@ -5462,7 +5698,7 @@ impl App {
         open.at_newest = true;
         open.all_loaded = false;
         open.loading = None;
-        self.load_older_messages();
+        self.load_older_messages(pane);
     }
 
     fn open_selected_chat(&mut self) {
@@ -5515,12 +5751,12 @@ impl App {
                 }
                 self.focus = Focus::Messages;
                 match to.message_id {
-                    Some(id) => self.jump_to_message(id),
+                    Some(id) => self.jump_to_message(Pane::Chat, id),
                     // Just opened, it's at its first unread message, or
                     // the newest if there's none: what came in since you
                     // left isn't read unseen.
                     None if entered => {}
-                    None => self.jump_to_newest(),
+                    None => self.jump_to_newest(Pane::Chat),
                 }
             }
             None if back => self.status = Some(lang::t("Nothing to go back to").into()),
@@ -5530,7 +5766,24 @@ impl App {
 
     /// [`App::open_chat`], without Ctrl-o coming back to the chat before.
     fn enter_chat(&mut self, chat_id: i64) {
-        self.close_chat_popups();
+        match self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+            // Back in the chat open: its comments stay beside it, and only
+            // they do.
+            true => {
+                self.finding = None;
+                self.close_pane_popups();
+            }
+            false => {
+                // Their group, opened as the chat, stays open in TDLib: a close
+                // and an open are tasks that could reach it in either order.
+                if let Some(comments) = self.comments.as_mut()
+                    && comments.group() == Some(chat_id)
+                {
+                    comments.forget_group();
+                }
+                self.close_chat_popups();
+            }
+        }
         if self.chats.in_list(chat_id, self.chats.shown()) && self.selected != Some(chat_id) {
             // The list's cursor goes to it, even if the filter hid it.
             if !self.chats.ids().contains(&chat_id) {
@@ -5590,7 +5843,6 @@ impl App {
         if marked {
             self.unmark_unread(chat_id);
         }
-        self.composer = new_composer();
         self.forum = Some(Forum::new(chat_id));
         self.ask_topics();
     }
@@ -5673,7 +5925,7 @@ impl App {
         open.open_at_unread(read);
         match open.first_page() {
             Page::Latest => {}
-            page => self.load_page(page),
+            page => self.load(Pane::Chat, page),
         }
     }
 
@@ -5743,8 +5995,15 @@ impl App {
         self.picker = None;
     }
 
-    /// Closes the popups about the open chat and its messages.
+    /// Closes the popups about the open chat and its messages, and the
+    /// comments beside it.
     fn close_message_popups(&mut self) {
+        self.close_pane_popups();
+        self.close_comments();
+    }
+
+    /// Closes the popups about a pane's messages.
+    fn close_pane_popups(&mut self) {
         self.menu = None;
         self.delete_menu = None;
         self.react_menu = None;
@@ -5810,7 +6069,6 @@ impl App {
 
     fn show_messages(&mut self, mut open: OpenChat) {
         let page = open.first_page();
-        self.composer = new_composer();
         let draft = match open.topic {
             Some(topic) => self
                 .forum
@@ -5820,7 +6078,7 @@ impl App {
             None => self.chats.draft(open.chat_id),
         };
         if let Some(draft) = draft.cloned() {
-            self.composer.insert_str(&draft.text);
+            open.composer.insert_str(&draft.text);
             if let Some(id) = draft.reply_to {
                 open.draft_reply = Some(id);
                 self.tg.draft_reply(open.chat_id, open.topic, id);
@@ -5829,20 +6087,10 @@ impl App {
         }
         self.open = Some(open);
         match page {
-            Page::Latest => self.load_older_messages(),
-            page => self.load_page(page),
+            Page::Latest => self.load_older_messages(Pane::Chat),
+            page => self.load(Pane::Chat, page),
         }
         self.ask_pinned();
-    }
-
-    /// Asks for a page of the open chat's history, which replaces any
-    /// request on its way.
-    fn load_page(&mut self, page: Page) {
-        if let Some(open) = self.open.as_mut() {
-            open.loading = Some(page);
-            self.tg
-                .load_history(open.chat_id, open.topic, page, HISTORY_PAGE);
-        }
     }
 
     /// Asks for the open chat's pinned messages, again whenever one is
@@ -6048,7 +6296,7 @@ impl App {
                 if let Some(here) = self.here() {
                     self.jumps.leave(here);
                 }
-                self.jump_to_message(id);
+                self.jump_to_message(Pane::Chat, id);
             }
             return;
         }
@@ -6116,7 +6364,7 @@ impl App {
                     if let Some(here) = self.here() {
                         self.jumps.leave(here);
                     }
-                    self.jump_to_message(id);
+                    self.jump_to_message(Pane::Chat, id);
                 }
             }
             // The list follows once TDLib says it's unpinned.
@@ -6138,13 +6386,14 @@ impl App {
         if self.resend_selected() {
             return;
         }
-        let Some(open) = self.open.as_mut() else {
+        let (in_comments, here) = (self.in_comments(), self.focused_pane());
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
         };
-        // A photo shown only while open. Once it's downloaded, and can be
-        // seen, its timer starts and the sender is told it was opened; not
-        // for your own, nor one still on its way.
-        if let Some(id) = open.cursor_id()
+        let chat_id = open.chat_id;
+        // Shown only while open, in a chat (groups have none): once it can be
+        // seen its timer starts and the sender's told; not yours, nor one sending.
+        if let Some(id) = open.cursor_id().filter(|_| !in_comments)
             && open.uncover(id)
         {
             let photo = open
@@ -6176,7 +6425,7 @@ impl App {
             && let Some(poll) = &msg.poll
         {
             match (msg.state, poll.cant_vote()) {
-                (SendState::Sent, None) => self.vote_menu = Some(VoteMenu::new(id, poll)),
+                (SendState::Sent, None) => self.vote_menu = Some(VoteMenu::new(chat_id, id, poll)),
                 (SendState::Sent, Some(why)) => self.status = Some(why.into()),
                 _ => self.status = Some(lang::t("Wait until it's sent").into()),
             }
@@ -6195,13 +6444,20 @@ impl App {
                         return;
                     };
                     let mut menu = ButtonMenu::new(
+                        chat_id,
                         id,
                         msg.snippet(),
                         keyboard,
                         openable_file(msg),
                         &captioned.links,
                     );
-                    if let Err(why) = self.web_app_bot(id) {
+                    // Signed in as you, only from a chat, whose bot the
+                    // `Confirm` names.
+                    let refused = match in_comments {
+                        true => Err(lang::t("Web apps open from a chat, not its comments").into()),
+                        false => self.web_app_bot(id),
+                    };
+                    if let Err(why) = refused {
                         menu.refuse_web_apps(&why);
                     }
                     self.button_menu = Some(menu);
@@ -6216,7 +6472,7 @@ impl App {
         else {
             return;
         };
-        let file = openable_file(msg).map(|file| file_target(id, msg, file.clone()));
+        let file = openable_file(msg).map(|file| file_target(chat_id, id, msg, file.clone()));
         let mut targets: Vec<Target> = file.into_iter().collect();
         // In an album, the caption and its links are on the photo sent with
         // it, which may not be the one under the cursor.
@@ -6244,10 +6500,75 @@ impl App {
         }
     }
 
+    /// The comments have the keys, in Normal or Insert mode.
+    fn in_comments(&self) -> bool {
+        self.focus.in_comments() && self.comments.is_some()
+    }
+
+    /// The keys are in a pane of messages, or its composer: the chat's or
+    /// the comments'.
+    fn in_pane(&self) -> bool {
+        matches!(
+            self.focus,
+            Focus::Messages | Focus::Input | Focus::Comments | Focus::CommentInput
+        )
+    }
+
+    /// The messages shown in `pane`, with what's written under them.
+    fn pane(&self, pane: Pane) -> Option<&OpenChat> {
+        match pane {
+            Pane::Chat => self.open.as_ref(),
+            Pane::Comments => self.comments.as_ref().and_then(|c| c.pane()),
+        }
+    }
+
+    fn pane_mut(&mut self, pane: Pane) -> Option<&mut OpenChat> {
+        pane_of(&mut self.open, &mut self.comments, pane)
+    }
+
+    /// The pane the keys are in, or last were: the comments while they have
+    /// them, else the chat's. Only its composer shows.
+    pub fn focused_pane(&self) -> Pane {
+        match self.in_comments() {
+            true => Pane::Comments,
+            false => Pane::Chat,
+        }
+    }
+
+    pub fn focused(&self) -> Option<&OpenChat> {
+        self.pane(self.focused_pane())
+    }
+
+    /// The pane showing chat `chat_id`, for what's about one of its
+    /// messages: a popup, a file, an answer from TDLib.
+    fn pane_showing(&self, chat_id: i64) -> Option<Pane> {
+        [Pane::Chat, Pane::Comments]
+            .into_iter()
+            .find(|&pane| self.pane(pane).is_some_and(|o| o.chat_id == chat_id))
+    }
+
+    pub fn showing(&self, chat_id: i64) -> Option<&OpenChat> {
+        self.pane(self.pane_showing(chat_id)?)
+    }
+
+    fn focused_mut(&mut self) -> Option<&mut OpenChat> {
+        self.pane_mut(self.focused_pane())
+    }
+
+    /// Normal mode in the pane with the keys.
+    fn reading(&self) -> Focus {
+        self.focused_pane().reading()
+    }
+
+    /// Insert mode in the pane with the keys.
+    fn writing(&self) -> Focus {
+        self.focused_pane().writing()
+    }
+
     /// Enter on a message Telegram didn't take sends it again, with the
     /// rest of its album. Returns whether the cursor was on one.
     fn resend_selected(&mut self) -> bool {
-        let Some(open) = self.open.as_ref() else {
+        let Some(open) = self.focused() else {
             return false;
         };
         let Some((id, msg)) = open
@@ -6261,8 +6582,8 @@ impl App {
         };
         let (chat_id, ids) = (open.chat_id, open.retry_ids(*id));
         if !can_retry {
-            self.status =
-                Some(lang::t("Telegram won't take this message again: `d` deletes it").into());
+            let said = lang::t("Telegram won't take this message again: `d` deletes it");
+            self.status = Some(said.into());
         } else if let Some(why) = self.cant_send(chat_id) {
             self.status = Some(why);
         } else {
@@ -6276,7 +6597,8 @@ impl App {
     fn reply_to_selected(&mut self) {
         // Its draft and reply come back, and the new reply replaces that one.
         self.end_edit();
-        let Some(open) = self.open.as_mut() else {
+        let writing = self.writing();
+        let Some(open) = self.focused_mut() else {
             return;
         };
         let Some((&id, msg)) = open
@@ -6292,13 +6614,13 @@ impl App {
         open.reply = Some(Replied::new(id, msg));
         // The draft's reply, still being fetched, can't come back over it.
         open.draft_reply = None;
-        self.focus = Focus::Input;
+        self.focus = writing;
     }
 
     /// `e`: edits the message under the cursor in the composer, once TDLib
     /// says it can be.
     fn edit_selected(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some(id) = open.edit_target() else {
@@ -6318,20 +6640,24 @@ impl App {
         text: Option<EditText>,
     ) {
         // Only while the cursor is still on it, so a late answer can't take
-        // over the composer.
-        let Some(open) = self
-            .open
-            .as_ref()
-            .filter(|o| o.chat_id == chat_id && o.edit_target() == Some(message_id))
-        else {
+        // over a composer.
+        let Some(pane) = self.pane_showing(chat_id) else {
+            return;
+        };
+        let Some(open) = (self.pane(pane)).filter(|o| o.edit_target() == Some(message_id)) else {
             return;
         };
         let Some(msg) = open.messages.get(&message_id) else {
             return;
         };
-        // Nor under a popup or a prompt, which would keep the keys while the
-        // composer took the edit, or lose a `Confirm` already up.
-        if self.over_panes() {
+        // Nor once the keys went to another pane, or under a popup or a
+        // prompt: the composer would take the keys, or lose a `Confirm`.
+        if !self.in_pane() || self.focused_pane() != pane {
+            self.status =
+                Some(lang::t("The edit came after you left the messages: e edits again").into());
+            return;
+        }
+        if self.over_comments() {
             self.status =
                 Some(lang::t("The edit came while something else was open: e edits again").into());
             return;
@@ -6354,6 +6680,7 @@ impl App {
                         lang::t("(underline, custom emoji…), so an edit would lose it.").into(),
                     ],
                     Confirmed::Edit {
+                        chat_id,
                         id: message_id,
                         text,
                     },
@@ -6367,7 +6694,9 @@ impl App {
     /// was there to give back when the edit is done.
     fn start_edit(&mut self, id: i64, text: String) {
         self.end_edit();
-        let Some(open) = self.open.as_mut() else {
+        self.set_typing(false);
+        let writing = self.writing();
+        let Some(open) = self.focused_mut() else {
             return;
         };
         let Some(msg) = open.messages.get(&id) else {
@@ -6378,39 +6707,40 @@ impl App {
             snippet: msg.snippet(),
             original: text.clone(),
             editable: msg.editable,
-            draft: self.composer.lines().join("\n"),
+            draft: open.composer.lines().join("\n"),
             reply: open.reply.take(),
             attachments: std::mem::take(&mut open.attachments),
         });
         open.dropped = None;
-        self.set_typing(false);
-        self.composer = new_composer();
-        self.composer.insert_str(text);
-        self.focus = Focus::Input;
+        open.composer = new_composer();
+        open.composer.insert_str(text);
+        self.focus = writing;
     }
 
-    /// Ends an edit, saved or not: the draft and reply from before come back.
+    /// Ends an edit in the pane with the keys, saved or not: the draft and
+    /// reply from before come back.
     fn end_edit(&mut self) {
-        let Some(editing) = self.open.as_mut().and_then(|o| o.editing.take()) else {
+        let Some(open) = self.focused_mut() else {
             return;
         };
-        self.composer = new_composer();
-        self.composer.insert_str(editing.draft);
-        if let Some(open) = self.open.as_mut() {
-            open.reply = editing.reply;
-            open.attachments = editing.attachments;
-        }
+        let Some(editing) = open.editing.take() else {
+            return;
+        };
+        open.composer = new_composer();
+        open.composer.insert_str(editing.draft);
+        open.reply = editing.reply;
+        open.attachments = editing.attachments;
     }
 
     /// Enter while editing: sends the new text, unless nothing changed.
     fn save_edit(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some(editing) = &open.editing else {
             return;
         };
-        let text = self.composer.lines().join("\n");
+        let text = open.composer.lines().join("\n");
         let text = text.trim();
         if text.is_empty() && editing.editable == Editable::Text {
             self.status = Some(lang::t("A message can't be empty (d deletes it)").into());
@@ -6426,14 +6756,14 @@ impl App {
         }
         self.end_edit();
         if self.settings.normal_after_send {
-            self.focus = Focus::Messages;
+            self.focus = self.reading();
         }
     }
 
     /// `d`: asks how to delete the message under the cursor. The popup opens
     /// at once and fills in when TDLib says what's allowed.
     fn open_delete_menu(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some((&message_id, msg)) = open
@@ -6442,24 +6772,23 @@ impl App {
         else {
             return;
         };
+        let (chat_id, snippet) = (open.chat_id, msg.snippet());
         self.delete_menu = Some(DeleteMenu {
+            chat_id,
             message_id,
-            snippet: msg.snippet(),
+            snippet,
             choices: Vec::new(),
             selected: 0,
         });
-        self.tg.check_deletable(open.chat_id, message_id);
+        self.tg.check_deletable(chat_id, message_id);
     }
 
     fn on_deletable(&mut self, chat_id: i64, message_id: i64, deletable: Option<Deletable>) {
-        // Drop answers for a popup that closed, or a chat that changed.
-        if self.open.as_ref().is_none_or(|o| o.chat_id != chat_id) {
-            return;
-        }
+        // Drop answers for a popup that closed, or another message's.
         let Some(menu) = self
             .delete_menu
             .as_mut()
-            .filter(|m| m.message_id == message_id)
+            .filter(|m| (m.chat_id, m.message_id) == (chat_id, message_id))
         else {
             return;
         };
@@ -6502,18 +6831,16 @@ impl App {
         let Some(choice) = pick.and_then(|i| menu.choices.get(i).copied()) else {
             return;
         };
-        let message_id = menu.message_id;
+        let (chat_id, message_id) = (menu.chat_id, menu.message_id);
         self.delete_menu = None;
-        if let Some(open) = &self.open {
-            let revoke = choice == DeleteChoice::Everyone;
-            self.tg.delete_message(open.chat_id, message_id, revoke);
-        }
+        let revoke = choice == DeleteChoice::Everyone;
+        self.tg.delete_message(chat_id, message_id, revoke);
     }
 
     /// `R`: the emoji to react to the message under the cursor with. The
     /// popup opens at once and fills in when TDLib says which the chat allows.
     fn open_react_menu(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some((&message_id, msg)) = open
@@ -6528,8 +6855,9 @@ impl App {
                 self.status = Some(lang::t("This message wasn't sent").into())
             }
             SendState::Sent => {
-                self.react_menu = Some(ReactMenu::new(message_id, msg.snippet()));
-                self.tg.available_reactions(open.chat_id, message_id);
+                let (chat_id, snippet) = (open.chat_id, msg.snippet());
+                self.react_menu = Some(ReactMenu::new(chat_id, message_id, snippet));
+                self.tg.available_reactions(chat_id, message_id);
             }
         }
     }
@@ -6540,12 +6868,9 @@ impl App {
         message_id: i64,
         available: Option<reactions::Available>,
     ) {
-        // Drop answers for a popup that closed, or a chat that changed.
-        if self.open.as_ref().is_none_or(|o| o.chat_id != chat_id)
-            || self
-                .react_menu
-                .as_ref()
-                .is_none_or(|m| m.message_id != message_id)
+        // Drop answers for a popup that closed, or another message's.
+        if (self.react_menu.as_ref())
+            .is_none_or(|m| (m.chat_id, m.message_id) != (chat_id, message_id))
         {
             return;
         }
@@ -6563,8 +6888,8 @@ impl App {
             return;
         }
         let yours: Vec<String> = self
-            .open
-            .iter()
+            .showing(chat_id)
+            .into_iter()
             .flat_map(|o| o.your_emoji(message_id))
             .map(|(_, emoji)| emoji)
             .collect();
@@ -6627,15 +6952,15 @@ impl App {
     /// it back if it's already yours, and closes the popup.
     fn react_with_selected(&mut self) {
         // Nothing to pick while TDLib hasn't answered or nothing matches.
-        let Some((message_id, emoji)) = self
+        let Some((chat_id, message_id, emoji)) = self
             .react_menu
             .as_ref()
-            .and_then(|m| Some((m.message_id, m.current()?.to_string())))
+            .and_then(|m| Some((m.chat_id, m.message_id, m.current()?.to_string())))
         else {
             return;
         };
         self.react_menu = None;
-        let Some(open) = &self.open else {
+        let Some(open) = self.showing(chat_id) else {
             return;
         };
         // Yours already, on this photo or another of its album: taken back
@@ -6683,14 +7008,11 @@ impl App {
         let Some(menu) = self.vote_menu.take() else {
             return;
         };
-        let Some(open) = &self.open else {
-            return;
-        };
         let answers = match menu.vote() {
             Vote::For(answers) => answers,
             Vote::Retract => Vec::new(),
         };
-        self.tg.vote(open.chat_id, menu.message_id, answers);
+        self.tg.vote(menu.chat_id, menu.message_id, answers);
     }
 
     /// The button popup takes all keys while it's up: `h/j/k/l` move as the
@@ -6726,15 +7048,15 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let message_id = menu.message_id;
+        let (chat_id, message_id) = (menu.chat_id, menu.message_id);
         self.button_menu = None;
-        let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
+        let Some(here) = self.pane_showing(chat_id) else {
             return;
         };
         match button.press {
             Press::Callback(data) => {
                 self.show_toast(lang::t("Pressed"), &button.label);
-                let topic = self.open.as_ref().and_then(|o| o.topic);
+                let topic = self.pane(here).and_then(|o| o.destination().1);
                 self.tg
                     .press_button(chat_id, topic, message_id, data, button.label);
             }
@@ -6742,11 +7064,9 @@ impl App {
             Press::File(file) => {
                 // By the menu's message, not the cursor's, which may have
                 // moved. One that's no longer loaded isn't guessed at.
-                let target = self
-                    .open
-                    .as_ref()
+                let target = (self.pane(here))
                     .and_then(|o| o.messages.get(&message_id))
-                    .map(|msg| file_target(message_id, msg, file));
+                    .map(|msg| file_target(chat_id, message_id, msg, file));
                 match target {
                     Some(target) => self.open_target(target),
                     None => {
@@ -6755,11 +7075,11 @@ impl App {
                 }
             }
             Press::Game => {
-                let game = self.open.as_ref().and_then(|o| o.messages.get(&message_id));
+                let game = self.pane(here).and_then(|o| o.messages.get(&message_id));
                 match game.and_then(|m| m.game.clone()) {
                     Some(game) => {
                         self.show_toast(lang::t("Pressed"), &button.label);
-                        let topic = self.open.as_ref().and_then(|o| o.topic);
+                        let topic = self.pane(here).and_then(|o| o.destination().1);
                         self.tg
                             .play_game(chat_id, topic, message_id, game, button.label);
                     }
@@ -6767,6 +7087,10 @@ impl App {
                         self.status = Some(lang::t("That message isn't loaded any more").into())
                     }
                 }
+            }
+            // Signed in as you, only from a chat, whose bot the `Confirm` names.
+            Press::WebApp(_) if here == Pane::Comments => {
+                self.status = Some(lang::t("Web apps open from a chat, not its comments").into());
             }
             Press::WebApp(url) => self.ask_to_open_web_app(message_id, url),
             Press::Telegram(url) => {
@@ -6788,9 +7112,9 @@ impl App {
                 // apps do, so the bot knows whose buttons they were.
                 let private = self.chats.get(chat_id).is_some_and(|c| c.is_private);
                 let reply_to = (!private).then_some(message_id);
-                let topic = self.open.as_ref().and_then(|o| o.topic);
+                let topic = self.pane(here).and_then(|o| o.destination().1);
                 self.tg.send_plain(chat_id, topic, text, reply_to);
-                self.jump_to_newest();
+                self.jump_to_newest(here);
             }
             Press::Unsupported(_) => {}
         }
@@ -6801,15 +7125,17 @@ impl App {
     /// else holds the keys, and asks first, since nothing said where it goes.
     fn on_bot_answer(
         &mut self,
-        place: (i64, Option<i32>),
+        place: (i64, Option<Topic>),
         label: String,
         text: &str,
         alert: bool,
         url: &str,
     ) {
         let text = one_line(text);
-        // Still in the chat, and the topic, of the button pressed.
-        let here = self.open.as_ref().is_some_and(|o| o.place() == place);
+        // Still in the chat, and the topic or the comments, of the button.
+        let here = self
+            .showing(place.0)
+            .is_some_and(|o| o.destination() == place);
         let free = !self.busy();
         let mut link = None;
         if here && !url.is_empty() {
@@ -6980,7 +7306,7 @@ impl App {
     /// `f`: forwards the message under the cursor, or its whole album, to a
     /// chat picked from your list.
     fn forward_selected(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         if self.chats.is_secret(open.chat_id) {
@@ -7134,7 +7460,7 @@ impl App {
     /// `X`: takes back all your reactions on the message under the cursor,
     /// without the popup.
     fn remove_reactions(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let yours = open.your_reactions();
@@ -7190,7 +7516,7 @@ impl App {
     /// Tab while writing: the sticker panel. It opens at once and fills in
     /// as TDLib sends your recent and favorite stickers and your sets.
     fn open_stickers(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         if open.editing.is_some() {
@@ -7289,6 +7615,9 @@ impl App {
     /// reply if one is being written, and closes the panel. What's written
     /// in the composer stays there.
     fn send_sticker(&mut self) {
+        if self.refused_post_gone() {
+            return;
+        }
         let Some(panel) = &self.stickers else {
             return;
         };
@@ -7300,35 +7629,41 @@ impl App {
             self.status = Some(why);
             return;
         }
-        let Some(open) = self.open.as_mut().filter(|o| o.chat_id == panel.chat_id) else {
+        let (reading, here) = (self.reading(), self.focused_pane());
+        let here = pane_of(&mut self.open, &mut self.comments, here);
+        let Some(open) = here.filter(|o| o.chat_id == panel.chat_id) else {
             return;
         };
         let reply_to = open.reply.take().map(|r| r.id);
-        self.tg
-            .send_sticker(open.chat_id, open.topic, &sticker, reply_to);
+        let (chat_id, topic) = open.destination();
+        self.tg.send_sticker(chat_id, topic, &sticker, reply_to);
         self.stickers = None;
         // The message arriving ends the typing status for everyone.
         self.typing = None;
         if self.settings.normal_after_send {
-            self.focus = Focus::Messages;
+            self.focus = reading;
         }
-        self.jump_to_newest();
+        self.jump_to_newest(self.focused_pane());
     }
 
     /// `gd`: from a reply to the message it answers, loading the history
     /// around it if needed. Ctrl-o comes back.
     fn go_to_replied(&mut self) {
-        let Some(open) = self.open.as_ref() else {
+        let pane = self.focused_pane();
+        let Some(open) = self.pane(pane) else {
             return;
         };
         match open.replied_jump() {
             Ok((from, to)) => {
-                self.jumps.leave(Jump {
-                    chat_id: open.chat_id,
-                    topic: open.topic,
-                    message_id: Some(from),
-                });
-                self.jump_to_message(to);
+                // Ctrl-o goes between chats; the comments are beside one.
+                if pane == Pane::Chat {
+                    self.jumps.leave(Jump {
+                        chat_id: open.chat_id,
+                        topic: open.topic,
+                        message_id: Some(from),
+                    });
+                }
+                self.jump_to_message(pane, to);
             }
             Err(why) => self.status = Some(why.into()),
         }
@@ -7381,7 +7716,7 @@ impl App {
         // The page replaces the loaded messages when it arrives, and the
         // cursor goes to the first unread one in it. With nothing read yet,
         // from the first message.
-        self.load_page(Page::Around(read.max(1)));
+        self.load(Pane::Chat, Page::Around(read.max(1)));
     }
 
     /// `gm` (`older`): to the oldest message that mentions you, or answers
@@ -7459,7 +7794,7 @@ impl App {
         if let Some(here) = self.here() {
             self.jumps.leave(here);
         }
-        self.jump_to_message(to);
+        self.jump_to_message(Pane::Chat, to);
     }
 
     /// `I` or `:info`: what the chat under the cursor is, or the one open,
@@ -7477,12 +7812,19 @@ impl App {
     }
 
     /// The chat `I` is about: the one under the cursor in the chat list,
-    /// else the one open.
+    /// the discussion group in the comments, else the one open.
     fn info_chat(&self) -> Option<i64> {
         match self.focus {
             Focus::Chats => self.selected,
             Focus::Topics => self.forum.as_ref().map(|f| f.chat_id),
             Focus::Messages | Focus::Input => self.open.as_ref().map(|o| o.chat_id),
+            Focus::Comments | Focus::CommentInput => {
+                // Not until TDLib said which group they're in.
+                self.comments
+                    .as_ref()
+                    .and_then(|c| c.thread)
+                    .map(|(chat, _)| chat)
+            }
         }
     }
 
@@ -7534,7 +7876,7 @@ impl App {
     /// `gs`: who has seen the message under the cursor, if it's yours. In a
     /// group they're listed; with one person, when they read it is said.
     fn ask_seen(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some((&id, msg)) = open
@@ -7574,7 +7916,7 @@ impl App {
         }
         // Following the newest would take the cursor, and with it the answer,
         // to whatever comes meanwhile.
-        if let Some(open) = self.open.as_mut()
+        if let Some(open) = self.focused_mut()
             && open.selected.is_none()
         {
             open.selected = Some(id);
@@ -7658,7 +8000,7 @@ impl App {
     /// `gr`: who reacted to the message under the cursor, or to any photo
     /// of its album, where Telegram shows it.
     fn open_reacted(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some(id) = open.cursor_id() else {
@@ -7677,7 +8019,15 @@ impl App {
     /// Reactions on message `message_id` changed: the `gr` popup about it
     /// follows, and closes once there's nobody to list.
     fn refresh_reacted(&mut self, chat_id: i64, message_id: i64) {
-        let Some((list, open)) = self.who_reacted.as_mut().zip(self.open.as_ref()) else {
+        let Some(list) = self.who_reacted.as_ref() else {
+            return;
+        };
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let shown = self.open.as_ref().into_iter().chain(comments);
+        let Some(open) = shown.into_iter().find(|o| o.chat_id == list.chat_id) else {
+            return;
+        };
+        let Some(list) = self.who_reacted.as_mut() else {
             return;
         };
         // What isn't loaded says nothing about its reactions.
@@ -7755,9 +8105,21 @@ impl App {
     /// Files open in their default app once downloaded; links in the browser.
     fn open_target(&mut self, target: Target) {
         match target {
-            Target::Voice { message_id, file } => self.play_voice(message_id, file.id),
-            Target::Photo { message_id, file } => self.view_photo(message_id, file),
-            Target::Video { message_id, file } => self.view_video(message_id, file),
+            Target::Voice {
+                chat_id,
+                message_id,
+                file,
+            } => self.play_voice(chat_id, message_id, file.id),
+            Target::Photo {
+                chat_id,
+                message_id,
+                file,
+            } => self.view_photo(chat_id, message_id, file),
+            Target::Video {
+                chat_id,
+                message_id,
+                file,
+            } => self.view_video(chat_id, message_id, file),
             Target::File(file) => {
                 // TDLib answers at once if the file is already downloaded.
                 if self.opening.insert(file.id) {
@@ -7784,9 +8146,12 @@ impl App {
 
     /// Shows message `message_id`'s photo in the viewer; one that's no
     /// longer loaded opens in its app, as `o` in the viewer would.
-    fn view_photo(&mut self, message_id: i64, file: MediaFile) {
+    fn view_photo(&mut self, chat_id: i64, message_id: i64, file: MediaFile) {
         let over_ssh = self.over_ssh;
-        let Some(open) = self.open.as_mut() else {
+        let Some(here) = self.pane_showing(chat_id) else {
+            return;
+        };
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
         };
         let view = match open.messages.get(&message_id) {
@@ -7859,7 +8224,10 @@ impl App {
         let Some(view) = &self.photo_view else {
             return;
         };
-        let Some(open) = self.open.as_ref().filter(|o| o.chat_id == view.chat_id) else {
+        let Some(here) = self.pane_showing(view.chat_id) else {
+            return;
+        };
+        let Some(open) = self.pane(here) else {
             return;
         };
         let id = view.message_id;
@@ -7876,11 +8244,11 @@ impl App {
         match (newer, open.all_loaded, open.at_newest) {
             (false, false, _) => {
                 self.status = Some(lang::t("Loading older messages…").into());
-                self.load_older_messages();
+                self.load_older_messages(here);
             }
             (true, _, false) => {
                 self.status = Some(lang::t("Loading newer messages…").into());
-                self.load_newer_messages();
+                self.load_newer_messages(here);
             }
             (false, true, _) => self.status = Some(lang::t("No older photos in this chat").into()),
             (true, _, true) => self.status = Some(lang::t("No newer photos in this chat").into()),
@@ -7890,7 +8258,7 @@ impl App {
     /// Plays message `message_id`'s video message in the terminal; one
     /// that's no longer loaded, or where the terminal can't show it, opens
     /// in its app.
-    fn view_video(&mut self, message_id: i64, file: MediaFile) {
+    fn view_video(&mut self, chat_id: i64, message_id: i64, file: MediaFile) {
         if self.pepper.is_none() && !self.images.kitty() {
             self.status = Some(
                 lang::t("Video messages play in the terminal only with kitty's protocol").into(),
@@ -7905,10 +8273,12 @@ impl App {
             self.open_target(Target::File(file));
             return;
         }
-        let Some(open) = self.open.as_mut() else {
+        let Some(here) = self.pane_showing(chat_id) else {
             return;
         };
-        let chat_id = open.chat_id;
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
+            return;
+        };
         let view = match open.messages.get(&message_id) {
             Some(msg) => VideoView::of(
                 chat_id,
@@ -8033,7 +8403,7 @@ impl App {
         // The "large" size, and notes with no cells to play in, take the
         // whole window, as Enter does.
         if self.settings.video_note_size == VideoNoteSize::Large || msg.preview.is_none() {
-            self.view_video(message_id, file);
+            self.view_video(chat_id, message_id, file);
             return;
         }
         if self.pepper.is_none() && !self.images.kitty() {
@@ -8196,7 +8566,7 @@ impl App {
     /// someone: its sender sees it was, as in Telegram's apps.
     fn played_video(&mut self, chat_id: i64, message_id: i64) {
         self.tg.open_content(chat_id, message_id);
-        if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
+        for open in self.shown_of(chat_id) {
             open.set_opened(message_id);
         }
     }
@@ -8204,7 +8574,7 @@ impl App {
     /// `O` on a message: its file shows in the file manager, picked where
     /// the manager takes the hint. Downloads it first if it isn't here yet.
     fn reveal_selected_file(&mut self) {
-        let Some(open) = self.open.as_ref() else {
+        let Some(open) = self.focused() else {
             return;
         };
         let msg = open.cursor_id().and_then(|id| open.messages.get(&id));
@@ -8266,10 +8636,10 @@ impl App {
         });
     }
 
-    /// Plays voice message `message_id` of the open chat, or pauses it if
-    /// it's the one playing.
-    fn play_voice(&mut self, message_id: i64, file_id: i32) {
-        let Some(open) = self.open.as_ref() else {
+    /// Plays voice message `message_id` of chat `chat_id`, in the chat or
+    /// its comments, or pauses it if it's the one playing.
+    fn play_voice(&mut self, chat_id: i64, message_id: i64, file_id: i32) {
+        let Some(open) = self.showing(chat_id) else {
             return;
         };
         if self.over_ssh {
@@ -8350,9 +8720,11 @@ impl App {
         ));
     }
 
-    /// A popup, a prompt or the composer is taking keys.
+    /// A popup, a prompt or a box to write in is taking keys. The comments
+    /// are the same pane in a popup as beside the chat: what has their keys
+    /// is what's over them.
     fn busy(&self) -> bool {
-        self.over_panes() || self.focus == Focus::Input
+        self.over_comments() || self.focus.is_insert()
     }
 
     /// The toast slides in and out. Not where sixel or iTerm2 pictures may
@@ -8364,13 +8736,53 @@ impl App {
 
     /// A popup, a prompt or resize mode takes keys before the panes.
     pub fn over_panes(&self) -> bool {
-        self.popup_open() || self.prompt.is_some() || self.resizing.is_some()
+        self.comments_popup() || self.over_comments()
+    }
+
+    /// A popup other than the comments', a prompt or resize mode takes keys
+    /// before the panes and the comments.
+    fn over_comments(&self) -> bool {
+        self.popup_over_comments() || self.prompt.is_some() || self.resizing.is_some()
     }
 
     /// A popup is up over the panes, taking keys first. Every popup is in
     /// this list and closes in [`App::close_popups`], so nothing that asks
     /// whether one is up can miss one.
     pub fn popup_open(&self) -> bool {
+        self.comments_popup() || self.popup_over_comments()
+    }
+
+    /// Where the comments' pictures are on screen: their post, whether in
+    /// a popup, and whether the post over them there has the keys, which
+    /// makes its box bigger; `None` out of sight.
+    pub fn comments_shown(&self) -> Option<((i64, i64), bool, bool)> {
+        let comments = self.comments.as_ref()?;
+        let popup = self.comments_popup();
+        (comments.beside || popup).then_some((comments.post, popup, self.reading_post()))
+    }
+
+    /// The comments are a popup over the chat: they have the keys, and the
+    /// window has no room for them beside it, or the settings want one.
+    pub fn comments_popup(&self) -> bool {
+        self.focus.in_comments() && self.comments.as_ref().is_some_and(|c| !c.beside)
+    }
+
+    /// The comments' popup shows their post over them, for Tab to give the
+    /// keys to: once it was seen loaded ([`crate::comments::Comments::about`]).
+    pub fn post_over_comments(&self) -> bool {
+        self.comments_popup() && self.comments.as_ref().is_some_and(|c| c.about.is_some())
+    }
+
+    /// The keys are on the post over the comments' popup, which only it
+    /// shows ([`crate::comments::Comments::on_post`]): they scroll it.
+    pub fn reading_post(&self) -> bool {
+        self.focus == Focus::Comments
+            && self.post_over_comments()
+            && self.comments.as_ref().is_some_and(|c| c.on_post)
+    }
+
+    /// A popup other than the comments' is up, over them if they're one.
+    pub fn popup_over_comments(&self) -> bool {
         self.confirm.is_some()
             || self.notice.is_some()
             || self.settings_menu.is_some()
@@ -8439,7 +8851,12 @@ impl App {
                         Confirmed::OpenLink(url) => {
                             self.open_externally(Outside::Link(&url));
                         }
-                        Confirmed::Edit { id, text } => self.start_edit(id, text),
+                        // In the pane it was asked in, if it still has the keys.
+                        Confirmed::Edit { chat_id, id, text } => {
+                            if self.focused().is_some_and(|o| o.chat_id == chat_id) {
+                                self.start_edit(id, text);
+                            }
+                        }
                         Confirmed::Join { chat_id, .. } => self.tg.join_chat(chat_id),
                         Confirmed::Leave(chat_id) => self.tg.leave_chat(chat_id),
                         Confirmed::ReadChat { chat_id, topic } => {
@@ -8507,7 +8924,7 @@ impl App {
     /// `y`: copies what's in the message under the cursor, like Telegram's
     /// Copy. With links or media as well as text, a menu asks which.
     fn copy_selected(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some(msg) = open.cursor_id().and_then(|id| open.messages.get(&id)) else {
@@ -8557,7 +8974,7 @@ impl App {
     /// copy once it comes. A public chat's opens in any browser; others'
     /// open in Telegram's apps, for people in the chat.
     fn copy_message_link(&mut self) {
-        let Some(open) = &self.open else {
+        let Some(open) = self.focused() else {
             return;
         };
         let Some(id) = open.cursor_id() else {
@@ -8596,6 +9013,222 @@ impl App {
         }
     }
 
+    /// Every pane of messages shown: the chat open, and the comments.
+    fn shown(&mut self) -> impl Iterator<Item = &mut OpenChat> {
+        let comments = self.comments.as_mut().and_then(|c| c.pane_mut());
+        self.open.as_mut().into_iter().chain(comments)
+    }
+
+    /// Where chat `chat_id`'s messages are shown: the chat open, and the
+    /// comments beside it, which are messages of the discussion group.
+    fn shown_of(&mut self, chat_id: i64) -> impl Iterator<Item = &mut OpenChat> {
+        self.shown().filter(move |o| o.chat_id == chat_id)
+    }
+
+    /// What the replies shown answer, where it isn't loaded: asked of TDLib
+    /// once each, after the frame that showed them.
+    fn ask_replied(&mut self) {
+        let comments = self.comments.as_mut().map(|c| &mut c.open);
+        for open in self.open.as_mut().into_iter().chain(comments) {
+            for id in open.missing_replied() {
+                self.tg.get_replied_message(open.chat_id, id);
+            }
+        }
+    }
+
+    /// `c`: a channel post's comments, in a pane beside its messages, once
+    /// TDLib says where they are. The keys go there.
+    fn open_comments(&mut self) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        // In an album, the count is on whichever photo Telegram gave it.
+        let Some(id) = open.commented() else {
+            self.status = Some(lang::t("Only channel posts that take comments have them").into());
+            return;
+        };
+        let post = (open.chat_id, id);
+        if self.comments.as_ref().is_some_and(|c| c.post == post) {
+            self.focus = Focus::Comments;
+            // Their first page failed: it's asked for again.
+            if self
+                .comments
+                .as_ref()
+                .is_some_and(|c| c.thread.is_some() && c.open.messages.is_empty())
+            {
+                self.load_older_messages(Pane::Comments);
+            }
+            return;
+        }
+        // Another post's go, but not their group, which may be this one's.
+        let kept = (self.comments.as_mut()).and_then(|c| c.group().inspect(|_| c.forget_group()));
+        self.close_comments();
+        self.focus = Focus::Comments;
+        let beside = !self.settings.comments_in_popup;
+        let mut comments = crate::comments::Comments::new(post, beside);
+        comments.kept = kept;
+        self.comments = Some(comments);
+        self.tg.comment_thread(post.0, post.1);
+    }
+
+    /// The keys go back to the post's messages, and TDLib stops sending
+    /// what happens in their group, which `on_comment_thread` asked for.
+    fn close_comments(&mut self) {
+        let comments = self.comments.take();
+        // What's written in their box waits for `c` on their post again.
+        if let Some(c) = comments.as_ref().filter(|c| c.thread.is_some()) {
+            match c.open.written().0 {
+                text if text.is_empty() || c.gone => self.comment_drafts.remove(&c.post),
+                text => {
+                    self.status = Some(
+                        lang::t("What you wrote in the comments waits for c on their post").into(),
+                    );
+                    self.comment_drafts.insert(c.post, text)
+                }
+            };
+        }
+        // Nothing of theirs plays on with no bubble left to pause it from.
+        if (comments.as_ref()).is_some_and(|c| self.player.playback(c.open.chat_id).is_some()) {
+            self.player.stop();
+        }
+        if let Some(group) = comments.and_then(|c| c.group()) {
+            self.tg.close_chat(group);
+        }
+        // A link coming after they closed would replace what was copied since.
+        if self
+            .linking
+            .is_some_and(|(chat, _)| self.showing(chat).is_none())
+        {
+            self.linking = None;
+        }
+        if self.focus.in_comments() {
+            // What's over them was opened from them; the files of an `a`
+            // would go into the chat's composer.
+            self.close_pane_popups();
+            self.prompt.take_if(|p| p.kind == PromptKind::Attach);
+            self.focus = Focus::Messages;
+        }
+    }
+
+    /// The keys are in comments TDLib hasn't placed yet ([`Comments::pane`]),
+    /// which it says: nothing can be written, attached or pasted there.
+    fn comments_unplaced(&mut self) -> bool {
+        let unplaced =
+            self.in_comments() && self.comments.as_ref().is_some_and(|c| c.thread.is_none());
+        if unplaced {
+            self.status = Some(lang::t("Still asking Telegram where the comments are").into());
+        }
+        unplaced
+    }
+
+    /// The keys are in comments whose post was deleted ([`App::post_gone`]):
+    /// nothing more goes out from their box, not even that you're typing.
+    fn in_gone_comments(&self) -> bool {
+        self.in_comments() && self.comments.as_ref().is_some_and(|c| c.gone)
+    }
+
+    /// [`App::in_gone_comments`], which it says.
+    fn refused_post_gone(&mut self) -> bool {
+        let gone = self.in_gone_comments();
+        if gone {
+            self.status = Some(lang::t("Its post was deleted: Esc closes the comments").into());
+        }
+        gone
+    }
+
+    /// Their post was deleted. Not while you write in their box: what you
+    /// type would land in the chat as commands. They close as you leave it.
+    fn post_gone(&mut self) {
+        let Some(comments) = self.comments.as_mut() else {
+            return;
+        };
+        comments.gone = true;
+        match self.focus == Focus::CommentInput {
+            true => {
+                self.set_typing(false);
+                self.status = Some(lang::t("Its post was deleted: Esc closes the comments").into())
+            }
+            false => self.close_comments(),
+        }
+    }
+
+    /// Where the comments `c` asked for are: their newest page is asked for.
+    fn on_comment_thread(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        thread: Result<(i64, i64), String>,
+    ) {
+        let Some(comments) = self
+            .comments
+            .as_mut()
+            .filter(|c| c.post == (chat_id, message_id) && c.thread.is_none())
+        else {
+            return;
+        };
+        match thread {
+            Ok((group, thread_id)) => {
+                let kept = comments.kept.take();
+                comments.found(group, thread_id);
+                if let Some(text) = self.comment_drafts.remove(&comments.post) {
+                    comments.open.composer.insert_str(text);
+                }
+                // TDLib sends what happens in a group you're not in, as new
+                // comments, only while it's open.
+                if kept != Some(group) {
+                    if let Some(kept) = kept {
+                        self.tg.close_chat(kept);
+                    }
+                    self.tg.open_chat(group);
+                }
+                self.load(Pane::Comments, Page::Latest);
+            }
+            Err(why) => {
+                self.close_comments();
+                self.status = Some(lang::f("No comments: {why}", &[("why", &why)]));
+            }
+        }
+    }
+
+    /// A message Telegram refused goes back where it was written, if that's
+    /// still open and empty there, as it was before Telegram answered.
+    fn give_back(&mut self, place: (i64, Option<Topic>), unsent: Unsent, why: &str) {
+        // Listed again, by what's there now: they go only on another Enter.
+        let files: Vec<Attachment> = (unsent.files.iter())
+            .filter_map(|f| self.clipboard.attachment(Path::new(f)).ok())
+            .collect();
+        let missing = unsent.files.len() - files.len();
+        let empty = |o: &OpenChat| o.composer.is_empty() && o.attachments.is_empty();
+        let written = (self.shown_of(place.0))
+            .find(|o| o.destination() == place && empty(o) && o.editing.is_none());
+        let given = written.map(|open| {
+            open.composer.insert_str(unsent.text);
+            open.attachments.extend(files);
+            open.as_files = unsent.as_files && !open.attachments.is_empty();
+            // Answering it again only if it's still there, and nothing else was picked.
+            if open.reply.is_none()
+                && let Some(id) = unsent.reply_to
+                && let Some(msg) = open.messages.get(&id)
+            {
+                open.reply = Some(Replied::new(id, msg));
+            }
+        });
+        let given = given.is_some();
+        self.status = Some(match given {
+            true if missing > 0 => lang::n(
+                missing as i64,
+                "Not sent ({why}): it's back where you wrote it, but for {n} file that's gone",
+                "Not sent ({why}): it's back where you wrote it, but for {n} files that are gone",
+                &[("why", &why)],
+            ),
+            true => lang::f(
+                "Not sent ({why}): it's back where you wrote it",
+                &[("why", &why)],
+            ),
+            false => format!("{}{why}", lang::t("Message not sent: ")),
+        });
+    }
+
     /// A message's id changed, as it does once it's sent: what's open about
     /// it stays about it, so an edit or a deletion still closes it.
     fn renumber(&mut self, chat_id: i64, old_id: i64, id: i64) {
@@ -8620,7 +9253,7 @@ impl App {
     /// part of it with vim's motions and copy that. In an album, the photo
     /// sent with the caption, as for `e`.
     fn open_text_select(&mut self) {
-        let Some(open) = self.open.as_mut() else {
+        let Some(open) = self.focused_mut() else {
             return;
         };
         let Some((id, msg)) = open.caption_holder() else {
@@ -8743,7 +9376,7 @@ impl App {
             // unannounced.
             Happened::Started if news.tell => {
                 self.tg.open_content(news.chat_id, news.message_id);
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == news.chat_id) {
+                for open in self.shown_of(news.chat_id) {
                     open.set_opened(news.message_id);
                     open.start_timer(news.message_id, SystemTime::now());
                 }
@@ -8769,7 +9402,10 @@ impl App {
     /// composer isn't editing a message, which can't take any. Says why not
     /// in the status bar.
     fn can_attach(&mut self) -> bool {
-        match &self.open {
+        if self.comments_unplaced() {
+            return false;
+        }
+        match self.focused() {
             None => false,
             Some(open) if open.editing.is_some() => {
                 self.status = Some(lang::t("Files can't be added to an edit").into());
@@ -8787,12 +9423,13 @@ impl App {
         if !self.can_attach() {
             return 0;
         }
-        let Some(open) = self.open.as_mut() else {
+        let (writing, here) = (self.writing(), self.focused_pane());
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return 0;
         };
         let mut added = 0;
         for path in paths {
-            match Attachment::new(&path) {
+            match self.clipboard.attachment(&path) {
                 Ok(attachment) => {
                     open.attachments.push(attachment);
                     added += 1;
@@ -8804,7 +9441,7 @@ impl App {
             return 0;
         }
         open.dropped = pasted.map(|text| Dropped { text, count: added });
-        self.focus = Focus::Input;
+        self.focus = writing;
         added
     }
 
@@ -8812,24 +9449,22 @@ impl App {
     /// to files are attached, which Ctrl-z undoes; other text is typed in
     /// Insert mode. While editing, it's all text.
     fn on_paste(&mut self, text: String) {
-        let editing = self.open.as_ref().is_some_and(|o| o.editing.is_some());
+        let editing = self.focused().is_some_and(|o| o.editing.is_some());
         if !editing && let Some(paths) = attach::pasted_paths(&text) {
             self.attach(paths, Some(text));
             return;
         }
         // In a secret chat, a paste meant for the message isn't sent to
         // Telegram's servers as a sticker search: it goes in the message.
-        if self.focus == Focus::Input
+        let writing = self.focus.is_insert();
+        if writing
             && self
-                .open
-                .as_ref()
+                .focused()
                 .is_some_and(|o| self.chats.is_secret(o.chat_id))
         {
             self.stickers = None;
         }
-        if self.focus == Focus::Input
-            && let Some(panel) = self.stickers.as_mut()
-        {
+        if writing && let Some(panel) = self.stickers.as_mut() {
             // Into the sticker search: pasting an emoji is a quick way to
             // find stickers for it.
             let before = panel.search_query();
@@ -8838,16 +9473,18 @@ impl App {
             self.find_stickers(before);
             return;
         }
-        if self.focus == Focus::Input {
-            self.composer.insert_str(text.replace('\r', ""));
-            self.on_composer_edit();
+        if writing {
+            self.edit_composer(|c| c.insert_str(text.replace('\r', "")));
         }
     }
 
     /// `p` and Ctrl-v: what's on the system clipboard goes in the message,
     /// once it's been read off the UI thread (`on_pasted`).
     fn paste_clipboard(&mut self) {
-        let Some(open) = &self.open else {
+        if self.comments_unplaced() {
+            return;
+        }
+        let Some(open) = self.focused() else {
             return;
         };
         // Over SSH the system clipboard is the other computer's. The
@@ -8859,25 +9496,28 @@ impl App {
             );
             return;
         }
-        self.clipboard.paste(open.place());
+        self.clipboard.paste(open.destination());
         self.pasting = true;
     }
 
     fn on_pasted(&mut self, pasted: Pasted) {
         self.pasting = false;
-        // Not into another chat or topic than the one it was meant for.
-        if self.open.as_ref().is_none_or(|o| o.place() != pasted.place) {
+        // Not into another chat, topic or comments than it was meant for.
+        if self
+            .focused()
+            .is_none_or(|o| o.destination() != pasted.place)
+        {
             return;
         }
         // Nor into Insert mode once the keys went to the chats or topics,
         // where an Enter meant to open one would send it.
-        if !matches!(self.focus, Focus::Messages | Focus::Input) {
+        if !self.in_pane() {
             self.status =
                 Some(lang::t("The paste came after you left the messages: p pastes again").into());
             return;
         }
         // Nor under a popup or a prompt, out of sight or taking the Enter.
-        if self.over_panes() {
+        if self.over_comments() {
             self.status = Some(
                 lang::t("The paste came while something else was open: p pastes again").into(),
             );
@@ -8896,15 +9536,10 @@ impl App {
                 self.attach(paths, None);
             }
             Ok(Paste::Image(path)) => {
-                // Not the made-up name it was saved under.
-                if self.attach(vec![path], None) == 1
-                    && let Some(last) = self.open.as_mut().and_then(|o| o.attachments.last_mut())
-                {
-                    last.name = lang::t("Pasted image").into();
-                }
+                self.attach(vec![path], None);
             }
             Ok(Paste::Text(text)) => {
-                self.focus = Focus::Input;
+                self.focus = self.writing();
                 self.on_paste(text);
             }
             Err(e) => self.status = Some(e),
@@ -8914,7 +9549,8 @@ impl App {
     /// Ctrl-t: the attached photos go as files, uncompressed and with their
     /// names, or back to photos.
     fn toggle_as_files(&mut self) {
-        let Some(open) = self.open.as_mut() else {
+        let here = self.focused_pane();
+        let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
         };
         if open.attachments.iter().any(|a| a.kind.is_photo()) {
@@ -8928,11 +9564,10 @@ impl App {
     /// Ctrl-z: files a paste just attached go back to being the text that
     /// was pasted, for a path that was meant to be sent as words.
     fn undo_drop(&mut self) {
-        let Some(text) = self.open.as_mut().and_then(OpenChat::undo_drop) else {
+        let Some(text) = self.focused_mut().and_then(OpenChat::undo_drop) else {
             return;
         };
-        self.composer.insert_str(text.replace('\r', ""));
-        self.on_composer_edit();
+        self.edit_composer(|c| c.insert_str(text.replace('\r', "")));
     }
 
     fn on_decoded(&mut self, decoded: Decoded) {
@@ -9234,6 +9869,9 @@ impl App {
             }
             SettingsMenu::AFTER_SEND => settings.normal_after_send = !settings.normal_after_send,
             SettingsMenu::WRAP_COMPOSER => settings.wrap_composer = !settings.wrap_composer,
+            SettingsMenu::COMMENTS_POPUP => {
+                settings.comments_in_popup = !settings.comments_in_popup;
+            }
             SettingsMenu::SOUND_FOCUSED => {
                 settings.sound_when_focused = !settings.sound_when_focused;
             }
@@ -9257,22 +9895,23 @@ impl App {
         }
     }
 
-    fn load_older_messages(&mut self) {
-        let Some(open) = self.open.as_mut() else {
+    /// The page before the oldest message loaded in `pane`, or its newest
+    /// page with none loaded, as one that failed.
+    fn load_older_messages(&mut self, pane: Pane) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         if open.loading.is_some() || open.all_loaded {
             return;
         }
         let page = open.oldest_id().map_or(Page::Latest, Page::Older);
-        open.loading = Some(page);
-        self.tg
-            .load_history(open.chat_id, open.topic, page, HISTORY_PAGE);
+        self.load(pane, page);
     }
 
-    /// Only needed after jumping to an old message.
-    fn load_newer_messages(&mut self) {
-        let Some(open) = self.open.as_mut() else {
+    /// Only needed after jumping to an old message, or once too many came
+    /// in to take them all.
+    fn load_newer_messages(&mut self, pane: Pane) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         if open.loading.is_some() || open.at_newest {
@@ -9281,14 +9920,22 @@ impl App {
         let Some(newest) = open.newest_id() else {
             return;
         };
-        let page = Page::Newer(newest);
-        open.loading = Some(page);
-        self.tg
-            .load_history(open.chat_id, open.topic, page, HISTORY_PAGE);
+        self.load(pane, Page::Newer(newest));
     }
 
-    fn move_message_cursor(&mut self, delta: isize) {
-        let Some(open) = self.open.as_mut() else {
+    /// Asks for `page` of what `pane` shows, which the answer is then kept
+    /// for ([`App::on_history`]).
+    fn load(&mut self, pane: Pane, page: Page) {
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        open.loading = Some(page);
+        let (chat_id, topic) = open.destination();
+        self.tg.load_history(chat_id, topic, page, HISTORY_PAGE);
+    }
+
+    fn move_message_cursor(&mut self, pane: Pane, delta: isize) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         // Moved by hand: no page loading later takes the cursor away.
@@ -9296,7 +9943,7 @@ impl App {
         // `G` goes to the real newest message, not the newest loaded one.
         if delta == isize::MAX && (!open.at_newest || matches!(open.loading, Some(Page::Around(_))))
         {
-            self.jump_to_newest();
+            self.jump_to_newest(pane);
             return;
         }
         let Some(index) = open.move_cursor(delta) else {
@@ -9304,18 +9951,18 @@ impl App {
         };
         let len = open.messages.len();
         if index < LOAD_AHEAD {
-            self.load_older_messages();
+            self.load_older_messages(pane);
         }
         if index + LOAD_AHEAD >= len {
-            self.load_newer_messages();
+            self.load_newer_messages(pane);
         }
     }
 
     /// A wheel turn over the history: scrolls `lines` lines, the cursor and
     /// history loading following as after `j` and `k`
     /// ([`OpenChat::scroll_lines`]).
-    fn wheel_messages(&mut self, lines: isize) {
-        let Some(open) = self.open.as_mut() else {
+    fn wheel_messages(&mut self, pane: Pane, lines: isize) {
+        let Some(open) = self.pane_mut(pane) else {
             return;
         };
         // Moved by hand: no page loading later takes the cursor away.
@@ -9325,10 +9972,10 @@ impl App {
         };
         let len = open.messages.len();
         if top < LOAD_AHEAD {
-            self.load_older_messages();
+            self.load_older_messages(pane);
         }
         if bottom + LOAD_AHEAD >= len {
-            self.load_newer_messages();
+            self.load_newer_messages(pane);
         }
     }
 
@@ -9496,6 +10143,9 @@ impl App {
     /// `:poll`: starts the wizard that asks for the poll's question, then
     /// its answers one at a time, then its flags, in the status bar prompt.
     fn start_poll(&mut self) {
+        if self.refused_in_comments(Command::Poll) {
+            return;
+        }
         let Some(open) = &self.open else {
             self.status = Some(lang::t("Open a chat to make a poll in").into());
             return;
@@ -9545,7 +10195,7 @@ impl App {
                     if let Some(open) = &self.open {
                         self.tg.send_poll(
                             open.chat_id,
-                            open.topic,
+                            open.topic.map(Topic::Forum),
                             draft.question,
                             draft.answers,
                             flags.anonymous,
@@ -9553,7 +10203,7 @@ impl App {
                         );
                     }
                     // As for a message: down to watch it arrive.
-                    self.jump_to_newest();
+                    self.jump_to_newest(Pane::Chat);
                     return;
                 }
                 Err(why) => Err(why),
@@ -10069,6 +10719,19 @@ fn login_screen(step: LoginStep) -> Screen {
     Screen::Login(Box::new(Login::new(step)))
 }
 
+/// [`App::pane_mut`], borrowing only these fields of the app, so the
+/// others can be used alongside.
+fn pane_of<'a>(
+    open: &'a mut Option<OpenChat>,
+    comments: &'a mut Option<crate::comments::Comments>,
+    pane: Pane,
+) -> Option<&'a mut OpenChat> {
+    match pane {
+        Pane::Chat => open.as_mut(),
+        Pane::Comments => comments.as_mut().and_then(|c| c.pane_mut()),
+    }
+}
+
 pub fn new_composer() -> TextArea<'static> {
     let mut composer = TextArea::default();
     composer.set_cursor_line_style(Style::default());
@@ -10167,6 +10830,10 @@ mod tests {
             saved().video_note_size,
             crate::settings::VideoNoteSize::Medium
         );
+        press(&mut app, KeyCode::Char('j'), none);
+        assert_eq!(selected(&app), SettingsMenu::COMMENTS_POPUP);
+        press(&mut app, KeyCode::Enter, none);
+        assert!(saved().comments_in_popup);
         press(&mut app, KeyCode::Char('j'), none);
         assert_eq!(selected(&app), SettingsMenu::CORNERS);
         let rounded = app.rounded;
@@ -10410,7 +11077,12 @@ mod tests {
     /// The screen at `width` columns, one char per cell, so a column is an
     /// index into its row.
     fn grid(app: &mut App, width: u16) -> Vec<Vec<char>> {
-        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        grid_of(app, width, 20)
+    }
+
+    /// [`grid`], `height` rows tall.
+    fn grid_of(app: &mut App, width: u16, height: u16) -> Vec<Vec<char>> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|f| ui::draw(f, app)).unwrap();
         let buf = terminal.backend().buffer();
         (0..buf.area.height)
@@ -10544,7 +11216,7 @@ mod tests {
         let mut app = test_app("react-search-ctrl-letters");
         app.focus = Focus::Messages;
         let id = plain_message(&mut app);
-        let mut menu = ReactMenu::new(id, "hi".into());
+        let mut menu = ReactMenu::new(1, id, "hi".into());
         menu.set_choices(vec!["👍".into(), "❤️".into(), "🔥".into()], &[]);
         app.react_menu = Some(menu);
         press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
@@ -10571,7 +11243,7 @@ mod tests {
         let mut app = test_app("react-search-ctrl-c");
         app.focus = Focus::Messages;
         let id = plain_message(&mut app);
-        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        app.react_menu = Some(ReactMenu::new(1, id, "hi".into()));
         press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -10587,7 +11259,7 @@ mod tests {
         let mut app = test_app("react-search-under-popup");
         app.focus = Focus::Messages;
         let id = plain_message(&mut app);
-        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        app.react_menu = Some(ReactMenu::new(1, id, "hi".into()));
         press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
         app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -10617,7 +11289,7 @@ mod tests {
         let mut app = test_app("react-search-cyrillic");
         app.focus = Focus::Messages;
         let id = plain_message(&mut app);
-        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        app.react_menu = Some(ReactMenu::new(1, id, "hi".into()));
         press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('с'), KeyModifiers::NONE);
         let menu = app.react_menu.as_ref().unwrap();
@@ -12247,6 +12919,1897 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_follows_what_telegram_says_of_it_while_the_comments_are_up() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-updates");
+        app.focus = Focus::Comments;
+        let mut comments = crate::comments::Comments::new((-100, 7), true);
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        app.comments = Some(comments);
+        let comment = |id, state| types::Message {
+            is_outgoing: true,
+            sending_state: state,
+            topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                message_thread_id: 9,
+            })),
+            ..tdlib_text(-500, id, "nice post")
+        };
+        let state = |app: &App, id| {
+            let open = &app.comments.as_ref().unwrap().open;
+            open.messages.get(&id).map(|m| m.state)
+        };
+        let pending = || Some(enums::MessageSendingState::Pending(Default::default()));
+        let error = || types::Error {
+            code: 400,
+            message: "CHAT_WRITE_FORBIDDEN".into(),
+        };
+        let failed = |can_retry| {
+            Some(enums::MessageSendingState::Failed(
+                types::MessageSendingStateFailed {
+                    error: error(),
+                    can_retry,
+                    need_another_sender: false,
+                    need_another_reply_quote: false,
+                    need_drop_reply: false,
+                    required_paid_message_star_count: 0,
+                    retry_after: 0.0,
+                },
+            ))
+        };
+        let arrives = |app: &mut App, id| {
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: comment(id, pending()),
+            }));
+        };
+
+        // Sent: it's no longer on its way, under its real id.
+        arrives(&mut app, 50);
+        assert_eq!(state(&app, 50), Some(SendState::Pending));
+        app.on_update(Update::MessageSendSucceeded(
+            types::UpdateMessageSendSucceeded {
+                message: comment(51, None),
+                old_message_id: 50,
+            },
+        ));
+        assert_eq!(state(&app, 50), None);
+        assert_eq!(state(&app, 51), Some(SendState::Sent));
+
+        // Not sent: Enter sends it again, unless Telegram won't take it.
+        for (id, can_retry) in [(60, true), (70, false)] {
+            arrives(&mut app, id);
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message: comment(id + 1, failed(can_retry)),
+                old_message_id: id,
+                error: error(),
+            }));
+            assert_eq!(state(&app, id), None);
+            assert_eq!(state(&app, id + 1), Some(SendState::Failed { can_retry }));
+            app.status = None;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let refused = app.status.take();
+            assert_eq!(refused.is_none(), can_retry, "{refused:?}");
+        }
+
+        // Edited, reacted to, deleted.
+        app.on_update(Update::MessageContent(types::UpdateMessageContent {
+            chat_id: -500,
+            message_id: 51,
+            new_content: tdlib_text(-500, 51, "great post").content,
+        }));
+        app.on_update(Update::MessageEdited(types::UpdateMessageEdited {
+            chat_id: -500,
+            message_id: 51,
+            edit_date: 1,
+            reply_markup: None,
+        }));
+        let msg = &app.comments.as_ref().unwrap().open.messages[&51];
+        assert_eq!((msg.text.as_str(), msg.edited), ("great post", true));
+        app.on_update(Update::DeleteMessages(types::UpdateDeleteMessages {
+            chat_id: -500,
+            message_ids: vec![51],
+            is_permanent: true,
+            from_cache: false,
+        }));
+        assert_eq!(state(&app, 51), None);
+        assert_eq!(state(&app, 61), Some(SendState::Failed { can_retry: true }));
+    }
+
+    #[test]
+    fn y_copies_a_comment_unless_its_group_doesnt_allow_copying() {
+        let mut app = test_app("comments-copy");
+        app.focus = Focus::Comments;
+        let mut comments = crate::comments::Comments::new((-100, 7), true);
+        comments.found(-500, 9);
+        comments.open.loading = None;
+        comments
+            .open
+            .add_page(Page::Latest, crate::messages::tests::page(1..=3));
+        app.comments = Some(comments);
+        app.toast = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let copied = app.toast.take().map(|t| t.detail);
+        assert_eq!(copied.as_deref(), Some("message 3"));
+
+        let comments = app.comments.as_mut().unwrap();
+        comments.open.messages.get_mut(&3).unwrap().saveable = false;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.toast.is_none(), "nothing copied");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This chat doesn't allow copying its messages")
+        );
+        assert!(app.comments.is_some(), "the comments stay up");
+
+        // In an album, the caption is on the photo sent with it.
+        let comments = app.comments.as_mut().unwrap();
+        for id in [1, 2] {
+            let msg = comments.open.messages.get_mut(&id).unwrap();
+            msg.album = 7;
+            msg.source_text.clear();
+            msg.preview = Some(crate::messages::Preview {
+                file_id: id as i32,
+                width: 800,
+                height: 600,
+                thumbnail: None,
+                look: crate::messages::Look::Photo,
+            });
+        }
+        let captioned = comments.open.messages.get_mut(&1).unwrap();
+        captioned.source_text = "the caption".into();
+        comments.open.selected = Some(2);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let copied = app.toast.take().map(|t| t.detail);
+        assert_eq!(copied.as_deref(), Some("the caption"));
+    }
+
+    #[test]
+    fn c_shows_a_channel_posts_comments_beside_the_chat_and_i_writes_one() {
+        let mut app = test_app("comments");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let channel = open.chat_id;
+        let post = *open.messages.keys().next().unwrap();
+        open.selected = Some(post);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        assert!(app.comments.is_none(), "a message that takes none");
+        assert!(app.status.take().is_some());
+
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&post).unwrap().comments = Some(3);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let thread = |app: &App| app.comments.as_ref().and_then(|c| c.thread);
+        assert_eq!(thread(&app), None, "asked where they are");
+        let found = |message_id| TgEvent::CommentThread {
+            chat_id: channel,
+            message_id,
+            thread: Ok((-500, 9)),
+        };
+        app.on_tg(found(post + 1));
+        assert_eq!(thread(&app), None, "another post's answer");
+        app.on_tg(found(post));
+        assert_eq!(thread(&app), Some((-500, 9)));
+        assert_eq!(app.focus, Focus::Comments, "the keys go to them");
+        assert_eq!(
+            app.comments.as_ref().unwrap().open.loading,
+            Some(Page::Latest)
+        );
+
+        // An answer to another page is dropped; the one asked for shows.
+        app.on_tg(TgEvent::History {
+            chat_id: -500,
+            topic: Some(Topic::Thread(9)),
+            page: Page::Older(1),
+            messages: Some(Vec::new()),
+        });
+        let comments = app.comments.as_mut().unwrap();
+        assert_eq!(comments.open.loading, Some(Page::Latest));
+        comments.open.loading = None;
+        comments
+            .open
+            .add_page(Page::Latest, crate::messages::tests::page(1..=3));
+        let screen: Vec<String> = grid(&mut app, 120)
+            .into_iter()
+            .map(|r| r.into_iter().collect())
+            .collect();
+        assert!(
+            screen.iter().any(|r| r.contains("message 3")),
+            "{screen:#?}"
+        );
+        let status = screen.last().unwrap();
+        assert!(status.contains("i write a comment"), "its keys: {status}");
+
+        // `i` writes one in their own box, whose Esc leaves the comments up.
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::CommentInput);
+        assert!(app.prompt.is_none(), "not in the status bar");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.focus == Focus::Comments && app.comments.is_some());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert_eq!(app.focus, Focus::Messages, "back on the post");
+
+        // Leaving the chat takes them away, and a late answer brings nothing.
+        app.open
+            .as_mut()
+            .unwrap()
+            .messages
+            .get_mut(&post)
+            .unwrap()
+            .comments = Some(3);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        app.close_message_popups();
+        app.on_tg(found(post));
+        assert!(app.comments.is_none());
+    }
+
+    /// `c` on the open chat's first message, a post with comments, and
+    /// TDLib's answers: thread 9 of the group -500, "Discussion", whose
+    /// newest page is `comments`. Returns the channel's id and the post's.
+    fn open_comments_of_first(
+        app: &mut App,
+        comments: Vec<tdlib_rs::types::Message>,
+    ) -> (i64, i64) {
+        let post = *app.open.as_ref().unwrap().messages.keys().next().unwrap();
+        open_comments_of(app, post, comments)
+    }
+
+    /// Opens the comments of `post` in the open chat, as `c` would, in a
+    /// discussion group -500 whose thread is 9.
+    fn open_comments_of(
+        app: &mut App,
+        post: i64,
+        comments: Vec<tdlib_rs::types::Message>,
+    ) -> (i64, i64) {
+        app.focus = Focus::Messages;
+        app.chats.add_local(-500, "Discussion", None);
+        let open = app.open.as_mut().unwrap();
+        let channel = open.chat_id;
+        open.selected = Some(post);
+        open.messages.get_mut(&post).unwrap().comments = Some(comments.len() as i32);
+        press(app, KeyCode::Char('c'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::CommentThread {
+            chat_id: channel,
+            message_id: post,
+            thread: Ok((-500, 9)),
+        });
+        app.on_tg(TgEvent::History {
+            chat_id: -500,
+            topic: Some(Topic::Thread(9)),
+            page: Page::Latest,
+            messages: Some(comments),
+        });
+        (channel, post)
+    }
+
+    /// A comment in thread 9 of group -500 answering message `to` there.
+    fn comment_to(id: i64, to: i64, text: &str) -> tdlib_rs::types::Message {
+        use tdlib_rs::{enums, types};
+        types::Message {
+            reply_to: Some(enums::MessageReplyTo::Message(
+                types::MessageReplyToMessage {
+                    chat_id: -500,
+                    message_id: to,
+                    ..Default::default()
+                },
+            )),
+            ..tdlib_text(-500, id, text)
+        }
+    }
+
+    #[test]
+    fn comments_of_another_post_keep_their_group_open_in_tdlib_until_theirs_is_known() {
+        let mut app = test_app("comments-group-kept");
+        let ids: Vec<i64> = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .keys()
+            .copied()
+            .collect();
+        let (channel, _) = open_comments_of(&mut app, ids[0], vec![tdlib_text(-500, 1, "hi")]);
+        let group = |app: &App| app.comments.as_ref().and_then(|c| c.group());
+        assert_eq!(group(&app), Some(-500));
+        let open = app.open.as_mut().unwrap();
+        open.selected = Some(ids[1]);
+        open.messages.get_mut(&ids[1]).unwrap().comments = Some(1);
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(app.comments.as_ref().unwrap().post, (channel, ids[1]));
+        assert_eq!(group(&app), Some(-500), "not closed and opened again");
+        let thread = |group| TgEvent::CommentThread {
+            chat_id: channel,
+            message_id: ids[1],
+            thread: Ok((group, 10)),
+        };
+        app.on_tg(thread(-500));
+        assert_eq!(group(&app), Some(-500));
+        assert_eq!(app.comments.as_ref().unwrap().kept, None, "it's theirs now");
+        // Kept for one that fails, which closes it.
+        let open = app.open.as_mut().unwrap();
+        open.selected = Some(ids[2]);
+        open.messages.get_mut(&ids[2]).unwrap().comments = Some(1);
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(app.comments.as_ref().unwrap().post, (channel, ids[2]));
+        assert_eq!(group(&app), Some(-500));
+        app.on_tg(TgEvent::CommentThread {
+            chat_id: channel,
+            message_id: ids[2],
+            thread: Err("MSG_ID_INVALID".into()),
+        });
+        assert!(app.comments.is_none());
+    }
+
+    #[test]
+    fn the_comments_show_in_a_pane_beside_the_chat_yours_on_the_left_too() {
+        let mut app = test_app("comments-pane");
+        let mine = tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(-500, 2, "mine here")
+        };
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "theirs here"), mine]);
+        let screen = grid(&mut app, 160);
+        let (theirs, _) = cell_of(&screen, 0..20, "theirs here");
+        let (yours, _) = cell_of(&screen, 0..20, "mine here");
+        assert_eq!(theirs, yours, "{screen:?}");
+        // The chat stays in sight on their left; only the pane with the keys
+        // has its composer.
+        let (chat, _) = cell_of(&screen, 0..1, "Weekend Hike");
+        let (pane, _) = cell_of(&screen, 0..20, "Discussion");
+        let (composer, _) = cell_of(&screen, 0..20, "Press i to write a comment");
+        assert!(
+            chat < pane && pane < theirs && pane <= composer,
+            "{screen:?}"
+        );
+        let text: Vec<String> = screen.iter().map(|r| r.iter().collect()).collect();
+        let shows = |text: &[String], what| text.iter().any(|r: &String| r.contains(what));
+        assert!(!shows(&text, "Press i to write a message"), "{text:#?}");
+        // Back in the chat, the other way round.
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        let text = screen_rows(&mut app, 160);
+        assert!(shows(&text, "Press i to write a message"), "{text:#?}");
+        assert!(!shows(&text, "Press i to write a comment"), "{text:#?}");
+
+        // With the chat list on the right, they go on the left.
+        app.settings.chat_list_side = Side::Right;
+        let screen = grid(&mut app, 160);
+        let (chat, _) = cell_of(&screen, 0..20, "Press i to write a message");
+        let (pane, _) = cell_of(&screen, 0..20, "Discussion");
+        assert!(pane < chat, "{screen:?}");
+    }
+
+    #[test]
+    fn h_and_l_go_between_the_chat_and_its_comments_and_only_the_chat_is_read() {
+        let mut app = test_app("comments-focus");
+        let (channel, _) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(!app.looking_at(channel), "the post's chat isn't looked at");
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        assert!(app.comments.is_some(), "they stay beside it");
+        assert!(app.looking_at(channel), "nothing is over the chat");
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("l comments"), "{status}");
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Comments);
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("i write a comment"), "{status}");
+
+        // The other way round with the chat list on the right.
+        app.settings.chat_list_side = Side::Right;
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Comments);
+        let status = screen_rows(&mut app, 250).pop().unwrap();
+        assert!(status.contains("l back"), "{status}");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn a_comment_quotes_the_comment_it_answers_but_not_the_post() {
+        let mut app = test_app("comments-replies");
+        open_comments_of_first(
+            &mut app,
+            vec![
+                comment_to(2, 9, "on the post"),
+                comment_to(3, 1, "an answer"),
+            ],
+        );
+        app.ask_replied();
+        let replied = &app.comments.as_ref().unwrap().open.replied;
+        assert!(replied.contains_key(&3), "what 3 answers is asked for");
+        assert!(!replied.contains_key(&2), "the post isn't quoted");
+        app.on_tg(TgEvent::Replied {
+            chat_id: -500,
+            message_id: 3,
+            replied: Some(Box::new(tdlib_text(-500, 1, "the first comment"))),
+        });
+        let screen = screen_rows(&mut app, 160);
+        assert!(
+            screen.iter().any(|r| r.contains("the first comment")),
+            "{screen:#?}"
+        );
+        assert!(
+            !screen.iter().any(|r| r.contains("Loading…")),
+            "{screen:#?}"
+        );
+    }
+
+    #[test]
+    fn the_comments_go_with_their_post() {
+        let mut app = test_app("comments-post-deleted");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let deleted = |chat_id, message_ids| {
+            Update::DeleteMessages(tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids,
+                is_permanent: true,
+                from_cache: false,
+            })
+        };
+        app.on_update(deleted(channel, vec![post + 1000]));
+        assert!(app.comments.is_some(), "another post went");
+        app.on_update(deleted(channel, vec![post]));
+        assert!(app.comments.is_none());
+        assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn a_click_on_a_comment_takes_the_keys_there() {
+        let mut app = test_app("comments-click");
+        open_comments_of_first(
+            &mut app,
+            vec![
+                tdlib_text(-500, 1, "first one"),
+                tdlib_text(-500, 2, "second one"),
+            ],
+        );
+        app.focus = Focus::Messages;
+        let screen = grid(&mut app, 160);
+        let click = |at| mouse_at(MouseEventKind::Down(MouseButton::Left), at);
+        app.on_mouse(click(cell_of(&screen, 0..20, "first one")));
+        assert_eq!(app.focus, Focus::Comments);
+        let open = &app.comments.as_ref().unwrap().open;
+        assert_eq!(open.selected, Some(1));
+        // A second click on it opens it, as in the chat.
+        let rows = |app: &App| app.mouse.comment_rows.clone();
+        let (from, _, _) = rows(&app).into_iter().find(|r| r.2 == 1).unwrap();
+        let comments = app.mouse.comments.unwrap();
+        app.on_mouse(click((comments.x + 3, from)));
+        assert_eq!(app.focus, Focus::Comments);
+        let said = "Nothing to open in this message";
+        assert_eq!(app.status.take().as_deref(), Some(said), "as Enter would");
+        let (row, _, _) = app.mouse.message_rows[0];
+        app.on_mouse(click((app.mouse.history.x + 3, row)));
+        assert_eq!(app.focus, Focus::Messages, "back in the chat");
+        // Their box shows with the keys in them, where a click writes one.
+        grid(&mut app, 160);
+        assert_eq!(
+            app.mouse.comment_box, None,
+            "hidden with the keys in the chat"
+        );
+        app.on_mouse(click((comments.x + 3, from)));
+        grid(&mut app, 160);
+        let box_at = app.mouse.comment_box.unwrap();
+        app.on_mouse(click((box_at.x + 3, box_at.y + 1)));
+        assert_eq!(app.focus, Focus::CommentInput);
+    }
+
+    #[test]
+    fn in_a_narrow_window_or_when_set_the_comments_are_a_popup_over_the_chat() {
+        let mut app = test_app("comments-popup");
+        let (channel, _) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let screen = screen_rows(&mut app, 100);
+        assert!(app.popup_open(), "a popup like the others: {screen:#?}");
+        assert!(!app.looking_at(channel));
+        let (popup, chat) = (app.mouse.comments.unwrap(), app.mouse.history);
+        assert!(
+            popup.x > chat.x && popup.right() < chat.right(),
+            "over the chat: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|r| r.contains("a comment")),
+            "{screen:#?}"
+        );
+        let status = screen.last().unwrap();
+        assert!(!status.contains("h back"), "{status}");
+        // The keys stay with it until it's closed.
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Comments);
+
+        // Wide enough, it's beside the chat, unless the setting asks for a popup.
+        screen_rows(&mut app, 160);
+        assert!(!app.popup_open());
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.settings_menu.as_mut().unwrap().selected = SettingsMenu::COMMENTS_POPUP;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.settings.comments_in_popup);
+        let saved = Settings::load(&app.settings_path).unwrap();
+        assert!(saved.comments_in_popup, "saved");
+        app.settings_menu = None;
+        let screen = screen_rows(&mut app, 160);
+        assert!(app.popup_open(), "{screen:#?}");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn the_comments_are_on_the_themes_background_and_a_popups_as_a_popup() {
+        let mut app = test_app("comments-background");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let bg_at = |app: &mut App, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            terminal.draw(|f| ui::draw(f, app)).unwrap();
+            let area = app.mouse.comments.unwrap();
+            terminal.backend().buffer()[(area.x + 2, area.y + 2)].bg
+        };
+        assert_eq!(
+            bg_at(&mut app, 160),
+            app.colors.bg,
+            "as the panes beside it"
+        );
+        assert_eq!(bg_at(&mut app, 100), app.colors.popup_bg, "as other popups");
+    }
+
+    #[test]
+    fn i_writes_a_comment_in_the_comments_own_box_and_enter_sends_it() {
+        let mut app = test_app("comments-box");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let screen = grid(&mut app, 160);
+        let (pane, _) = cell_of(&screen, 0..20, "Discussion");
+        let (x, row) = cell_of(&screen, 0..20, "Press i to write a comment");
+        assert!(x >= pane, "in their pane: {screen:?}");
+        let typed = |app: &App| {
+            app.comments
+                .as_ref()
+                .unwrap()
+                .open
+                .composer
+                .lines()
+                .join("\n")
+        };
+
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::CommentInput);
+        for c in "hey".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        // Text, as typed in any layout: not the QWERTY key it sits on.
+        press(&mut app, KeyCode::Char('ж'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste(" there".into()));
+        assert_eq!(typed(&app), "heyж there");
+        assert!(
+            app.open.as_mut().unwrap().composer.is_empty(),
+            "not in the chat's composer"
+        );
+        let screen = screen_rows(&mut app, 160);
+        assert!(
+            screen[usize::from(row)].contains("heyж there"),
+            "{screen:#?}"
+        );
+        assert!(screen.last().unwrap().contains("INSERT"), "{screen:#?}");
+
+        // Ctrl-c, like Esc, leaves it for later rather than quitting.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(app.quit_deadline.is_none());
+        assert_eq!(typed(&app), "heyж there", "kept");
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(typed(&app), "", "sent");
+        assert_eq!(app.focus, Focus::CommentInput, "ready for the next");
+    }
+
+    #[test]
+    fn a_late_edit_waits_while_the_keys_are_out_of_the_messages() {
+        let mut app = test_app("comments-late-edit");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let open = app.open.as_ref().unwrap();
+        let (chat_id, id) = (open.chat_id, open.edit_target().unwrap());
+        for focus in [Focus::Comments, Focus::CommentInput, Focus::Chats] {
+            app.focus = focus;
+            app.on_editable(chat_id, id, Some(true), None);
+            let status = app.status.take().unwrap_or_default();
+            assert!(status.starts_with("The edit came after"), "{status}");
+            assert_eq!(app.focus, focus, "the keys stay");
+            assert!(
+                app.open.as_mut().unwrap().composer.is_empty()
+                    && app.open.as_ref().unwrap().editing.is_none()
+            );
+        }
+        app.focus = Focus::Messages;
+        app.on_editable(chat_id, id, Some(true), None);
+        assert_eq!(app.focus, Focus::Input, "in the messages, it's edited");
+    }
+
+    #[test]
+    fn a_click_out_of_the_composer_leaves_insert_mode_as_esc_does() {
+        let mut app = test_app("click-out-of-insert");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        grid(&mut app, 160);
+        let click = |at| mouse_at(MouseEventKind::Down(MouseButton::Left), at);
+        let typing = |app: &mut App| {
+            app.focus = Focus::Input;
+            app.typing = Some(((chat_id, None), Instant::now()));
+        };
+        typing(&mut app);
+        let comments = app.mouse.comments.unwrap();
+        let &(row, _, _) = app.mouse.comment_rows.first().unwrap();
+        app.on_mouse(click((comments.x + 3, row)));
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(app.typing.is_none(), "the chat is told you stopped");
+
+        // So does one on the chat's own row in the list.
+        typing(&mut app);
+        let &(row, _, _) = app.mouse.chat_rows.iter().find(|r| r.2 == chat_id).unwrap();
+        app.on_mouse(click((app.mouse.chats.x + 3, row)));
+        assert_eq!(app.focus, Focus::Chats);
+        assert!(app.typing.is_none());
+    }
+
+    #[test]
+    fn comments_whose_first_page_fails_stay_up_and_c_asks_again() {
+        let mut app = test_app("comments-failed");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let (channel, post) = (open.chat_id, *open.messages.keys().next().unwrap());
+        open.selected = Some(post);
+        open.messages.get_mut(&post).unwrap().comments = Some(2);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::CommentThread {
+            chat_id: channel,
+            message_id: post,
+            thread: Ok((-500, 9)),
+        });
+        let failed = |page| TgEvent::History {
+            chat_id: -500,
+            topic: Some(Topic::Thread(9)),
+            page,
+            messages: None,
+        };
+        // Writing one meanwhile, which can still be sent.
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        app.on_tg(failed(Page::Latest));
+        assert_eq!(app.focus, Focus::CommentInput, "the keys stay in their box");
+        let comments = app.comments.as_ref().expect("still up");
+        assert_eq!(comments.open.composer.lines(), ["o"]);
+        assert_eq!(comments.open.loading, None);
+        // Back in the chat, `c` asks for them again.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let comments = app.comments.as_ref().unwrap();
+        assert_eq!(comments.open.loading, Some(Page::Latest), "asked again");
+
+        // An older page that fails leaves them up, to be asked for again.
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        app.comments.as_mut().unwrap().open.loading = Some(Page::Older(1));
+        app.on_tg(failed(Page::Older(1)));
+        let comments = app.comments.as_ref().expect("still up");
+        assert_eq!(comments.open.loading, None);
+    }
+
+    #[test]
+    fn the_comments_title_doesnt_say_who_types_elsewhere_in_the_group() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-typing");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let maya = enums::MessageSender::User(types::MessageSenderUser { user_id: 2 });
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        for chat in [-500, chat_id] {
+            app.chats
+                .set_action(chat, None, &maya, &enums::ChatAction::Typing);
+        }
+        let screen = grid(&mut app, 160);
+        let (pane, top) = cell_of(&screen, 0..20, "Discussion");
+        let title: String = screen[usize::from(top)][usize::from(pane)..]
+            .iter()
+            .collect();
+        assert!(!title.contains("typing"), "{title}");
+        let chat: String = screen[0][..usize::from(pane)].iter().collect();
+        assert!(chat.contains("typing"), "the chat's own says so: {chat}");
+    }
+
+    #[test]
+    fn a_chat_looked_up_from_the_comments_popup_opens_as_from_their_pane() {
+        let mut app = test_app("comments-popup-find");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        screen_rows(&mut app, 100);
+        assert!(app.comments_popup());
+        let open = app.open.as_ref().map(|o| o.chat_id);
+        let other = app.chats.ids().iter().copied().find(|&id| Some(id) != open);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        for c in "@bob".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.finding.is_some(), "the comments don't drop it");
+        app.on_tg(TgEvent::ChatFound {
+            request: "@bob".into(),
+            found: Ok(Spot::chat(other.unwrap())),
+        });
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), other);
+        assert!(app.comments.is_none());
+    }
+
+    #[test]
+    fn back_in_the_same_chat_its_comments_are_still_beside_it_but_not_its_popups() {
+        let mut app = test_app("comments-reenter");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        app.focus = Focus::Chats;
+        app.selected = Some(channel);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        assert!(app.comments.is_some(), "still there");
+        // A popup about its messages closes, as entering any chat closes it.
+        app.delete_menu = Some(DeleteMenu {
+            chat_id: channel,
+            message_id: post,
+            snippet: "hi".into(),
+            choices: Vec::new(),
+            selected: 0,
+        });
+        app.open_chat(channel);
+        assert!(app.delete_menu.is_none());
+        assert!(app.comments.is_some());
+        let other = app.chats.ids().iter().copied().find(|&id| id != channel);
+        app.open_chat(other.unwrap());
+        assert!(app.comments.is_none(), "another chat's aren't");
+    }
+
+    #[test]
+    fn the_comments_say_where_their_pictures_are_for_sixel_to_clear() {
+        let mut app = test_app("comments-shown");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        screen_rows(&mut app, 160);
+        assert_eq!(app.comments_shown(), Some(((channel, post), false, false)));
+        screen_rows(&mut app, 100);
+        assert_eq!(app.comments_shown(), Some(((channel, post), true, false)));
+        // The post's box grows as the keys go to it, moving the comments.
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.comments_shown(), Some(((channel, post), true, true)));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        app.focus = Focus::Messages;
+        assert_eq!(app.comments_shown(), None, "out of sight");
+    }
+
+    #[test]
+    fn the_comments_are_placed_as_the_next_frame_will_draw_them_before_it_is() {
+        let mut app = test_app("comments-placed");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let window = |width| ratatui::layout::Rect::new(0, 0, width, 40);
+        ui::place_comments(&mut app, window(160));
+        assert_eq!(app.comments_shown(), Some(((channel, post), false, false)));
+        app.settings.comments_in_popup = true;
+        ui::place_comments(&mut app, window(160));
+        assert_eq!(
+            app.comments_shown(),
+            Some(((channel, post), true, false)),
+            "ticked in ?"
+        );
+        app.settings.comments_in_popup = false;
+        ui::place_comments(&mut app, window(100));
+        assert_eq!(
+            app.comments_shown(),
+            Some(((channel, post), true, false)),
+            "too narrow"
+        );
+    }
+
+    #[test]
+    fn a_short_first_page_of_comments_asks_for_older_ones() {
+        let mut app = test_app("comments-short");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        let loading = |app: &App| app.comments.as_ref().unwrap().open.loading;
+        assert_eq!(loading(&app), Some(Page::Older(5)));
+        app.on_tg(TgEvent::History {
+            chat_id: -500,
+            topic: Some(Topic::Thread(9)),
+            page: Page::Older(5),
+            messages: Some(Vec::new()),
+        });
+        assert_eq!(loading(&app), None, "none older");
+    }
+
+    #[test]
+    fn the_comments_popup_takes_the_mouse_over_itself_only() {
+        let mut app = test_app("comments-popup-mouse");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        screen_rows(&mut app, 100);
+        assert!(app.comments_popup());
+        let click = |at| mouse_at(MouseEventKind::Down(MouseButton::Left), at);
+        let popup = app.mouse.comments.unwrap();
+        let selected = app.open.as_ref().unwrap().selected;
+        // A message of the chat under it, not one of the comments.
+        let map = &app.mouse;
+        let under = (popup.y..popup.bottom())
+            .map(|y| (popup.x + 1, y))
+            .find(|&(x, y)| {
+                map.message_at(x, y).is_some()
+                    && map.comment_at(x, y).is_none()
+                    && !map.over_comment_box(x, y)
+            })
+            .expect("a message under it");
+        app.on_mouse(click(under));
+        assert_eq!(app.focus, Focus::Comments);
+        assert_eq!(app.open.as_ref().unwrap().selected, selected);
+        let &(row, _, _) = app.mouse.chat_rows.first().unwrap();
+        app.on_mouse(click((app.mouse.chats.x + 3, row)));
+        assert_eq!(app.focus, Focus::Comments, "nor beside it");
+        let box_at = app.mouse.comment_box.unwrap();
+        app.on_mouse(click((box_at.x + 3, box_at.y + 1)));
+        assert_eq!(app.focus, Focus::CommentInput, "its box writes one");
+    }
+
+    #[test]
+    fn keys_in_the_comments_before_their_thread_is_known_say_so() {
+        let mut app = test_app("comments-info-early");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let post = *open.messages.keys().next().unwrap();
+        open.selected = Some(post);
+        open.messages.get_mut(&post).unwrap().comments = Some(2);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Comments);
+        press(&mut app, KeyCode::Char('I'), KeyModifiers::SHIFT);
+        assert_eq!(app.status.as_deref(), Some("No chat selected"));
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Comments, "nowhere to write yet");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Still asking Telegram where the comments are")
+        );
+        app.status = None;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(app.prompt.is_none(), "nowhere to attach to yet");
+        assert!(app.status.is_some());
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::NONE);
+        assert!(!app.pasting, "nor to paste into");
+        let file = std::env::temp_dir().join("tuigram-test-comments-early.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        app.on_terminal_event(Event::Paste(file.to_string_lossy().into_owned()));
+        assert_eq!(app.focus, Focus::Comments, "nor files dropped");
+    }
+
+    #[test]
+    fn c_on_any_photo_of_an_album_post_opens_its_comments() {
+        let mut app = test_app("comments-album");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let channel = open.chat_id;
+        let ids: Vec<i64> = open.messages.keys().take(2).copied().collect();
+        for (i, &id) in ids.iter().enumerate() {
+            let msg = open.messages.get_mut(&id).unwrap();
+            msg.album = 7;
+            msg.image_file = None;
+            msg.preview = Some(crate::messages::Preview {
+                file_id: i as i32 + 1,
+                width: 800,
+                height: 600,
+                thumbnail: None,
+                look: crate::messages::Look::Photo,
+            });
+        }
+        // Telegram's count is on one photo of it.
+        open.messages.get_mut(&ids[0]).unwrap().comments = Some(3);
+        open.selected = Some(ids[1]);
+        let status = screen_rows(&mut app, 500).pop().unwrap();
+        assert!(status.contains("l comments"), "{status}");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let post = app.comments.as_ref().map(|c| c.post);
+        assert_eq!(post, Some((channel, ids[0])));
+    }
+
+    #[test]
+    fn the_chats_keys_act_on_the_comment_under_the_cursor() {
+        let mut app = test_app("comments-keys");
+        let messages = vec![tdlib_text(-500, 1, "theirs"), tdlib_text(-500, 2, "below")];
+        open_comments_of_first(&mut app, messages);
+        app.comments.as_mut().unwrap().open.selected = Some(1);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        let menu = app.react_menu.take().unwrap();
+        assert_eq!((menu.chat_id, menu.message_id), (-500, 1));
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        let menu = app.delete_menu.take().unwrap();
+        assert_eq!((menu.chat_id, menu.message_id), (-500, 1));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        let select = app.text_select.take().unwrap();
+        assert_eq!((select.chat_id, select.message_id), (-500, 1));
+        assert_eq!(select.source, "theirs");
+
+        // `r` answers it in their box, never the chat's.
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::CommentInput);
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(comments.reply.as_ref().map(|r| r.id), Some(1));
+        assert!(app.open.as_ref().unwrap().reply.is_none());
+        for c in "ok".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(app.comments.as_ref().unwrap().open.composer.lines(), ["ok"]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert!(
+            comments.composer.is_empty() && comments.reply.is_none(),
+            "sent"
+        );
+        assert!(app.open.as_ref().unwrap().composer.is_empty());
+    }
+
+    #[test]
+    fn e_edits_your_comment_in_their_box_and_esc_puts_it_back() {
+        let mut app = test_app("comments-edit");
+        let mine = tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(-500, 2, "mine")
+        };
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "theirs"), mine]);
+        app.comments.as_mut().unwrap().open.selected = Some(2);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        app.on_editable(-500, 2, Some(true), None);
+        assert_eq!(app.focus, Focus::CommentInput);
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(comments.editing.as_ref().map(|e| e.id), Some(2));
+        assert_eq!(comments.composer.lines(), ["mine"]);
+        let chat = app.open.as_ref().unwrap();
+        assert!(
+            chat.editing.is_none() && chat.composer.is_empty(),
+            "the chat's is untouched"
+        );
+        // An answer about the chat's message meanwhile doesn't take the keys.
+        let chat_id = chat.chat_id;
+        let theirs = chat.edit_target().unwrap();
+        app.on_editable(chat_id, theirs, Some(true), None);
+        assert_eq!(app.focus, Focus::CommentInput);
+        assert!(app.open.as_ref().unwrap().editing.is_none());
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(
+            comments.editing.as_ref().map(|e| e.id),
+            Some(2),
+            "still the comment"
+        );
+        assert_eq!(comments.composer.lines(), ["mine"]);
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert!(
+            comments.editing.is_none() && comments.composer.is_empty(),
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn the_comments_popup_takes_edits_and_pastes_as_their_pane_does() {
+        let mut app = test_app("comments-popup-takes");
+        app.settings.comments_in_popup = true;
+        let mine = tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(-500, 2, "mine")
+        };
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "theirs"), mine]);
+        screen_rows(&mut app, 160);
+        assert!(app.comments_popup());
+        app.comments.as_mut().unwrap().open.selected = Some(2);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        app.on_editable(-500, 2, Some(true), None);
+        assert_eq!(app.focus, Focus::CommentInput, "{:?}", app.status);
+        let typed = |app: &App| {
+            app.comments
+                .as_ref()
+                .unwrap()
+                .open
+                .composer
+                .lines()
+                .join("\n")
+        };
+        assert_eq!(typed(&app), "mine");
+        app.on_terminal_event(Event::Paste(" pasted".into()));
+        assert_eq!(typed(&app), "mine pasted", "{:?}", app.status);
+        let place = app.comments.as_ref().unwrap().open.destination();
+        app.on_pasted(Pasted {
+            place,
+            content: Ok(Paste::Text(" and copied".into())),
+        });
+        assert_eq!(typed(&app), "mine pasted and copied", "{:?}", app.status);
+        // Under a popup over them, as under one over the chat, neither.
+        app.confirm = Some(Confirm::new("Sure?", Vec::new(), Confirmed::Logout));
+        app.on_terminal_event(Event::Paste(" more".into()));
+        assert_eq!(typed(&app), "mine pasted and copied");
+    }
+
+    #[test]
+    fn saving_an_edit_to_a_comment_leaves_the_keys_in_the_comments() {
+        let mut app = test_app("comments-edit-saved");
+        app.settings.normal_after_send = true;
+        let mine = tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(-500, 2, "mine")
+        };
+        open_comments_of_first(&mut app, vec![mine]);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        app.on_editable(-500, 2, Some(true), None);
+        assert_eq!(app.focus, Focus::CommentInput);
+        press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.comments.as_ref().unwrap().open.editing.is_none(),
+            "saved"
+        );
+        assert_eq!(app.focus, Focus::Comments);
+    }
+
+    #[test]
+    fn no_edit_goes_out_from_the_comments_box_once_their_post_went() {
+        let mut app = test_app("comments-gone-edit");
+        let mine = tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(-500, 2, "mine")
+        };
+        let (channel, post) = open_comments_of_first(&mut app, vec![mine]);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        app.on_editable(-500, 2, Some(true), None);
+        press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        app.on_tg(deleted(channel, vec![post]));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let comments = app.comments.as_ref().unwrap();
+        assert!(comments.open.editing.is_some(), "not saved");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Its post was deleted: Esc closes the comments")
+        );
+    }
+
+    #[test]
+    fn nobody_is_told_you_type_in_comments_whose_post_went() {
+        let mut app = test_app("comments-gone-typing");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        let thread = (-500, Some(Topic::Thread(9)));
+        assert_eq!(app.typing.map(|(at, _)| at), Some(thread), "typing");
+
+        app.on_tg(deleted(channel, vec![post]));
+        assert!(app.focus == Focus::CommentInput, "still writing");
+        assert_eq!(app.typing, None, "stopped");
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.typing, None, "nor typing again");
+    }
+
+    #[test]
+    fn the_post_over_its_comments_is_drawn_as_its_bubble_with_what_it_answers() {
+        let mut app = test_app("comments-post");
+        let open = app.open.as_mut().unwrap();
+        let ids: Vec<i64> = open.messages.keys().copied().collect();
+        let (answered, post) = (ids[0], ids[1]);
+        let reply = crate::messages::ReplyTo {
+            message_id: Some(answered),
+            quote: None,
+        };
+        open.messages.get_mut(&post).unwrap().reply_to = Some(reply);
+        app.settings.comments_in_popup = true;
+        open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "hi")]);
+        let screen = grid_of(&mut app, 160, 40);
+        let (title, top) = cell_of(&screen, 0..3, "1 comment");
+        let x = screen[usize::from(top)][..usize::from(title)]
+            .iter()
+            .rposition(|&c| c == '╭')
+            .unwrap() as u16;
+        let (_, below) = cell_of(&screen, 0..40, "Discussion");
+        let header: Vec<String> = (screen[usize::from(top) + 1..usize::from(below)].iter())
+            .map(|row| row[usize::from(x)..].iter().collect())
+            .collect();
+        let row_of = |text| header.iter().position(|r: &String| r.contains(text));
+        let quote = row_of("Sunny all");
+        let text = row_of("I'm in");
+        assert!(quote.is_some() && quote < text, "{header:#?}");
+    }
+
+    #[test]
+    fn popups_opened_from_the_comments_close_with_them() {
+        let mut app = test_app("comments-popups");
+        let messages = || vec![tdlib_text(-500, 1, "hi"), tdlib_text(-500, 2, "there")];
+        let (channel, post) = open_comments_of_first(&mut app, messages());
+        let deleted = |id| {
+            Update::DeleteMessages(tdlib_rs::types::UpdateDeleteMessages {
+                chat_id: channel,
+                message_ids: vec![id],
+                is_permanent: true,
+                from_cache: false,
+            })
+        };
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        assert_eq!(app.react_menu.as_ref().map(|m| m.chat_id), Some(-500));
+        app.on_update(deleted(post));
+        assert!(app.comments.is_none());
+        assert!(app.react_menu.is_none(), "it was about a comment");
+        assert_eq!(app.focus, Focus::Messages);
+
+        // One opened from the chat beside them stays.
+        let open = app.open.as_mut().unwrap();
+        let post = *open.messages.keys().nth(1).unwrap();
+        open.messages.get_mut(&post).unwrap().comments = Some(2);
+        open.selected = Some(post);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+        app.on_tg(TgEvent::CommentThread {
+            chat_id: channel,
+            message_id: post,
+            thread: Ok((-500, 9)),
+        });
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        let other = *app.open.as_ref().unwrap().messages.keys().last().unwrap();
+        app.open.as_mut().unwrap().selected = Some(other);
+        press(&mut app, KeyCode::Char('R'), KeyModifiers::NONE);
+        assert_eq!(app.react_menu.as_ref().map(|m| m.chat_id), Some(channel));
+        app.on_update(deleted(post));
+        assert!(app.comments.is_none());
+        assert!(app.react_menu.is_some(), "it's about the chat");
+    }
+
+    #[test]
+    fn a_post_deleted_while_you_write_its_comment_waits_for_you_to_leave_the_box() {
+        let mut app = test_app("comments-deleted-writing");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        app.on_update(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id: channel,
+                message_ids: vec![post],
+                is_permanent: true,
+                from_cache: false,
+            },
+        ));
+        assert_eq!(app.focus, Focus::CommentInput, "the keys stay");
+        let said = "Its post was deleted: Esc closes the comments";
+        assert_eq!(app.status.take().as_deref(), Some(said));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let typed = app
+            .comments
+            .as_ref()
+            .unwrap()
+            .open
+            .composer
+            .lines()
+            .join("\n");
+        assert_eq!(typed, "o", "not sent");
+        assert_eq!(app.status.as_deref(), Some(said));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert_eq!(app.focus, Focus::Messages);
+    }
+
+    #[test]
+    fn a_click_on_the_chat_closes_comments_whose_post_went_as_you_wrote() {
+        let mut app = test_app("comments-gone-click");
+        let (channel, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        grid(&mut app, 160);
+        app.on_update(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id: channel,
+                message_ids: vec![post],
+                is_permanent: true,
+                from_cache: false,
+            },
+        ));
+        let (from, _, _) = app.mouse.message_rows[0];
+        let click = mouse_at(
+            MouseEventKind::Down(MouseButton::Left),
+            (app.mouse.history.x + 3, from),
+        );
+        app.on_mouse(click);
+        assert_eq!(app.focus, Focus::Messages);
+        assert!(app.comments.is_none(), "nothing left to show");
+    }
+
+    #[test]
+    fn a_message_telegram_refuses_goes_back_where_it_was_written() {
+        let mut app = test_app("refused");
+        let chat = app.open.as_ref().unwrap().chat_id;
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let refused = |chat_id, topic, text: &str| TgEvent::Refused {
+            chat_id,
+            topic,
+            unsent: Box::new(Unsent {
+                text: text.into(),
+                ..Unsent::default()
+            }),
+            why: "CHAT_WRITE_FORBIDDEN".into(),
+        };
+        let thread = Some(Topic::Thread(9));
+        let in_comments = |app: &App| {
+            app.comments
+                .as_ref()
+                .unwrap()
+                .open
+                .composer
+                .lines()
+                .join("\n")
+        };
+        let in_chat = |app: &App| app.open.as_ref().unwrap().composer.lines().join("\n");
+        app.on_tg(refused(-500, thread, "first"));
+        assert_eq!(in_comments(&app), "first");
+        assert_eq!(in_chat(&app), "");
+        let said = "Not sent (CHAT_WRITE_FORBIDDEN): it's back where you wrote it";
+        assert_eq!(app.status.as_deref(), Some(said));
+        // Not over what's written since, nor into another thread's.
+        app.on_tg(refused(-500, thread, "second"));
+        assert_eq!(in_comments(&app), "first");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Message not sent: CHAT_WRITE_FORBIDDEN")
+        );
+        app.comments.as_mut().unwrap().open.composer = new_composer();
+        app.on_tg(refused(-500, Some(Topic::Thread(10)), "elsewhere"));
+        assert_eq!(in_comments(&app), "");
+        // The chat's own go back under its messages.
+        app.on_tg(refused(chat, None, "to the channel"));
+        assert_eq!(in_chat(&app), "to the channel");
+        assert_eq!(in_comments(&app), "");
+        // Files come back with their caption, listed as attached again.
+        let file = std::env::temp_dir().join("tuigram-test-refused.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        let files = |reply_to| TgEvent::Refused {
+            chat_id: -500,
+            topic: thread,
+            unsent: Box::new(Unsent {
+                text: "the caption".into(),
+                files: vec![file.to_string_lossy().into_owned()],
+                as_files: true,
+                reply_to,
+            }),
+            why: "CHAT_SEND_MEDIA_FORBIDDEN".into(),
+        };
+        app.on_tg(files(Some(1)));
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(in_comments(&app), "the caption");
+        let names: Vec<&str> = comments
+            .attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["tuigram-test-refused.txt"]);
+        assert!(comments.as_files, "as Ctrl-t had them");
+        assert_eq!(
+            comments.reply.as_ref().map(|r| r.id),
+            Some(1),
+            "answering what it did"
+        );
+        // A reply to a message no longer there is dropped.
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        (comments.composer, comments.attachments) = (new_composer(), Vec::new());
+        comments.reply = None;
+        app.on_tg(files(Some(77)));
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(in_comments(&app), "the caption");
+        assert!(comments.reply.is_none());
+        // A pasted image comes back named as it was pasted.
+        let outbox = app.clipboard.outbox().to_path_buf();
+        std::fs::create_dir_all(&outbox).unwrap();
+        let pasted = outbox.join("pasted-1790000000000.png");
+        std::fs::write(&pasted, b"not really a png").unwrap();
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        (comments.composer, comments.attachments) = (new_composer(), Vec::new());
+        app.on_tg(TgEvent::Refused {
+            chat_id: -500,
+            topic: thread,
+            unsent: Box::new(Unsent {
+                files: vec![pasted.to_string_lossy().into_owned()],
+                ..Unsent::default()
+            }),
+            why: "CHAT_SEND_MEDIA_FORBIDDEN".into(),
+        });
+        let comments = &app.comments.as_ref().unwrap().open;
+        let names: Vec<&str> = comments
+            .attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["Pasted image"]);
+        // One that's gone since is said.
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        (comments.composer, comments.attachments) = (new_composer(), Vec::new());
+        let gone = outbox.join("gone.txt").to_string_lossy().into_owned();
+        app.on_tg(TgEvent::Refused {
+            chat_id: -500,
+            topic: thread,
+            unsent: Box::new(Unsent {
+                files: vec![pasted.to_string_lossy().into_owned(), gone],
+                ..Unsent::default()
+            }),
+            why: "CHAT_SEND_MEDIA_FORBIDDEN".into(),
+        });
+        let said = "Not sent (CHAT_SEND_MEDIA_FORBIDDEN): it's back where you wrote it, but for 1 file that's gone";
+        assert_eq!(app.status.as_deref(), Some(said));
+    }
+
+    #[test]
+    fn enter_on_a_comment_shows_its_spoilers() {
+        let mut app = test_app("comments-spoiler");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "secret")]);
+        let msg = app
+            .comments
+            .as_mut()
+            .unwrap()
+            .open
+            .messages
+            .get_mut(&1)
+            .unwrap();
+        msg.styles = vec![crate::messages::Styled {
+            range: 0..6,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }];
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let open = &app.comments.as_ref().unwrap().open;
+        assert!(!open.messages[&1].hides_spoilers());
+    }
+
+    #[test]
+    fn g_and_a_key_it_doesnt_go_with_does_nothing() {
+        let mut app = test_app("g-alone");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        for focus in [Focus::Comments, Focus::Chats] {
+            app.focus = focus;
+            press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+            assert!(app.picker.is_none(), "{focus:?}: not `s`");
+        }
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages, "not `i`");
+    }
+
+    /// The comments' rows on screen, as text, after a frame that decided
+    /// whether they're beside the chat.
+    fn comment_rows(app: &mut App) -> Vec<String> {
+        grid(app, 160);
+        let cells = grid(app, 160);
+        let area = app.mouse.comments.unwrap();
+        let (left, right) = (usize::from(area.x), usize::from(area.right()));
+        (area.y..area.bottom())
+            .map(|y| cells[usize::from(y)][left..right].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_comments_show_their_post_over_them_only_in_a_popup() {
+        let mut app = test_app("comments-post");
+        let comments = vec![
+            tdlib_text(-500, 1, "first one"),
+            tdlib_text(-500, 2, "next"),
+        ];
+        let (channel, post) = open_comments_of_first(&mut app, comments);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&post).unwrap();
+        (msg.text, msg.styles) = ("Big news today".into(), Vec::new());
+        let title: String = app.chats.title(channel).unwrap().chars().take(4).collect();
+
+        // Beside the chat, the post is the one marked there.
+        let rows = comment_rows(&mut app);
+        assert!(!app.comments_popup());
+        assert!(
+            rows[0].contains("Discussion"),
+            "their own box: {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("Big news today")),
+            "{rows:#?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("first one")));
+
+        app.settings.comments_in_popup = true;
+        let (rows, _) = post_box(&mut app, 40);
+        assert!(app.comments_popup());
+        let top = &rows[0];
+        assert!(top.contains(&title) && top.contains("2 comments"), "{top}");
+        let at = |text: &str| rows.iter().position(|r| r.contains(text));
+        let (said, first) = (at("Big news today"), at("first one"));
+        assert!(
+            said.is_some() && said < first,
+            "the post, then the comments: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn the_comments_popup_keeps_its_boxes_off_its_edges() {
+        let mut app = test_app("comments-padding");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "first one")]);
+        let at = |rows: &[String], text: &str| {
+            let row = rows.iter().find(|r| r.contains(text)).unwrap();
+            row[..row.find(text).unwrap()].chars().count()
+        };
+        let rows = comment_rows(&mut app);
+        assert!(!app.comments_popup());
+        // The border, the cursor's column and the bubble's edge.
+        let (beside, box_beside) = (at(&rows, "first one"), at(&rows, "Press"));
+        assert_eq!((beside, box_beside), (3, 2));
+        assert!(
+            rows.iter()
+                .all(|r| r.starts_with(['╭', '│', '╰', '┌', '└']))
+        );
+        app.settings.comments_in_popup = true;
+        let rows = comment_rows(&mut app);
+        assert!(app.comments_popup());
+        assert_eq!(at(&rows, "first one"), beside + 1, "one more in a popup");
+        assert_eq!(at(&rows, "Press"), box_beside + 1);
+        let mut terminal = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let (buf, popup) = (terminal.backend().buffer(), app.mouse.comments.unwrap());
+        for y in popup.y..popup.bottom() {
+            let cell = |x: u16| (buf[(x, y)].symbol(), buf[(x, y)].bg);
+            let (left_gap, right_gap) = (popup.x, popup.right() - 1);
+            for x in [left_gap, right_gap] {
+                assert_eq!(cell(x), (" ", app.colors.popup_bg), "column {x} of row {y}");
+            }
+            // Its boxes' borders, then: the room is outside them.
+            let (left, right) = (cell(left_gap + 1).0, cell(right_gap - 1).0);
+            assert!(
+                ["╭", "│", "╰", "┌", "└"].contains(&left),
+                "row {y}: {left:?}"
+            );
+            assert!(
+                ["╮", "│", "╯", "┐", "┘"].contains(&right),
+                "row {y}: {right:?}"
+            );
+        }
+    }
+
+    /// The comments' popup at 160 × `height`, row by row, and how many rows
+    /// their post's box takes, borders included.
+    fn post_box(app: &mut App, height: u16) -> (Vec<String>, usize) {
+        let cells = grid_of(app, 160, height);
+        let area = app.mouse.comments.unwrap();
+        let (left, right) = (usize::from(area.x), usize::from(area.right()));
+        let rows: Vec<String> = (area.y..area.bottom())
+            .map(|y| cells[usize::from(y)][left..right].iter().collect())
+            .collect();
+        let tall = rows.iter().position(|r| r.contains("Discussion")).unwrap();
+        (rows, tall)
+    }
+
+    /// Opens, in a popup, the comments of a post of `lines` lines, "line 1"
+    /// to the last.
+    fn long_post_in_popup(app: &mut App, lines: usize) {
+        app.settings.comments_in_popup = true;
+        let (_, post) = open_comments_of_first(app, vec![tdlib_text(-500, 1, "first one")]);
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&post).unwrap();
+        let text: Vec<String> = (1..=lines).map(|i| format!("line {i}")).collect();
+        (msg.text, msg.styles) = (text.join("\n"), Vec::new());
+    }
+
+    /// Line `n` of [`long_post_in_popup`]'s post is in its box.
+    fn shows_line(app: &mut App, n: usize) -> bool {
+        let (rows, tall) = post_box(app, 40);
+        rows[..tall]
+            .iter()
+            .any(|r| r.contains(&format!("line {n} ")))
+    }
+
+    #[test]
+    fn the_post_over_the_comments_popup_takes_a_quarter_of_it_or_three_with_the_keys() {
+        let mut app = test_app("comments-post-share");
+        long_post_in_popup(&mut app, 60);
+        let (rows, tall) = post_box(&mut app, 40);
+        let popup = rows.len();
+        assert!(tall <= popup / 4, "{tall} of {popup}: {rows:#?}");
+        assert!(shows_line(&mut app, 1), "from its top");
+
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.reading_post());
+        let (rows, tall) = post_box(&mut app, 40);
+        assert!(
+            tall > popup / 2 && tall <= popup * 3 / 4,
+            "{tall} of {popup}: {rows:#?}"
+        );
+
+        // A short one is only as tall as it is, with the keys or not.
+        let post = app.comments.as_ref().unwrap().post.1;
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&post).unwrap();
+        msg.text = "Big news today".into();
+        let (_, reading) = post_box(&mut app, 40);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(!app.reading_post());
+        let (rows, tall) = post_box(&mut app, 40);
+        assert_eq!(tall, reading, "{rows:#?}");
+        assert!(tall < popup / 4, "{rows:#?}");
+    }
+
+    #[test]
+    fn tab_and_ctrl_k_j_go_between_the_post_and_its_comments_which_j_k_then_scroll() {
+        let mut app = test_app("comments-post-keys");
+        long_post_in_popup(&mut app, 60);
+        let (none, ctrl) = (KeyModifiers::NONE, KeyModifiers::CONTROL);
+        post_box(&mut app, 40);
+        let selected = app.comments.as_ref().unwrap().open.selected;
+        for (code, mods, on) in [
+            (KeyCode::Tab, none, true),
+            (KeyCode::Tab, none, false),
+            (KeyCode::BackTab, KeyModifiers::SHIFT, true),
+            (KeyCode::Char('j'), ctrl, false),
+            (KeyCode::Char('j'), ctrl, false),
+            (KeyCode::Char('k'), ctrl, true),
+            (KeyCode::Char('k'), ctrl, true),
+        ] {
+            press(&mut app, code, mods);
+            assert_eq!(app.reading_post(), on, "{code:?} {mods:?}");
+        }
+        let comments = app.comments.as_ref().unwrap();
+        assert_eq!(
+            comments.open.selected, selected,
+            "the comments' cursor stays"
+        );
+
+        // On the post, the motions scroll it.
+        assert!(shows_line(&mut app, 1));
+        press(&mut app, KeyCode::Char('G'), none);
+        assert!(shows_line(&mut app, 60) && !shows_line(&mut app, 1));
+        press(&mut app, KeyCode::Char('j'), none);
+        assert!(shows_line(&mut app, 60), "no further");
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Char('g'), none);
+        assert!(shows_line(&mut app, 1));
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('j'), none);
+        }
+        assert!(!shows_line(&mut app, 1) && shows_line(&mut app, 20));
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('k'), none);
+        }
+        assert!(shows_line(&mut app, 1));
+        press(&mut app, KeyCode::Char('d'), ctrl);
+        assert!(!shows_line(&mut app, 1));
+        press(&mut app, KeyCode::Char('u'), ctrl);
+        assert!(shows_line(&mut app, 1));
+        let comments = app.comments.as_ref().unwrap();
+        assert_eq!(
+            comments.open.selected, selected,
+            "the comments' cursor stays"
+        );
+
+        // Ctrl-i isn't `i` there, and keys about nothing under the cursor
+        // go on as anywhere.
+        press(&mut app, KeyCode::Char('i'), ctrl);
+        assert_eq!(app.focus, Focus::Comments, "Ctrl-i isn't i");
+        press(&mut app, KeyCode::Char('r'), ctrl);
+        assert!(app.resizing.is_some(), "Ctrl-r resizes");
+        app.resizing = None;
+        assert!(app.reading_post());
+
+        // Keys about a comment do nothing there. Esc stops what's on its
+        // way first, as anywhere, then goes back to them.
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.comments.as_ref().unwrap().open.reply.is_none());
+        app.finding = Some(Finding::new("@bob"));
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.finding.is_none() && app.reading_post());
+        // `g` then Tab is nothing, as `g` then any key it doesn't go with.
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Tab, none);
+        assert!(app.reading_post());
+        press(&mut app, KeyCode::Esc, none);
+        assert!(!app.reading_post() && app.comments.is_some());
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Tab, none);
+        assert!(!app.reading_post());
+        assert_eq!(app.focus, Focus::Comments);
+
+        // `i` writes from either, and Esc then lands on the comments.
+        press(&mut app, KeyCode::Tab, none);
+        press(&mut app, KeyCode::Char('i'), none);
+        assert_eq!(app.focus, Focus::CommentInput);
+        press(&mut app, KeyCode::Esc, none);
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(!app.reading_post());
+
+        // Beside the chat, which shows the post, there's no post to go to.
+        app.settings.comments_in_popup = false;
+        grid_of(&mut app, 160, 40);
+        press(&mut app, KeyCode::Tab, none);
+        press(&mut app, KeyCode::Char('k'), ctrl);
+        assert!(!app.comments.as_ref().unwrap().on_post);
+    }
+
+    #[test]
+    fn the_keys_come_back_to_the_comments_not_to_the_post_over_them() {
+        let mut app = test_app("comments-post-back");
+        long_post_in_popup(&mut app, 60);
+        let none = KeyModifiers::NONE;
+        post_box(&mut app, 40);
+        press(&mut app, KeyCode::Tab, none);
+        assert!(app.reading_post());
+        // Beside the chat, then the messages, then a popup again.
+        app.settings.comments_in_popup = false;
+        grid_of(&mut app, 160, 40);
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.focus, Focus::Messages);
+        app.settings.comments_in_popup = true;
+        grid_of(&mut app, 160, 40);
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(app.comments_popup() && !app.reading_post());
+
+        // Beside the chat and back, the keys in the comments all along.
+        press(&mut app, KeyCode::Tab, none);
+        assert!(app.reading_post());
+        app.settings.comments_in_popup = false;
+        grid_of(&mut app, 160, 40);
+        app.settings.comments_in_popup = true;
+        grid_of(&mut app, 160, 40);
+        assert!(app.comments_popup() && !app.reading_post());
+
+        // A file dropped on the terminal goes into their box, and Esc from
+        // there lands on them.
+        press(&mut app, KeyCode::Tab, none);
+        let file = std::env::temp_dir().join("tuigram-test-comments-post-drop.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        app.on_terminal_event(Event::Paste(file.to_string_lossy().into_owned()));
+        assert_eq!(app.focus, Focus::CommentInput);
+        grid_of(&mut app, 160, 40);
+        press(&mut app, KeyCode::Esc, none);
+        assert_eq!(app.focus, Focus::Comments);
+        assert!(!app.reading_post());
+    }
+
+    #[test]
+    fn tab_goes_to_the_post_over_the_comments_only_once_it_was_seen() {
+        let mut app = test_app("comments-post-unseen");
+        app.settings.comments_in_popup = true;
+        let (_, post) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "first one")]);
+        // Out of the stretch loaded before a frame showed it.
+        app.open.as_mut().unwrap().messages.remove(&post);
+        let said = screen_rows(&mut app, 160).pop().unwrap();
+        assert!(!said.contains("Tab post"), "{said}");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(!app.comments.as_ref().unwrap().on_post);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_post_over_the_comments_popup_and_a_click_gives_it_the_keys() {
+        let mut app = test_app("comments-post-mouse");
+        long_post_in_popup(&mut app, 60);
+        post_box(&mut app, 40);
+        let post = app.mouse.post.expect("drawn");
+        let at = (post.x + 4, post.y + 2);
+        app.on_mouse(mouse_at(MouseEventKind::ScrollDown, at));
+        assert!(app.comments.as_ref().unwrap().post_top > 0);
+        assert!(!app.reading_post(), "the wheel moves no keys");
+        app.on_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), at));
+        assert!(app.reading_post());
+
+        post_box(&mut app, 40);
+        let &(row, _, _) = app.mouse.comment_rows.first().unwrap();
+        let x = app.mouse.comments.unwrap().x + 6;
+        app.on_mouse(mouse_at(MouseEventKind::Down(MouseButton::Left), (x, row)));
+        assert!(!app.reading_post());
+        assert_eq!(app.focus, Focus::Comments);
+    }
+
+    #[test]
+    fn the_status_bar_says_what_the_keys_do_on_the_post_over_the_comments() {
+        let mut app = test_app("comments-post-hints");
+        long_post_in_popup(&mut app, 60);
+        let status = |app: &mut App| screen_rows(app, 160).pop().unwrap();
+        let said = status(&mut app);
+        assert!(said.contains("Tab post"), "{said}");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let said = status(&mut app);
+        assert!(
+            said.contains("j/k scroll") && said.contains("i write a comment"),
+            "{said}"
+        );
+        assert!(!said.contains("r reply"), "{said}");
+    }
+
+    #[test]
+    fn l_on_a_post_that_takes_comments_opens_them_as_c_does() {
+        let mut app = test_app("comments-l");
+        let none = KeyModifiers::NONE;
+        app.focus = Focus::Messages;
+        app.chats.add_local(-500, "Discussion", None);
+        let open = app.open.as_mut().unwrap();
+        let ids: Vec<i64> = open.messages.keys().copied().collect();
+        open.selected = Some(ids[0]);
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(app.focus, Focus::Messages, "no comments to go to");
+        assert!(app.comments.is_none());
+
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&ids[1]).unwrap().comments = Some(3);
+        open.selected = Some(ids[1]);
+        let said = screen_rows(&mut app, 160).pop().unwrap();
+        assert!(said.contains("l comments"), "{said}");
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(app.comments.as_ref().map(|c| c.post.1), Some(ids[1]));
+        assert_eq!(app.focus, Focus::Comments);
+
+        // From a message without, `l` goes to those open.
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.focus, Focus::Messages);
+        app.open.as_mut().unwrap().selected = Some(ids[0]);
+        press(&mut app, KeyCode::Char('l'), none);
+        assert_eq!(app.focus, Focus::Comments);
+        assert_eq!(app.comments.as_ref().map(|c| c.post.1), Some(ids[1]));
+    }
+
+    /// The color of the bars beside the last row of message `id` in the
+    /// chat, if it has them.
+    fn bars_beside(app: &mut App, id: i64) -> Option<Color> {
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let (buf, pane) = (terminal.backend().buffer(), app.mouse.history);
+        let &(_, to, _) = app.mouse.message_rows.iter().find(|r| r.2 == id)?;
+        let (left, right) = (&buf[(pane.x + 1, to - 1)], &buf[(pane.right() - 2, to - 1)]);
+        assert_eq!(
+            (left.symbol() == "▌", left.fg),
+            (right.symbol() == "▐", right.fg)
+        );
+        (left.symbol() == "▌").then_some(left.fg)
+    }
+
+    #[test]
+    fn the_post_whose_comments_are_open_stays_marked_in_the_chat() {
+        let mut app = test_app("comments-post-marked");
+        let ids: Vec<i64> = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .keys()
+            .copied()
+            .collect();
+        let (before, post) = (ids[ids.len() - 2], ids[ids.len() - 1]);
+        open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "first one")]);
+        assert_eq!(app.focus, Focus::Comments);
+        let accent = app.colors.accent;
+        assert_eq!(
+            bars_beside(&mut app, post),
+            Some(accent),
+            "as the cursor was"
+        );
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(
+            bars_beside(&mut app, post),
+            Some(accent),
+            "the cursor, on it"
+        );
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(before));
+        assert_eq!(bars_beside(&mut app, before), Some(accent), "the cursor");
+        let border = app.colors.border;
+        assert_eq!(
+            bars_beside(&mut app, post),
+            Some(border),
+            "as their pane's border"
+        );
+        app.settings.comments_in_popup = true;
+        assert_eq!(
+            bars_beside(&mut app, post),
+            Some(border),
+            "out of sight too"
+        );
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.comments_popup());
+        // It's in the popup, and they'd show beside it.
+        assert_eq!(bars_beside(&mut app, post), None, "under their popup");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert_eq!(bars_beside(&mut app, post), None, "once they're closed");
+    }
+
+    #[test]
+    fn the_comments_box_says_whom_comments_go_out_as_when_it_isnt_you() {
+        let mut app = test_app("comments-anonymous");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "first one")]);
+        let said = |app: &mut App| comment_rows(app).iter().any(|r| r.contains("anonymously"));
+        assert!(!said(&mut app), "not as yourself");
+        app.chats.set_send_as(-500, Some(Sender::Chat(-500)));
+        assert!(said(&mut app), "as the group, like an anonymous admin");
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(said(&mut app), "writing");
+        app.chats.set_send_as(-500, Some(Sender::User(1)));
+        assert!(!said(&mut app));
+        // As one of your channels, which it names.
+        let says = |app: &mut App, words: &str| comment_rows(app).iter().any(|r| r.contains(words));
+        app.chats.add_local(-77, "My Channel", None);
+        app.chats.set_send_as(-500, Some(Sender::Chat(-77)));
+        assert!(says(&mut app, "sent as My Channel"));
+        app.chats.set_send_as(-500, Some(Sender::Chat(-78)));
+        assert!(
+            says(&mut app, "sent as one of your channels"),
+            "one not loaded"
+        );
+    }
+
+    #[test]
+    fn the_comments_popup_comes_up_at_once_and_one_over_it_fades_in() {
+        let mut app = test_app("comments-popup-fade");
+        app.settings.animations = true;
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        screen_rows(&mut app, 100);
+        assert!(app.comments_popup());
+        let moving = |app: &mut App| app.motion.next_frame(Instant::now(), None).is_some();
+        assert!(!moving(&mut app), "as their pane, nothing fades");
+        press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
+        screen_rows(&mut app, 100);
+        assert!(moving(&mut app), "`?` over them fades in");
+    }
+
+    #[test]
+    fn y_in_the_comments_offers_a_comments_links_as_y_in_a_chat_does() {
+        let mut app = test_app("comments-copy-links");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "see x.dev")]);
+        let msg = app
+            .comments
+            .as_mut()
+            .unwrap()
+            .open
+            .messages
+            .get_mut(&1)
+            .unwrap();
+        msg.links = vec![Link {
+            url: "https://x.dev".into(),
+            disguise: None,
+        }];
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let menu = app.menu.take().expect("its text and its link");
+        assert!(
+            matches!(&menu.targets[..], [Target::Text(_), Target::Link(l)] if l.url == "https://x.dev")
+        );
+    }
+
+    #[test]
+    fn a_comment_pinned_read_or_played_shows_it_in_the_comments() {
+        use tdlib_rs::types;
+        let mut app = test_app("comments-flags");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let msg = app
+            .comments
+            .as_mut()
+            .unwrap()
+            .open
+            .messages
+            .get_mut(&1)
+            .unwrap();
+        (msg.mention, msg.unplayed) = (true, true);
+        app.on_update(Update::MessageIsPinned(types::UpdateMessageIsPinned {
+            chat_id: -500,
+            message_id: 1,
+            is_pinned: true,
+        }));
+        app.on_update(Update::MessageMentionRead(
+            types::UpdateMessageMentionRead {
+                chat_id: -500,
+                message_id: 1,
+                unread_mention_count: 0,
+            },
+        ));
+        app.on_update(Update::MessageContentOpened(
+            types::UpdateMessageContentOpened {
+                chat_id: -500,
+                message_id: 1,
+            },
+        ));
+        let open = &app.comments.as_ref().unwrap().open;
+        let msg = &open.messages[&1];
+        assert!(msg.pinned && !msg.mention && !msg.unplayed);
+        assert!(open.pinned.is_empty(), "no pinned bar over them");
+    }
+
+    #[test]
     fn the_wheel_down_to_the_last_loaded_message_asks_for_newer_ones() {
         let mut app = test_app("wheel-newer");
         let open = app.open.as_mut().unwrap();
@@ -12264,7 +14827,7 @@ mod tests {
         });
         stretch.loading = None;
         *open = stretch;
-        app.wheel_messages(20);
+        app.wheel_messages(Pane::Chat, 20);
         assert!(
             matches!(app.open.as_ref().unwrap().loading, Some(Page::Newer(_))),
             "the bottom of the view is at the last message loaded"
@@ -12527,7 +15090,10 @@ mod tests {
         };
         // It's in no history to send again from.
         app.on_update(refused("see you at 9"));
-        assert_eq!(app.composer.lines(), ["see you at 9"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["see you at 9"]
+        );
         let open = app.open.as_ref().unwrap();
         assert_eq!(
             open.reply.as_ref().map(|r| r.id),
@@ -12541,13 +15107,20 @@ mod tests {
         );
 
         // What's written since stays as it is.
-        app.composer = new_composer();
-        app.composer.insert_str("something else");
+        app.open.as_mut().unwrap().composer = new_composer();
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
+            .insert_str("something else");
         app.on_update(refused("see you at 9"));
-        assert_eq!(app.composer.lines(), ["something else"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["something else"]
+        );
 
         // A die rolled for later, as the emoji that rolls it.
-        app.composer = new_composer();
+        app.open.as_mut().unwrap().composer = new_composer();
         let mut die = refused("");
         if let Update::MessageSendFailed(u) = &mut die {
             u.message.content = MessageContent::MessageDice(types::MessageDice {
@@ -12556,7 +15129,7 @@ mod tests {
             });
         }
         app.on_update(die);
-        assert_eq!(app.composer.lines(), ["🎲"]);
+        assert_eq!(app.open.as_mut().unwrap().composer.lines(), ["🎲"]);
     }
 
     #[cfg(unix)]
@@ -12610,14 +15183,17 @@ mod tests {
         assert_eq!(draft_text(&app, here), Some("on my **way**"));
 
         app.open_chat(other);
-        assert_eq!(app.composer.lines().join("\n"), "");
+        assert_eq!(app.open.as_mut().unwrap().composer.lines().join("\n"), "");
 
         // Back, it's in the composer again, as it was typed.
         app.open_chat(here);
-        assert_eq!(app.composer.lines().join("\n"), "on my **way**");
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines().join("\n"),
+            "on my **way**"
+        );
 
         // Emptied, the draft goes once you leave.
-        app.composer = new_composer();
+        app.open.as_mut().unwrap().composer = new_composer();
         app.open_chat(other);
         assert_eq!(draft_text(&app, here), None);
     }
@@ -12635,7 +15211,10 @@ mod tests {
         // Opened again, it's in the composer, answering its message once
         // that's fetched.
         app.open_chat(here);
-        assert_eq!(app.composer.lines().join("\n"), "from my phone");
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines().join("\n"),
+            "from my phone"
+        );
         let open = app.open.as_ref().unwrap();
         assert_eq!((open.draft_reply, open.reply.is_none()), (Some(7), true));
         // Left before the answer came, it still answers it.
@@ -12814,8 +15393,11 @@ mod tests {
     fn whats_meant_for_one_topic_stays_out_of_another() {
         let mut app = test_app("forum-place");
         crate::demo::show_forum(&mut app);
-        let (chat, topic) = app.open.as_ref().unwrap().place();
-        let other = (chat, topic.map(|t| t + 1));
+        let (chat, topic) = app.open.as_ref().unwrap().destination();
+        let Some(Topic::Forum(id)) = topic else {
+            panic!("a topic is open");
+        };
+        let other = (chat, Some(Topic::Forum(id + 1)));
         app.focus = Focus::Messages;
 
         // A paste that comes back after another topic was opened.
@@ -12826,7 +15408,7 @@ mod tests {
         });
         assert!(app.focus == Focus::Messages, "not Insert mode");
         assert!(!app.pasting);
-        assert!(app.composer.is_empty());
+        assert!(app.open.as_mut().unwrap().composer.is_empty());
         // Or once the keys went back to the topics.
         app.focus = Focus::Topics;
         app.on_pasted(Pasted {
@@ -12834,13 +15416,25 @@ mod tests {
             content: Ok(Paste::Text("the screenshot".into())),
         });
         assert!(app.focus == Focus::Topics);
-        assert!(app.composer.is_empty());
+        assert!(app.open.as_mut().unwrap().composer.is_empty());
         app.focus = Focus::Messages;
 
         // A bot's alert, for a button pressed in another topic.
-        app.on_bot_answer(other, "Buy".into(), "Sold out", true, "");
+        app.on_bot_answer(
+            (chat, Some(Topic::Forum(id + 1))),
+            "Buy".into(),
+            "Sold out",
+            true,
+            "",
+        );
         assert!(app.notice.is_none());
-        app.on_bot_answer((chat, topic), "Buy".into(), "Sold out", true, "");
+        app.on_bot_answer(
+            (chat, Some(Topic::Forum(id))),
+            "Buy".into(),
+            "Sold out",
+            true,
+            "",
+        );
         assert!(app.notice.is_some());
         app.notice = None;
 
@@ -12871,8 +15465,8 @@ mod tests {
 
         // Reading one topic, a message in another still notifies, where the
         // terminal never says whether its window has focus.
-        assert!(app.sees(chat, topic));
-        assert!(!app.sees(chat, other.1));
+        assert!(app.sees(chat, Some(id)));
+        assert!(!app.sees(chat, Some(id + 1)));
     }
 
     #[test]
@@ -14020,6 +16614,277 @@ mod tests {
     }
 
     #[test]
+    fn what_was_asked_in_the_comments_acts_only_on_them_once_they_close() {
+        let mut app = test_app("comments-confirm-closes");
+        let ids: Vec<i64> = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .keys()
+            .copied()
+            .collect();
+        let post = ids[ids.len() - 1];
+        let (channel, _) = open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "a comment")]);
+        let edit = Confirmed::Edit {
+            chat_id: -500,
+            id: 1,
+            text: "underlined".into(),
+        };
+        let mut confirm = Confirm::new("Edit and lose some formatting?", Vec::new(), edit);
+        confirm.shown = Instant::now().checked_sub(CONFIRM_GRACE).unwrap();
+        app.confirm = Some(confirm);
+        app.on_tg(deleted(channel, vec![post]));
+        assert!(app.comments.is_none());
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let open = app.open.as_ref().unwrap();
+        assert!(open.editing.is_none(), "not the chat's message 1");
+        // The files of an `a` would go into the chat: it goes.
+        let post = ids[ids.len() - 2];
+        open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "a comment")]);
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(app.prompt.is_some());
+        app.on_tg(deleted(channel, vec![post]));
+        assert!(app.prompt.is_none());
+        // A command is the app's: it stays.
+        let post = ids[ids.len() - 3];
+        open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "a comment")]);
+        press(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+        app.on_tg(deleted(channel, vec![post]));
+        assert!(app.comments.is_none());
+        assert!(
+            app.prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == PromptKind::Command)
+        );
+    }
+
+    #[test]
+    fn y_on_a_comment_that_cant_be_copied_says_y_copies_its_link() {
+        let mut app = test_app("comments-no-copy");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        app.chats.add_local(-500, "Discussion", None).peer = Some(Peer::Supergroup(5));
+        let msg = app
+            .comments
+            .as_mut()
+            .unwrap()
+            .open
+            .messages
+            .get_mut(&1)
+            .unwrap();
+        msg.saveable = false;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let said = app.status.take().unwrap_or_default();
+        assert!(said.contains("Y copies a link to it"), "{said}");
+    }
+
+    #[test]
+    fn the_comments_popup_hints_enter_on_a_comment_that_wasnt_sent() {
+        let mut app = test_app("comments-popup-retry");
+        app.settings.comments_in_popup = true;
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let msg = app
+            .comments
+            .as_mut()
+            .unwrap()
+            .open
+            .messages
+            .get_mut(&1)
+            .unwrap();
+        msg.state = SendState::Failed { can_retry: true };
+        let status = |app: &mut App| screen_rows(app, 100).pop().unwrap();
+        let first = status(&mut app);
+        assert!(app.comments_popup());
+        assert!(status(&mut app).contains("Enter send again"), "{first}");
+    }
+
+    #[test]
+    fn a_comments_voice_message_stops_as_they_close_and_the_chats_plays_on() {
+        let mut app = test_app("comments-voice");
+        let (channel, _) = open_comments_of_first(&mut app, Vec::new());
+        app.player.play(channel, 1, 30, false);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert!(app.player.is_on(channel, 1), "the chat's");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        app.player.play(-500, 1, 30, false);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.comments.is_none());
+        assert!(
+            !app.player.is_on(-500, 1),
+            "theirs, with no bubble left to pause it"
+        );
+    }
+
+    #[test]
+    fn ctrl_o_and_ctrl_i_jump_from_the_chat_not_from_its_comments() {
+        let mut app = test_app("comments-jumps");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let other = *app.chats.ids().iter().find(|&&id| id != chat_id).unwrap();
+        let elsewhere = Jump {
+            chat_id: other,
+            topic: None,
+            message_id: None,
+        };
+        app.jumps.leave(elsewhere);
+        for key in ['o', 'i'] {
+            press(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(app.focus, Focus::Comments, "Ctrl-{key}");
+            assert_eq!(app.open.as_ref().unwrap().chat_id, chat_id);
+        }
+        press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_eq!(app.open.as_ref().unwrap().chat_id, other, "from the chat");
+    }
+
+    #[test]
+    fn no_sticker_goes_out_from_the_comments_box_once_their_post_went() {
+        let mut app = test_app("comments-gone-sticker");
+        let (channel, post) =
+            open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        let panel = || {
+            let mut panel = StickerPanel::new(-500);
+            let cat = stickers::Sticker {
+                file_id: 1,
+                width: 512,
+                height: 512,
+                emoji: "🐱".into(),
+                preview: None,
+            };
+            panel.set_stickers(Source::Recent, vec![cat]);
+            Some(panel)
+        };
+        app.stickers = panel();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.stickers.is_none(), "sent");
+        app.on_tg(deleted(channel, vec![post]));
+        assert!(app.comments.as_ref().is_some_and(|c| c.gone));
+        app.stickers = panel();
+        app.status = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.stickers.is_some(), "not sent");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Its post was deleted: Esc closes the comments")
+        );
+    }
+
+    #[test]
+    fn gd_on_a_comment_that_only_answers_their_post_says_so() {
+        let mut app = test_app("comments-gd");
+        let comments = vec![
+            comment_to(1, 9, "on the post"),
+            comment_to(2, 1, "on the first"),
+        ];
+        open_comments_of_first(&mut app, comments);
+        let gd = |app: &mut App| {
+            app.status = None;
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char('d'), KeyModifiers::NONE);
+        };
+        gd(&mut app);
+        assert_eq!(
+            app.comments.as_ref().unwrap().open.selected,
+            Some(1),
+            "{:?}",
+            app.status
+        );
+        gd(&mut app);
+        assert_eq!(app.status.as_deref(), Some("Not a reply"));
+        assert_eq!(app.comments.as_ref().unwrap().open.selected, Some(1));
+    }
+
+    #[test]
+    fn a_file_sent_in_the_comments_says_how_far_its_upload_is() {
+        use tdlib_rs::types;
+        let mut app = test_app("comments-upload");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        app.on_update(Update::File(types::UpdateFile {
+            file: types::File {
+                id: 77,
+                size: 100,
+                remote: types::RemoteFile {
+                    is_uploading_active: true,
+                    uploaded_size: 45,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }));
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!(comments.uploads.get(&77), Some(&45));
+    }
+
+    #[test]
+    fn a_comments_popups_follow_it_not_the_channels_message_of_its_id() {
+        use crate::buttons::Keyboard;
+        use tdlib_rs::types;
+        let mut app = test_app("comments-popups-follow");
+        let ids: Vec<i64> = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .keys()
+            .copied()
+            .collect();
+        let post = ids[ids.len() - 1];
+        let (channel, _) = open_comments_of(&mut app, post, vec![tdlib_text(-500, 1, "a comment")]);
+        let keyboard = Keyboard {
+            rows: Vec::new(),
+            reply: false,
+        };
+        app.button_menu = Some(ButtonMenu::new(
+            -500,
+            1,
+            "a comment".into(),
+            &keyboard,
+            None,
+            &[],
+        ));
+        let edited = |chat_id| {
+            Update::MessageEdited(types::UpdateMessageEdited {
+                chat_id,
+                message_id: 1,
+                edit_date: 1,
+                reply_markup: None,
+            })
+        };
+        app.on_update(edited(channel));
+        assert!(app.button_menu.is_some(), "the channel's message 1");
+        app.on_update(edited(-500));
+        assert!(app.button_menu.is_none(), "its buttons may be others now");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        let about = |app: &App| app.delete_menu.as_ref().map(|m| (m.chat_id, m.message_id));
+        assert_eq!(about(&app), Some((-500, 1)));
+        app.on_tg(deleted(channel, vec![1]));
+        assert_eq!(about(&app), Some((-500, 1)), "the channel's message 1");
+        app.on_tg(deleted(-500, vec![1]));
+        assert_eq!(about(&app), None, "the comment");
+    }
+
+    #[test]
+    fn a_bots_answer_to_a_button_in_the_comments_alerts_in_them() {
+        let mut app = test_app("comments-bot-answer");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a bot's comment")]);
+        let answer = |thread| TgEvent::BotAnswer {
+            chat_id: -500,
+            topic: Some(Topic::Thread(thread)),
+            label: "Buy".into(),
+            text: "Sold out".into(),
+            alert: true,
+            url: String::new(),
+        };
+        app.on_tg(answer(8));
+        assert!(app.notice.is_none(), "another post's comments");
+        assert!(app.toast.is_some(), "said all the same");
+        app.on_tg(answer(9));
+        assert!(app.notice.is_some(), "theirs");
+    }
+
+    #[test]
     fn a_bots_answer_is_a_note_or_an_alert_and_its_link_asks_first() {
         let mut app = test_app("bot-answer");
         app.focus = Focus::Messages;
@@ -14155,16 +17020,29 @@ mod tests {
         app.focus = Focus::Input;
         // Typing was already told, so this test sends nothing to TDLib.
         app.typing = Some(((chat_id, None), Instant::now()));
-        app.composer.insert_str("first line");
-        app.composer.insert_newline();
-        app.composer.insert_str("second line");
-        app.composer
+        app.open.as_mut().unwrap().composer.insert_str("first line");
+        app.open.as_mut().unwrap().composer.insert_newline();
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
+            .insert_str("second line");
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
             .move_cursor(ratatui_textarea::CursorMove::WordBack);
         press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(app.composer.lines(), ["first line", "line"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["first line", "line"]
+        );
 
         press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(app.composer.lines(), ["first lineline"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["first lineline"]
+        );
         assert!(app.focus == Focus::Input);
     }
 
@@ -14172,7 +17050,10 @@ mod tests {
     fn long_lines_in_the_composer_wrap_and_it_grows_with_them_unless_turned_off() {
         let mut app = test_app("wrap");
         app.focus = Focus::Input;
-        app.composer
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
             .insert_str("zebra crossing ".repeat(12).trim_end());
         let count = |screen: &[String]| -> usize {
             screen.iter().map(|r| r.matches("zebra").count()).sum()
@@ -14212,7 +17093,11 @@ mod tests {
         let mut app = test_app("late-find");
         let chat_id = app.open.as_ref().unwrap().chat_id;
         app.focus = Focus::Input;
-        app.composer.insert_str("see you at 5");
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
+            .insert_str("see you at 5");
         app.finding = Some(Finding::new("@bob"));
         app.on_tg(TgEvent::ChatFound {
             request: "@bob".into(),
@@ -14220,7 +17105,10 @@ mod tests {
         });
         assert_eq!(app.open.as_ref().unwrap().chat_id, chat_id);
         assert!(app.focus == Focus::Input);
-        assert_eq!(app.composer.lines(), ["see you at 5"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["see you at 5"]
+        );
         assert!(app.finding.is_none());
         assert_eq!(
             app.status.as_deref(),
@@ -14253,6 +17141,14 @@ mod tests {
         assert!(app.finding.is_none());
         assert!(app.focus == Focus::Messages, "only the lookup stopped");
 
+        // A `g` before it is nothing, as any key it doesn't go with, but
+        // Esc still stops what's on its way.
+        app.finding = Some(Finding::new("@bob"));
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.finding.is_none(), "g then Esc");
+        assert!(app.focus == Focus::Messages);
+
         app.finding = Some(Finding::new("@bob"));
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         assert!(app.finding.is_none(), "writing in this chat instead");
@@ -14270,7 +17166,10 @@ mod tests {
         };
         app.on_editable(chat_id, id, Some(true), Some(text));
         assert!(app.focus == Focus::Input);
-        assert_eq!(app.composer.lines(), ["On my **way**!"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["On my **way**!"]
+        );
         // Unchanged, so Enter only ends the edit: no request.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.open.as_ref().unwrap().editing.is_none());
@@ -14294,7 +17193,7 @@ mod tests {
         // Typing was already told, so this test sends nothing to TDLib.
         app.typing = Some(((chat_id, None), Instant::now()));
 
-        app.composer.insert_str("hi @ma");
+        app.open.as_mut().unwrap().composer.insert_str("hi @ma");
         app.update_completion();
         let completion = app.completion.as_ref().expect("suggestions");
         let labels: Vec<&str> = completion.items.iter().map(|s| s.label.as_str()).collect();
@@ -14304,20 +17203,26 @@ mod tests {
             "members are searched once typing pauses"
         );
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.composer.lines(), ["hi [Maya Chen](tg://user?id=2) "]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["hi [Maya Chen](tg://user?id=2) "]
+        );
         assert!(
             app.stickers.is_none(),
             "Tab took the suggestion, not the stickers"
         );
 
-        app.composer.insert_str(":tada");
+        app.open.as_mut().unwrap().composer.insert_str(":tada");
         app.update_completion();
         assert_eq!(app.completion.as_ref().unwrap().items[0].label, "🎉");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.composer.lines(), ["hi [Maya Chen](tg://user?id=2) 🎉"]);
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["hi [Maya Chen](tg://user?id=2) 🎉"]
+        );
         assert!(app.completion.is_none());
 
-        app.composer.insert_str(" @sam");
+        app.open.as_mut().unwrap().composer.insert_str(" @sam");
         app.update_completion();
         assert!(
             app.completion.as_ref().is_none_or(|c| c.items.is_empty()),
@@ -14339,15 +17244,15 @@ mod tests {
         app.open.as_mut().unwrap().commands =
             Commands::Known(vec![command("start"), command("help")]);
 
-        app.composer.insert_str("/he");
+        app.open.as_mut().unwrap().composer.insert_str("/he");
         app.update_completion();
         let completion = app.completion.as_ref().expect("suggestions");
         assert_eq!(completion.items[0].label, "/help");
         assert_eq!(completion.items[0].detail, "help the bot");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.composer.lines(), ["/help "]);
+        assert_eq!(app.open.as_mut().unwrap().composer.lines(), ["/help "]);
 
-        app.composer.insert_str("see /st");
+        app.open.as_mut().unwrap().composer.insert_str("see /st");
         app.update_completion();
         assert!(app.completion.is_none(), "only at the start of a message");
     }
@@ -14807,6 +17712,126 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.vote_menu.is_none());
         assert_eq!(app.status.as_deref(), Some("This poll is closed"));
+    }
+
+    #[test]
+    fn suggestions_in_the_comments_box_beside_the_chat_cover_only_the_comments() {
+        let mut app = test_app("comments-suggest");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        screen_rows(&mut app, 160);
+        assert!(!app.comments_popup());
+        let none = KeyModifiers::NONE;
+        let suggest = |app: &mut App| {
+            press(app, KeyCode::Char('i'), none);
+            for c in ":smi".chars() {
+                press(app, KeyCode::Char(c), none);
+            }
+            assert!(app.completion.as_ref().is_some_and(|c| !c.items.is_empty()));
+        };
+        suggest(&mut app);
+        let covers = ui::covers(&app);
+        assert!(covers.comments);
+        assert!(!covers.chat, "the chat's pictures beside them stay");
+        // In the chat's composer, the other way round.
+        press(&mut app, KeyCode::Esc, none);
+        press(&mut app, KeyCode::Char('h'), none);
+        assert_eq!(app.focus, Focus::Messages);
+        suggest(&mut app);
+        let covers = ui::covers(&app);
+        assert!(covers.chat);
+        assert!(!covers.comments);
+    }
+
+    #[test]
+    fn what_was_left_written_in_the_comments_waits_for_c_on_their_post() {
+        let mut app = test_app("comments-left-written");
+        let ids: Vec<i64> = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .keys()
+            .copied()
+            .collect();
+        let none = KeyModifiers::NONE;
+        let in_box = |app: &App| {
+            let comments = app.comments.as_ref().unwrap();
+            comments.open.composer.lines().join("\n")
+        };
+        open_comments_of(&mut app, ids[0], vec![tdlib_text(-500, 1, "hi")]);
+        press(&mut app, KeyCode::Char('i'), none);
+        for c in "half".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        press(&mut app, KeyCode::Esc, none);
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.comments.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("What you wrote in the comments waits for c on their post")
+        );
+        // Another post's are empty, and `c` on another post keeps theirs too.
+        open_comments_of(&mut app, ids[1], vec![tdlib_text(-500, 1, "hi")]);
+        assert_eq!(in_box(&app), "");
+        press(&mut app, KeyCode::Char('i'), none);
+        press(&mut app, KeyCode::Char('x'), none);
+        open_comments_of(&mut app, ids[0], vec![tdlib_text(-500, 1, "hi")]);
+        assert_eq!(in_box(&app), "half");
+        open_comments_of(&mut app, ids[1], vec![tdlib_text(-500, 1, "hi")]);
+        assert_eq!(in_box(&app), "x");
+        // Nor of a post that was deleted, which can't take them again.
+        let channel = app.open.as_ref().unwrap().chat_id;
+        app.focus = Focus::Comments;
+        app.status = None;
+        app.on_tg(deleted(channel, vec![ids[1]]));
+        assert!(app.comments.is_none());
+        assert_eq!(app.status, None);
+        assert!(!app.comment_drafts.contains_key(&(channel, ids[1])));
+        // Nothing of another account's.
+        app.forget_session();
+        assert!(app.comment_drafts.is_empty());
+    }
+
+    #[test]
+    fn leave_in_the_comments_is_about_their_group_not_the_chat_beside_them() {
+        let mut app = test_app("comments-leave");
+        let (channel, _) = open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let none = KeyModifiers::NONE;
+        press(&mut app, KeyCode::Char(':'), none);
+        for c in "leave".chars() {
+            press(&mut app, KeyCode::Char(c), none);
+        }
+        press(&mut app, KeyCode::Enter, none);
+        let leaving = app.confirm.as_ref().map(|c| match c.action {
+            Confirmed::Leave(id) => id,
+            _ => 0,
+        });
+        assert_ne!(leaving, Some(channel));
+        assert_eq!(leaving, Some(-500), "their group");
+    }
+
+    #[test]
+    fn a_link_y_asked_for_in_the_comments_is_dropped_as_they_close() {
+        let mut app = test_app("comments-link");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        let none = KeyModifiers::NONE;
+        let answer = || TgEvent::MessageLink {
+            chat_id: -500,
+            message_id: 1,
+            link: Ok("https://t.me/c/500/1".into()),
+        };
+        let copied = |app: &App| app.toast.as_ref().map(|t| t.detail.clone());
+        app.toast = None;
+        press(&mut app, KeyCode::Char('Y'), none);
+        app.on_tg(answer());
+        assert_eq!(copied(&app).as_deref(), Some("https://t.me/c/500/1"));
+
+        app.toast = None;
+        press(&mut app, KeyCode::Char('Y'), none);
+        press(&mut app, KeyCode::Esc, none);
+        assert!(app.comments.is_none());
+        app.on_tg(answer());
+        assert_eq!(copied(&app), None, "they closed");
     }
 
     #[test]
@@ -16071,6 +19096,7 @@ mod tests {
     fn a_y_typed_just_before_a_warning_came_up_does_not_answer_it() {
         let mut app = test_app("grace");
         let edit = Confirmed::Edit {
+            chat_id: 0,
             id: -1,
             text: String::new(),
         };
@@ -16269,9 +19295,12 @@ mod tests {
         let mut app = test_app("schedule-stay");
         let id = plain_message(&mut app);
         app.open.as_mut().unwrap().selected = Some(id);
-        app.composer.insert_str("later");
+        app.open.as_mut().unwrap().composer.insert_str("later");
         app.send(Some(i32::MAX));
-        assert!(app.composer.is_empty(), "sent, to go out later");
+        assert!(
+            app.open.as_mut().unwrap().composer.is_empty(),
+            "sent, to go out later"
+        );
         assert_eq!(
             app.open.as_ref().unwrap().selected,
             Some(id),
@@ -16289,14 +19318,18 @@ mod tests {
     fn schedule_needs_a_chat_that_isnt_secret() {
         let mut app = test_app("schedule-secret");
         open_chardy(&mut app, Some(crate::secret::SecretState::Ready));
-        app.composer.insert_str("later");
+        app.open.as_mut().unwrap().composer.insert_str("later");
         command(&mut app, "schedule");
         assert_eq!(
             app.status.as_deref(),
             Some("Messages can't be scheduled in secret chats")
         );
         assert!(app.prompt.is_none());
-        assert_eq!(app.composer.lines(), ["later"], "kept");
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines(),
+            ["later"],
+            "kept"
+        );
     }
 
     /// Adds a chat with Chardy, user 2: a plain one with id 500, or with
@@ -16500,7 +19533,11 @@ mod tests {
         let chat_id = open_chardy(&mut app, Some(crate::secret::SecretState::Ready));
         app.chats
             .keep_draft(chat_id, Draft::new("meet at noon", None));
-        app.composer.insert_str("meet at noon");
+        app.open
+            .as_mut()
+            .unwrap()
+            .composer
+            .insert_str("meet at noon");
         app.open.as_mut().unwrap().draft = ("meet at noon".into(), None);
         app.focus = Focus::Messages;
         command(&mut app, "leave");
@@ -16509,7 +19546,7 @@ mod tests {
         press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(app.confirm.is_none());
         assert!(app.chats.draft(chat_id).is_none());
-        assert_eq!(app.composer.lines(), [""]);
+        assert_eq!(app.open.as_mut().unwrap().composer.lines(), [""]);
         assert!(app.draft_to_keep().is_none(), "leaving keeps nothing");
     }
 
@@ -17057,7 +20094,7 @@ mod tests {
         // Typing is untouched: Insert mode takes the letters as they are.
         app.focus = Focus::Input;
         press(&mut app, KeyCode::Char('ы'), KeyModifiers::NONE);
-        assert_eq!(app.composer.lines().join("\n"), "ы");
+        assert_eq!(app.open.as_mut().unwrap().composer.lines().join("\n"), "ы");
     }
 
     #[test]
@@ -17086,6 +20123,7 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         press_o(&mut app);
         app.delete_menu = Some(DeleteMenu {
+            chat_id: 1,
             message_id: id,
             snippet: "hi".into(),
             choices: Vec::new(),
@@ -17187,7 +20225,7 @@ mod tests {
             if edits {
                 assert_eq!(app.status, None, "asks TDLib");
                 app.on_editable(chat_id, id, Some(true), None);
-                assert_eq!(app.composer.lines(), [emoji]);
+                assert_eq!(app.open.as_mut().unwrap().composer.lines(), [emoji]);
             } else {
                 // Telegram can't edit a die.
                 let status = app.status.as_deref();
@@ -17381,6 +20419,21 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_shown_only_while_open_stays_covered_in_the_comments() {
+        let mut app = test_app("secret-comments");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "a comment")]);
+        let mut photo = crate::messages::test_secret_photo(10);
+        photo.outgoing = false;
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        comments.messages.insert(2, photo);
+        comments.selected = Some(2);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let comments = &app.comments.as_ref().unwrap().open;
+        assert_eq!((comments.viewing, comments.opening), (None, None));
+        assert!(comments.messages[&2].preview.is_none(), "covered");
+    }
+
+    #[test]
     fn a_photo_shown_only_while_open_is_covered_once_nobody_is_there() {
         let mut app = test_app("secret-away");
         let id = secret_photo(&mut app);
@@ -17561,6 +20614,7 @@ mod tests {
         let open = app.open.as_mut().unwrap();
         open.all_loaded = true;
         open.at_newest = true;
+        let chat_id = open.chat_id;
         let ids = open.messages.keys().copied().collect::<Vec<_>>();
         let (older, newer) = (ids[1], ids[ids.len() - 1]);
         make_photo(&mut app, older, 50);
@@ -17574,13 +20628,13 @@ mod tests {
         let share = |app: &App| app.photo_view.as_ref().map(PhotoView::share);
 
         // Here, it fills the window as before.
-        app.view_photo(newer, file(&app, newer));
+        app.view_photo(chat_id, newer, file(&app, newer));
         assert_eq!(share(&app), Some(1.0));
         app.photo_view = None;
 
         // Over SSH, every pixel crosses the connection: a quarter of them.
         app.set_over_ssh(true);
-        app.view_photo(newer, file(&app, newer));
+        app.view_photo(chat_id, newer, file(&app, newer));
         assert_eq!(share(&app), Some(0.5));
         press(&mut app, KeyCode::Char('h'), none);
         assert_eq!(app.photo_view.as_ref().map(|v| v.message_id), Some(older));
@@ -17686,7 +20740,7 @@ mod tests {
             app.status.take().as_deref(),
             Some("Close what's open to paste")
         );
-        let place = app.open.as_ref().unwrap().place();
+        let place = app.open.as_ref().unwrap().destination();
         app.on_pasted(Pasted {
             place,
             content: Ok(Paste::Text("the screenshot".into())),
@@ -17695,7 +20749,7 @@ mod tests {
         app.on_editable(chat_id, id, Some(true), None);
         assert!(app.status.take().is_some());
         assert!(app.focus == Focus::Messages, "not Insert mode under it");
-        assert!(app.composer.is_empty());
+        assert!(app.open.as_mut().unwrap().composer.is_empty());
         assert!(app.open.as_ref().unwrap().attachments.is_empty());
         assert!(app.open.as_ref().unwrap().editing.is_none());
     }
@@ -17719,20 +20773,21 @@ mod tests {
                 }
                 1 => {
                     app.delete_menu = Some(DeleteMenu {
+                        chat_id: 1,
                         message_id: id,
                         snippet: "hi".into(),
                         choices: Vec::new(),
                         selected: 0,
                     })
                 }
-                _ => app.react_menu = Some(ReactMenu::new(id, "hi".into())),
+                _ => app.react_menu = Some(ReactMenu::new(1, id, "hi".into())),
             }
             app.on_terminal_event(Event::Paste(file.to_string_lossy().into_owned()));
             assert_eq!(
                 app.status.take().as_deref(),
                 Some("Close what's open to paste")
             );
-            let place = app.open.as_ref().unwrap().place();
+            let place = app.open.as_ref().unwrap().destination();
             app.on_pasted(Pasted {
                 place,
                 content: Ok(Paste::Text("the screenshot".into())),
@@ -17743,7 +20798,7 @@ mod tests {
             let status = app.status.take().unwrap_or_default();
             assert!(status.starts_with("The edit came while"), "{status}");
             assert!(app.focus == Focus::Messages, "not Insert mode under it");
-            assert!(app.composer.is_empty());
+            assert!(app.open.as_mut().unwrap().composer.is_empty());
             let open = app.open.as_ref().unwrap();
             assert!(open.attachments.is_empty() && open.editing.is_none());
             if popup == 0 {
@@ -17791,7 +20846,7 @@ mod tests {
             )))
         };
         let id = plain_message(&mut app);
-        app.react_menu = Some(ReactMenu::new(id, "hi".into()));
+        app.react_menu = Some(ReactMenu::new(chat_id, id, "hi".into()));
         app.on_tg(deleted(vec![id + 1000]));
         assert!(app.react_menu.is_some(), "another message went");
         app.on_tg(deleted(vec![id]));
@@ -17802,6 +20857,7 @@ mod tests {
         assert!(app.pin_menu.is_none());
         let id = plain_message(&mut app);
         app.delete_menu = Some(DeleteMenu {
+            chat_id,
             message_id: id,
             snippet: "hi".into(),
             choices: Vec::new(),
@@ -17816,7 +20872,7 @@ mod tests {
         let mut app = test_app("forget-popups");
         app.resizing = Some(Resizing::List);
         app.confirm = Some(Confirm::new("Log out?", Vec::new(), Confirmed::Logout));
-        app.react_menu = Some(ReactMenu::new(1, "hi".into()));
+        app.react_menu = Some(ReactMenu::new(1, 1, "hi".into()));
         app.forget_session();
         assert!(app.resizing.is_none());
         assert!(!app.popup_open());
@@ -17904,8 +20960,8 @@ mod tests {
 
         // Sound would play, and the microphone listen, on the server.
         let open = app.open.as_ref().unwrap();
-        let id = *open.messages.keys().next().unwrap();
-        app.play_voice(id, 1);
+        let (chat_id, id) = (open.chat_id, *open.messages.keys().next().unwrap());
+        app.play_voice(chat_id, id, 1);
         assert!(!app.player.is_on(app.open.as_ref().unwrap().chat_id, id));
         assert!(app.status.take().is_some_and(|s| s.contains("server")));
         app.toggle_recording();
@@ -17928,14 +20984,17 @@ mod tests {
         // The terminal's own paste still comes in, in Insert mode.
         app.focus = Focus::Input;
         app.on_terminal_event(Event::Paste("see you at 5".into()));
-        assert_eq!(app.composer.lines().join("\n"), "see you at 5");
+        assert_eq!(
+            app.open.as_mut().unwrap().composer.lines().join("\n"),
+            "see you at 5"
+        );
     }
 
     #[test]
     fn the_viewer_never_takes_a_photo_shown_only_while_open() {
         let mut app = test_app("viewer-once");
         app.focus = Focus::Messages;
-        let (_, id) = photo_message(&mut app);
+        let (chat_id, id) = photo_message(&mut app);
         let open = app.open.as_mut().unwrap();
         open.messages.get_mut(&id).unwrap().destruct = Some(crate::secret::Destruct {
             after: 10,
@@ -17943,7 +21002,7 @@ mod tests {
             ends: None,
         });
         let file = open.messages[&id].file.clone().unwrap();
-        app.view_photo(id, file);
+        app.view_photo(chat_id, id, file);
         assert!(app.photo_view.is_none());
         assert!(app.opening.is_empty(), "nor hands it to another app");
         assert_eq!(
@@ -18159,7 +21218,7 @@ mod tests {
         // Played from the menu as that message, wherever the cursor has gone
         // meanwhile; never opened as a file in another app.
         assert!(
-            matches!(&menu.targets[0], Target::Voice { message_id, file } if *message_id == id && file.id == 30),
+            matches!(&menu.targets[0], Target::Voice { message_id, file, .. } if *message_id == id && file.id == 30),
             "names its message"
         );
         assert!(app.opening.is_empty());

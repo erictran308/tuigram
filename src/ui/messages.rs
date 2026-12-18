@@ -60,6 +60,7 @@ const CHIP_GAP: usize = 1;
 const REPLY_BUTTONS: &str = "⌨ ";
 /// Before the time of a pinned message, and the bar of pinned messages.
 const PIN: &str = "📌";
+const COMMENTS: &str = "💬";
 
 /// Resolves message senders to display names.
 pub struct Names<'a> {
@@ -177,6 +178,7 @@ pub fn draw(
     glowing: &[(i64, Duration)],
     inline: &mut Option<crate::video::Inline>,
     mouse: &mut crate::mouse::Map,
+    about: Option<(i64, Color)>,
 ) {
     let chat = names.chats.get(open.chat_id);
     let secret = names.chats.secret(open.chat_id);
@@ -236,7 +238,12 @@ pub fn draw(
             _ => (lang::t("· ended ").into(), colors.muted),
         };
         title.push(Span::from(label).fg(color));
-    } else if let Some(doing) = chat.and_then(|c| super::activity(c, names, topic)) {
+    } else if let Some(doing) = chat
+        // TDLib's typing in a group isn't kept by thread, so a post's comments
+        // would say who types anywhere in it.
+        .filter(|_| open.thread.is_none())
+        .and_then(|c| super::activity(c, names, topic))
+    {
         // What they're doing says more than when they were last seen.
         title.push(Span::from(format!("· {doing} ")).fg(colors.activity));
     } else if let Some(seen) = names.chats.seen(open.chat_id) {
@@ -286,7 +293,64 @@ pub fn draw(
         }
         None => inner,
     };
+    history(
+        frame, inner, open, names, images, focused, covered, colors, block_gaps, playing, glowing,
+        inline, mouse, about, None,
+    );
+}
 
+/// The rows a bubble of `open` takes `width` columns wide, inside the
+/// gutters [`history`] keeps: as tall as a box for one has to be.
+pub fn rows(
+    open: &OpenChat,
+    names: &Names,
+    width: u16,
+    images: &Images,
+    colors: &Colors,
+    block_gaps: bool,
+) -> usize {
+    let width = usize::from(width.saturating_sub(2));
+    let show_names = names.chats.get(open.chat_id).is_none_or(|c| !c.is_channel);
+    let font = images.font_size();
+    let photos = images.draws_photos();
+    measure(
+        open,
+        names,
+        show_names,
+        block_gaps,
+        width,
+        usize::MAX,
+        font,
+        photos,
+        colors,
+        None,
+        None,
+    )
+    .total
+}
+
+/// The messages of `open`, in `inner`: the bubbles, the cursor's marks in
+/// the gutters either side, and the pictures over them. `about` is a post
+/// whose comments are open, marked in the color given. With `top`, they
+/// show from that row, as the post over its comments, which has no cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn history(
+    frame: &mut Frame,
+    inner: Rect,
+    open: &mut OpenChat,
+    names: &Names,
+    images: &mut Images,
+    focused: bool,
+    covered: bool,
+    colors: &Colors,
+    block_gaps: bool,
+    playing: Option<Playback>,
+    glowing: &[(i64, Duration)],
+    inline: &mut Option<crate::video::Inline>,
+    mouse: &mut crate::mouse::Map,
+    about: Option<(i64, Color)>,
+    top: Option<usize>,
+) {
     if open.messages.is_empty() {
         let text = if open.loading.is_some() {
             lang::t("Loading…")
@@ -304,7 +368,7 @@ pub fn draw(
         Constraint::Length(1),
     ])
     .areas(inner);
-    let show_names = chat.is_none_or(|c| !c.is_channel);
+    let show_names = names.chats.get(open.chat_id).is_none_or(|c| !c.is_channel);
     let font = images.font_size();
     // A video message playing inline at the bigger size reserves twice the
     // cells each way, pushing the messages around it apart. Set by z, so it
@@ -331,7 +395,10 @@ pub fn draw(
         Some(id) => placed.iter().find(|p| p.id == id),
         None => placed.last(),
     };
-    let (top, anchor) = scroll_top(open, &placed, selected, laid.total, height);
+    let (top, anchor) = match top {
+        Some(top) => (top.min(laid.total.saturating_sub(height)), None),
+        None => scroll_top(open, &placed, selected, laid.total, height),
+    };
     // Once the date of the day at the top has scrolled away, it stays on the
     // first row, in place of the row there; or above it, when that's where
     // the cursor's message starts, so the date never hides it.
@@ -426,6 +493,11 @@ pub fn draw(
     }
 
     let gutters = [shift(left), shift(right)];
+    if let Some((post, color)) = about
+        && let Some(target) = placed.iter().find(|p| p.id == post)
+    {
+        mark(frame, gutters, target, first, color);
+    }
     // The message being answered or edited stays marked while writing.
     if let Some(reply) = &open.reply
         && let Some(target) = placed.iter().find(|p| p.id == reply.id)
@@ -821,9 +893,8 @@ fn measure<'a>(
                     let from = lang::t("Forwarded from");
                     format!("{from} {}", names.origin(origin))
                 }),
-            quote: msg
-                .reply_to
-                .as_ref()
+            quote: open
+                .quoted(msg)
                 .filter(|_| album.is_none_or(|a| a.first))
                 .map(|reply| quote(open, id, reply, names, colors)),
         };
@@ -862,6 +933,12 @@ fn measure<'a>(
                 };
                 if pinned {
                     meta = format!("{PIN} {meta}");
+                }
+                // A channel post that takes comments: `c` lists them.
+                match album.map_or(msg.comments, |a| a.comments) {
+                    Some(0) => meta = format!("{COMMENTS} {meta}"),
+                    Some(n) => meta = format!("{COMMENTS} {n} {meta}"),
+                    None => {}
                 }
                 // How long it lasts, or has left.
                 if let Some(destruct) = msg.destruct {
@@ -913,9 +990,11 @@ fn measure<'a>(
             let playback = playing.filter(|p| p.message_id == id);
             VoiceRow::new(v, msg.outgoing, playback, max_text)
         });
-        let bubble = Bubble::new(
+        let mut bubble = Bubble::new(
             msg, caption, header, photo, voice, card_image, meta, chips, matches, max_text,
         );
+        // A post's comments are a list, read down its left side.
+        bubble.right &= open.thread.is_none();
         // "Alice added Bob", in the middle like a date. It breaks a block:
         // the next message says who it's from again.
         let service = msg.service.as_ref().map(|service| {
@@ -981,7 +1060,7 @@ fn measure<'a>(
         }
         let msg = m.bubble.msg;
         // Rows are right-aligned for own messages, so measure from the right.
-        let bubble_x = if msg.outgoing {
+        let bubble_x = if m.bubble.right {
             width.saturating_sub(inner + 2)
         } else {
             0
@@ -1129,6 +1208,8 @@ struct InAlbum<'a> {
     /// The one photo sent with a caption, and its id. `None` if none or
     /// several were, which then show under their own photos.
     caption: Option<(i64, &'a Msg)>,
+    /// Its comments, which Telegram counts on one of its photos.
+    comments: Option<i32>,
 }
 
 /// For each message, where it sits in an album of photos or videos, or
@@ -1147,11 +1228,13 @@ fn albums<'a>(messages: &[(i64, &'a Msg)]) -> Vec<Option<InAlbum<'a>>> {
             (Some(&(id, msg)), None) => Some((id, msg)),
             _ => None,
         };
+        let comments = crate::messages::commented(run).map(|(_, n)| n);
         out.extend((0..run.len()).map(|i| {
             Some(InAlbum {
                 first: i == 0,
                 last: i + 1 == run.len(),
                 caption,
+                comments,
             })
         }));
     }
@@ -1576,6 +1659,8 @@ enum MetaAt {
 /// block can all be drawn as wide as the widest.
 struct Bubble<'a> {
     msg: &'a Msg,
+    /// On the right, as your own messages are in a chat.
+    right: bool,
     /// Byte ranges of the text that are links.
     links: &'a [Range<usize>],
     /// The text's formatting.
@@ -1711,6 +1796,7 @@ impl<'a> Bubble<'a> {
         }
         Bubble {
             msg,
+            right: msg.outgoing,
             links: caption.map_or(&[], |c| c.link_ranges.as_slice()),
             styles: caption.map_or(&[], |c| c.styles.as_slice()),
             revealed: caption.is_some_and(|c| c.revealed),
@@ -1757,7 +1843,7 @@ impl<'a> Bubble<'a> {
         let (bg, _) = bubble_colors(self.msg.outgoing, colors);
         let row = " ".repeat(inner.max(self.width) + 2);
         let line = Line::from(Span::styled(row, Style::new().bg(bg)));
-        if self.msg.outgoing {
+        if self.right {
             line.right_aligned()
         } else {
             line
@@ -1772,6 +1858,7 @@ impl<'a> Bubble<'a> {
         let sticker = self.sticker();
         let Bubble {
             msg,
+            right,
             links,
             styles,
             revealed,
@@ -1822,11 +1909,7 @@ impl<'a> Bubble<'a> {
             spans.insert(0, Span::styled(" ", style));
             spans.push(Span::styled(" ".repeat(inner - used + 1), style));
             let line = Line::from(spans);
-            if msg.outgoing {
-                line.right_aligned()
-            } else {
-                line
-            }
+            if right { line.right_aligned() } else { line }
         };
 
         let mut out = Vec::new();
@@ -2298,6 +2381,8 @@ mod tests {
             album: 0,
             reactions: Vec::new(),
             can_list_reactions: false,
+            comments: None,
+            channel_post: false,
             keyboard: None,
             via_bot: 0,
             game: None,
@@ -2386,6 +2471,7 @@ mod tests {
                     &[],
                     &mut None,
                     &mut Default::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -2945,6 +3031,7 @@ mod tests {
                         &[],
                         &mut None,
                         &mut Default::default(),
+                        None,
                     )
                 })
                 .unwrap();
@@ -4111,6 +4198,54 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_post_counts_its_comments_by_its_time() {
+        let mut open = sample();
+        let row = |open: &mut OpenChat| {
+            let rows = render(open, false);
+            rows.iter()
+                .rfind(|r| r.contains("hi there"))
+                .cloned()
+                .unwrap()
+        };
+        assert!(
+            !row(&mut open).contains('💬'),
+            "none where there are no comments"
+        );
+        open.messages.get_mut(&1).unwrap().comments = Some(12);
+        let shown = row(&mut open);
+        // A wide character's second cell is blank.
+        assert!(shown.contains("💬  12 "), "{shown}");
+        open.messages.get_mut(&1).unwrap().comments = Some(0);
+        let shown = row(&mut open);
+        assert!(shown.contains('💬') && !shown.contains(" 0 "), "{shown}");
+    }
+
+    #[test]
+    fn an_album_post_counts_its_comments_whichever_photo_telegram_gave_them() {
+        let mut open = OpenChat::new(42);
+        for id in [1, 2] {
+            let mut photo = msg(false, 1_790_000_000, "");
+            photo.album = 7;
+            photo.preview = Some(Preview {
+                file_id: id as i32,
+                width: 100,
+                height: 100,
+                thumbnail: None,
+                look: Look::Photo,
+            });
+            open.messages.insert(id, photo);
+        }
+        open.messages.get_mut(&2).unwrap().comments = Some(5);
+        let rows = render(&mut open, false);
+        assert!(rows.iter().any(|r| r.contains("💬  5 ")), "{rows:#?}");
+        // One left behind at nothing doesn't hide the other's.
+        open.messages.get_mut(&1).unwrap().comments = Some(0);
+        let rows = render(&mut open, false);
+        assert!(rows.iter().any(|r| r.contains("💬  5 ")), "{rows:#?}");
+        assert_eq!(open.commented(), Some(2), "`c` opens the one counted");
+    }
+
+    #[test]
     fn pinned_messages_show_in_a_bar_over_the_chat_and_by_their_time() {
         let mut open = sample();
         open.set_pinned(1, true);
@@ -4509,6 +4644,7 @@ mod tests {
                     &[],
                     &mut None,
                     &mut Default::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -4572,6 +4708,7 @@ mod tests {
                     &[],
                     &mut None,
                     &mut Default::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -4618,6 +4755,7 @@ mod tests {
                     &[(2, Duration::ZERO)],
                     &mut None,
                     &mut Default::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -4673,6 +4811,7 @@ mod tests {
                     &[(1, Duration::ZERO)],
                     &mut None,
                     &mut Default::default(),
+                    None,
                 )
             })
             .unwrap();

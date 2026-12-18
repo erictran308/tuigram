@@ -140,6 +140,18 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("O", lang::key("Show the file in the file manager")),
             (
+                "c",
+                lang::key(
+                    "A channel post's comments (💬 by its time; l too, h if the list is on the right), beside the chat or in a popup: h/l go between, and the chat's keys work on them (i, r, R, e, d, v, y…); Esc closes",
+                ),
+            ),
+            (
+                "Tab / Ctrl-k / Ctrl-j",
+                lang::key(
+                    "In a post's comments as a popup: go between the post over them, which j/k then scroll, and the comments",
+                ),
+            ),
+            (
                 "v",
                 lang::key("Show the text to select part of it and copy that"),
             ),
@@ -577,6 +589,26 @@ pub fn draw(frame: &mut Frame, area: Rect, scroll: &mut usize, query: &str, colo
 mod tests {
     use super::*;
     use crate::lang::Lang;
+
+    #[test]
+    fn shortcuts_name_keys_without_backticks_in_every_language() {
+        // Drawn as they are, unlike the status bar's hints.
+        let keys: Vec<&str> = (SHORTCUTS.iter())
+            .flat_map(|(_, keys)| keys.iter().flat_map(|(key, _)| key.split([' ', '/'])))
+            .filter(|key| !key.is_empty())
+            .collect();
+        for language in Lang::ALL {
+            lang::set(language);
+            for (_, rows) in SHORTCUTS {
+                for (_, what) in *rows {
+                    let shown = lang::t(what);
+                    for quoted in shown.split('`').skip(1).step_by(2) {
+                        assert!(!keys.contains(&quoted), "{language:?}: {shown}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn height_counts_every_line_in_every_language() {

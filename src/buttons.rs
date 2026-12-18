@@ -192,6 +192,8 @@ fn unsupported(why: &str) -> Press {
 /// Enter on a message with buttons: them, in their rows, then the message's
 /// file and links, each on a row of its own, so Enter still opens those.
 pub struct ButtonMenu {
+    /// The chat the message is in, and the message.
+    pub chat_id: i64,
     pub message_id: i64,
     /// The message on one line, so it's clear whose buttons they are.
     pub snippet: String,
@@ -207,6 +209,7 @@ pub struct ButtonMenu {
 
 impl ButtonMenu {
     pub fn new(
+        chat_id: i64,
         message_id: i64,
         snippet: String,
         keyboard: &Keyboard,
@@ -228,6 +231,7 @@ impl ButtonMenu {
             }]
         }));
         Self {
+            chat_id,
             message_id,
             snippet,
             reply: keyboard.reply,
@@ -462,7 +466,7 @@ mod tests {
             vec![callback("4", "4")],
         ]);
         let link = Link::from("https://example.com/a");
-        let mut menu = ButtonMenu::new(9, "Pick".into(), &keyboard, None, &[link]);
+        let mut menu = ButtonMenu::new(1, 9, "Pick".into(), &keyboard, None, &[link]);
         assert_eq!(menu.rows.len(), 3, "the message's link comes last");
         assert_eq!(menu.rows[2][0].label, "Open link: example.com");
 
@@ -525,7 +529,7 @@ mod tests {
             "Спрашивает у бота его игру и открывает её в браузере, сначала спросив"
         );
         let link = Link::from("https://example.com/a");
-        let menu = ButtonMenu::new(9, "Выбор".into(), &keyboard, None, &[link]);
+        let menu = ButtonMenu::new(1, 9, "Выбор".into(), &keyboard, None, &[link]);
         assert_eq!(menu.rows[2][0].label, "Открыть ссылку: example.com");
     }
 
@@ -545,7 +549,7 @@ mod tests {
             "Nhấn \"Có\": bot quyết định điều gì xảy ra"
         );
         let link = Link::from("https://example.com/a");
-        let menu = ButtonMenu::new(9, "Chọn".into(), &keyboard, None, &[link]);
+        let menu = ButtonMenu::new(1, 9, "Chọn".into(), &keyboard, None, &[link]);
         assert_eq!(menu.rows[2][0].label, "Mở liên kết: example.com");
     }
 }

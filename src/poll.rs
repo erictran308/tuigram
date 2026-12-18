@@ -128,6 +128,8 @@ impl Poll {
 /// Enter on a poll: its answers to vote for. With several allowed, Space
 /// ticks them and Enter sends the ticked ones.
 pub struct VoteMenu {
+    /// The chat the poll is in, and its message.
+    pub chat_id: i64,
     pub message_id: i64,
     pub question: String,
     pub answers: Vec<String>,
@@ -147,8 +149,9 @@ pub enum Vote {
 }
 
 impl VoteMenu {
-    pub fn new(message_id: i64, poll: &Poll) -> Self {
+    pub fn new(chat_id: i64, message_id: i64, poll: &Poll) -> Self {
         Self {
+            chat_id,
             message_id,
             question: poll.question.clone(),
             answers: poll.answers.iter().map(|a| a.text.clone()).collect(),
@@ -496,7 +499,7 @@ mod tests {
 
     #[test]
     fn the_vote_popup_picks_one_ticks_several_or_takes_yours_back() {
-        let mut menu = VoteMenu::new(1, &poll(None, false));
+        let mut menu = VoteMenu::new(1, 1, &poll(None, false));
         assert_eq!(menu.rows(), 2);
         menu.move_by(1);
         assert_eq!(menu.vote(), Vote::For(vec![1]));
@@ -509,7 +512,7 @@ mod tests {
 
         let mut several = poll(Some(0), false);
         several.several = true;
-        let mut menu = VoteMenu::new(1, &several);
+        let mut menu = VoteMenu::new(1, 1, &several);
         assert_eq!(menu.selected, 0, "on your answer");
         assert_eq!(menu.rows(), 3, "with take back");
         menu.move_by(1);
