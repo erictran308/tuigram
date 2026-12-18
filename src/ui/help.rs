@@ -328,6 +328,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ),
             ),
             ("y", lang::key("Copy what's selected and close")),
+            (
+                "r",
+                lang::key("Reply quoting what's selected, or with nothing selected, the message"),
+            ),
             ("Esc", lang::key("Stop selecting, then close")),
         ],
     ),
