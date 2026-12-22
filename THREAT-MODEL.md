@@ -39,10 +39,10 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 
 ## Not wanted
 - N1 Defects in TDLib itself. Reason: handled upstream. Source: SECURITY.md ("Bugs in TDLib itself belong at https://github.com/tdlib/td").
-- N2 A web app's launch address being readable on the browser's command line by other accounts while that program runs. Reason: accepted risk; every link reaches the browser through `open_externally`. Source: CLAUDE.md, Security (bot buttons, "a known limit").
-- N3 A file swapped on disk after Enter sends it. Reason: accepted risk; TDLib opens the file later, so only a swap between listing and Enter is caught (`Attachment::swapped`). Source: CLAUDE.md, Security.
-- N4 The folders above the data folder. Reason: they're the user's to pick; only the data folder itself is made 0700 (`config::prepare`), as in Telegram Desktop. Source: CLAUDE.md, Config.
-- N5 Advisories against `zip` 8.x. Reason: it's reached only through tdlib-rs's `download-tdlib` build step, which release binaries don't use (`local-tdlib`). Source: CLAUDE.md, Releasing, step 1.
+- N2 A web app's launch address being readable on the browser's command line by other accounts while that program runs. Reason: accepted risk; every link reaches the browser through `open_externally`. Source: docs/dev/bots.md, Security ("a known limit").
+- N3 A file swapped on disk after Enter sends it. Reason: accepted risk; TDLib opens the file later, so only a swap between listing and Enter is caught (`Attachment::swapped`). Source: docs/dev/sending.md, Security.
+- N4 The folders above the data folder. Reason: they're the user's to pick; only the data folder itself is made 0700 (`config::prepare`), as in Telegram Desktop. Source: docs/dev/config.md.
+- N5 Advisories against `zip` 8.x. Reason: it's reached only through tdlib-rs's `download-tdlib` build step, which release binaries don't use (`local-tdlib`). Source: docs/dev/releasing.md, step 1.
 
 ## Validation
 - V1 A finding names what another user (P1-P5) sends or does, the TDLib update or answer it arrives as, and the path to the effect with `file:line`. Source: SECURITY.md ("Say what someone has to send or do, what happens").
