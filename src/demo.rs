@@ -485,6 +485,7 @@ fn fill_chats(chats: &mut Chats) {
         "is tokio::select! cancel-safe here?",
     );
     rust.unread = 6;
+    rust.mentions = 1;
     rust.peer = Some(Peer::Supergroup(RUSTACEANS_GROUP));
     chats.set_forum(RUSTACEANS_GROUP, true);
     add(
@@ -712,6 +713,7 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         video_sticker: None,
         service: None,
         mention: false,
+        unread_reactions: false,
         unplayed: false,
         voice_or_video_note: false,
         image_file: None,
@@ -1327,6 +1329,7 @@ mod tests {
         assert!(has(&screen, "Rustaceans › Async"), "{screen:#?}");
         assert!(has(&screen, "Show and tell"));
         assert!(has(&screen, "cancel-safe"));
+        assert_eq!(app.unread_mentions(), 1, "the open topic's");
     }
 
     #[test]
