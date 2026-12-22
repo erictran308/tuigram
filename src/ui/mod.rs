@@ -294,6 +294,59 @@ pub(crate) fn pill(span: Span<'static>, around: Style, colors: &Colors) -> Vec<S
     vec![end(PILL_ENDS[0]), inner, end(PILL_ENDS[1])]
 }
 
+/// Columns a chat's or topic's name keeps at least, before a ❤, or a
+/// topic's "closed", makes way.
+const MIN_NAME: usize = 6;
+/// On a pinned chat or topic with nothing unread.
+const PINNED: &str = "📌";
+
+/// What ends a chat's or a topic's row, as in Telegram: a ❤ while some of
+/// your messages have reactions you haven't seen (`ge`), an @ while some
+/// mention you (`gm`), neither greyed by a mute, then its unread `count`;
+/// with none of them, a pin if it's pinned. The ❤ is left out where they'd
+/// take more than `room` columns.
+fn unread_badges(
+    (reactions, mentions): (i32, i32),
+    count: Vec<Span<'static>>,
+    pinned: bool,
+    room: usize,
+    colors: &Colors,
+) -> Vec<Span<'static>> {
+    let mark = |text| {
+        let mark = Span::from(text).fg(colors.bg).bg(colors.primary);
+        pill(mark, Style::new(), colors)
+    };
+    let mut badges = count;
+    if mentions > 0 {
+        badges = before(mark(" @ "), badges);
+    }
+    if reactions > 0 {
+        // With the mark for its emoji look, as in `reactions::shown`.
+        let with_heart = before(mark(" ❤\u{FE0F} "), badges.clone());
+        if columns(&with_heart) <= room {
+            badges = with_heart;
+        }
+    }
+    if badges.is_empty() && pinned {
+        badges.push(Span::from(PINNED));
+    }
+    badges
+}
+
+/// `first`, then `rest` if there's any, a space between them.
+fn before(mut first: Vec<Span<'static>>, rest: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    if !rest.is_empty() {
+        first.push(Span::from(" "));
+        first.extend(rest);
+    }
+    first
+}
+
+/// How many columns `spans` take.
+fn columns(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.content.width()).sum()
+}
+
 /// The tabs `first..=last` that fit in `width` columns with tab `current`
 /// among them, given how wide each is and the gap between them; where some
 /// are hidden, a `‹` or `›` at that end takes a column.
@@ -3608,7 +3661,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -3677,6 +3730,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     };
     if app.focus == Focus::Messages && !popup && app.unread_mentions() > 0 {
         context.insert(0, lang::t("`gm` mention"));
+    }
+    if app.focus == Focus::Messages && !popup && app.unread_reactions() > 0 {
+        context.insert(0, lang::t("`ge` reaction"));
     }
     let retry = pane.is_some_and(|o| {
         o.cursor_id()
@@ -5023,6 +5079,7 @@ mod tests {
             video_sticker: None,
             service: None,
             mention: false,
+            unread_reactions: false,
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,

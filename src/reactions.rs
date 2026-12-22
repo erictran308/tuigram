@@ -68,6 +68,11 @@ pub struct Reaction {
     pub chosen: bool,
 }
 
+/// Whether anyone but you added one of `reactions`.
+pub fn from_others(reactions: &[Reaction]) -> bool {
+    reactions.iter().any(|r| r.count > i32::from(r.chosen))
+}
+
 /// The reactions on a message, in Telegram's order (most added first).
 pub fn from_info(info: Option<&MessageInteractionInfo>) -> Vec<Reaction> {
     let Some(reactions) = info.and_then(|i| i.reactions.as_ref()) else {
@@ -336,6 +341,19 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn your_own_reaction_alone_is_nobody_elses() {
+        let of = |count, chosen| Reaction {
+            kind: ReactionKind::Emoji("👍".into()),
+            count,
+            chosen,
+        };
+        assert!(!from_others(&[]));
+        assert!(!from_others(&[of(1, true)]));
+        assert!(from_others(&[of(2, true)]));
+        assert!(from_others(&[of(1, true), of(1, false)]));
     }
 
     #[test]
