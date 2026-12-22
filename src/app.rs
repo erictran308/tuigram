@@ -4809,10 +4809,14 @@ impl App {
         }
     }
 
-    /// Sends a read receipt for the newest incoming message (in Saved
-    /// Messages, the newest) once you can see it: the chat pane and the terminal window have focus, and the view
+    /// Sends a read receipt for the newest incoming message once you can
+    /// see it: the chat pane and the terminal window have focus, and the view
     /// is on the newest message (see [`App::watching`]). Viewing it marks the
-    /// whole chat as read. A message that mentions you, answers yours, or
+    /// whole chat as read. While the chat counts unread messages, a newer one
+    /// of yours is viewed too, as a scheduled one that went out comes unread.
+    /// In Saved Messages it always is, or a reminder after many notes would
+    /// be out of sight as they open. One with reactions you haven't seen
+    /// isn't, as that would read them. A message that mentions you, answers yours, or
     /// is yours with reactions you haven't seen, is read once the cursor is
     /// on it, or its album, with nothing over the chat, as Telegram's apps read it once
     /// it's on screen, and the chat up to it; not in a secret chat, where
@@ -4826,29 +4830,37 @@ impl App {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        // In Saved Messages all is yours, and a scheduled one that went out,
-        // a reminder, comes unread.
-        let saved = self.chats.is_saved(chat_id);
-        let reads = |m: &Msg| !m.outgoing || (saved && m.state == SendState::Sent);
-        let newest = open.messages.iter().rev().find(|(_, m)| reads(m));
-        if watching
-            && let Some((&id, _)) = newest
-            && id > open.seen
-        {
-            open.seen = id;
-            open.viewed(id);
-            self.tg.view_messages(open.chat_id, open.topic, vec![id]);
+        // Saved Messages always. Elsewhere a scheduled one that went out
+        // counts as unread, in a forum's row, not its topic's.
+        let reads_yours =
+            self.chats.is_saved(chat_id) || self.chats.get(chat_id).is_some_and(|c| c.unread > 0);
+        let yours = |m: &Msg| reads_yours && m.state == SendState::Sent && !m.unread_reactions;
+        let latest = || open.messages.iter().rev();
+        let theirs = latest()
+            .find(|(_, m)| !m.outgoing)
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen);
+        let yours = latest()
+            .take_while(|(_, m)| m.outgoing)
+            .find(|(_, m)| yours(m))
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen.max(open.seen_yours));
+        // Theirs too when yours is newer: a mention on it is read only by
+        // viewing it.
+        let newest: Vec<i64> = theirs.into_iter().chain(yours).collect();
+        if watching && let Some(&last) = newest.last() {
+            newest.iter().for_each(|&id| open.viewed(id));
+            self.tg.view_messages(open.chat_id, open.topic, newest);
             // Read, their self-destruct timers start.
-            open.start_timers(false, id, SystemTime::now());
+            open.start_timers(false, last, SystemTime::now());
         }
         // Unless one was it, just viewed.
         let unread: Vec<i64> = unread
             .into_iter()
             .filter(|id| open.messages.get(id).is_some_and(Msg::read_by_seeing))
             .collect();
-        if let Some(&last) = unread.last() {
+        if !unread.is_empty() {
             unread.iter().for_each(|&id| open.viewed(id));
-            open.seen = open.seen.max(last);
             self.tg.view_messages(open.chat_id, open.topic, unread);
         }
     }
@@ -5563,7 +5575,7 @@ impl App {
             .as_mut()
             .filter(|o| o.chat_id == chat_id && o.topic == topic)
         {
-            open.seen = open.seen.max(newest);
+            open.viewed(newest);
             open.start_timers(false, newest, SystemTime::now());
         }
     }
@@ -6079,7 +6091,7 @@ impl App {
         let Some(open) = self.open.as_mut().filter(|o| {
             o.unread_line.is_none()
                 && o.selected.is_none()
-                && o.seen == 0
+                && o.seen.max(o.seen_yours) == 0
                 && !matches!(o.loading, Some(Page::Around(_)))
         }) else {
             return;
@@ -18457,7 +18469,10 @@ mod tests {
         let chat = app.chats.add_local(chat_id, "Catch up", None);
         chat.unread = 5;
         chat.last_message = 42;
+        let (_, mut newest) = app.open.as_mut().unwrap().messages.pop_first().unwrap();
+        newest.outgoing = false;
         app.open_chat(chat_id);
+        app.open.as_mut().unwrap().messages.insert(42, newest);
         app.focus = Focus::Chats;
         app.selected = Some(chat_id);
 
@@ -23287,35 +23302,217 @@ mod tests {
     }
 
     #[test]
-    fn a_reminder_in_saved_messages_is_read_though_everything_there_is_yours() {
-        let mut app = test_app("reminder-read");
+    fn a_scheduled_message_of_yours_that_went_out_unread_is_read_once_seen() {
+        let mut app = test_app("sent-scheduled-read");
         app.focus = Focus::Messages;
         let chat_id = app.open.as_ref().unwrap().chat_id;
-        for msg in app.open.as_mut().unwrap().messages.values_mut() {
-            (msg.outgoing, msg.state) = (true, SendState::Sent);
-        }
         let ids = message_ids(&app);
-        let [.., sent, newest] = ids[..] else {
+        let [.., theirs, sent, newest] = ids[..] else {
             panic!("{ids:?}")
         };
-        let seen = |app: &App| app.open.as_ref().unwrap().seen;
+        let msg = |app: &mut App, id: i64, change: &dyn Fn(&mut Msg)| {
+            change(app.open.as_mut().unwrap().messages.get_mut(&id).unwrap());
+        };
+        for &id in &ids {
+            msg(&mut app, id, &|m| {
+                (m.outgoing, m.state) = (id != theirs, SendState::Sent);
+            });
+        }
+        msg(&mut app, theirs, &|m| m.mention = true);
+        let seen = |app: &App| {
+            let open = app.open.as_ref().unwrap();
+            open.seen.max(open.seen_yours)
+        };
+        app.chats.set_unread(chat_id, 0);
         app.mark_seen();
-        assert_eq!(seen(&app), 0, "yours count as read in any other chat");
+        assert_eq!(seen(&app), theirs, "yours isn't unread");
 
-        app.chats.set_my_id(chat_id);
+        // It went out: TDLib counts it.
+        app.open.as_mut().unwrap().seen = 0;
+        msg(&mut app, theirs, &|m| m.mention = true);
+        app.chats.set_unread(chat_id, 1);
         app.terminal_focused = false;
         app.mark_seen();
         assert_eq!(seen(&app), 0, "nobody is there");
         app.terminal_focused = true;
         // One on its way has no id of Telegram's to read up to.
-        let open = app.open.as_mut().unwrap();
-        open.messages.get_mut(&newest).unwrap().state = SendState::Pending;
+        msg(&mut app, newest, &|m| m.state = SendState::Pending);
         app.mark_seen();
         assert_eq!(seen(&app), sent);
-        let open = app.open.as_mut().unwrap();
-        open.messages.get_mut(&newest).unwrap().state = SendState::Sent;
+        let mention = app.open.as_ref().unwrap().messages[&theirs].mention;
+        assert!(!mention, "theirs before it is viewed too");
+        msg(&mut app, newest, &|m| m.state = SendState::Sent);
+
+        // Viewing it would read reactions to it, unseen while writing.
+        msg(&mut app, newest, &|m| m.unread_reactions = true);
+        app.focus = Focus::Input;
+        app.mark_seen();
+        assert!(reactions_unread(&app, newest));
+        assert_eq!(seen(&app), sent);
+        msg(&mut app, newest, &|m| m.unread_reactions = false);
+
+        app.focus = Focus::Messages;
         app.mark_seen();
         assert_eq!(seen(&app), newest);
+
+        // One of yours before theirs is left alone: theirs reads past it.
+        let open = app.open.as_mut().unwrap();
+        (open.seen, open.seen_yours) = (0, 0);
+        open.messages.get_mut(&newest).unwrap().outgoing = false;
+        open.messages.get_mut(&sent).unwrap().mention = true;
+        app.mark_seen();
+        assert_eq!(seen(&app), newest);
+
+        assert!(app.open.as_ref().unwrap().messages[&sent].mention);
+        msg(&mut app, newest, &|m| m.outgoing = true);
+
+        // In a topic too: only its forum's count takes yours in.
+        let mut forum = Forum::new(chat_id);
+        forum.page_to_ask(1);
+        forum.add_page(1, Some(&topics_page(vec![topic(5, "Rust", 9, 0)], 1)));
+        app.forum = Some(forum);
+        for (unread, read) in [(0, theirs), (1, newest)] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), 0, 0);
+            app.mark_seen();
+            assert_eq!(seen(&app), read, "{unread} unread in the forum");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_comes_after_your_newer_message_was_viewed_is_read_too() {
+        let mut app = test_app("reply-below-yours");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 1);
+        let ids = message_ids(&app);
+        let [.., late, yours] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let open = app.open.as_mut().unwrap();
+        for (&id, msg) in &mut open.messages {
+            (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+        }
+        let mut reply = open.messages.remove(&late).unwrap();
+        reply.mention = true;
+        app.mark_seen();
+
+        app.open.as_mut().unwrap().messages.insert(late, reply);
+        app.mark_seen();
+        let mention = |app: &App, id| app.open.as_ref().unwrap().messages[&id].mention;
+        assert!(!mention(&app, late));
+
+        // Neither is viewed again.
+        app.focus = Focus::Input;
+        for id in [late, yours] {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().mention = true;
+        }
+        app.mark_seen();
+        assert!(mention(&app, late) && mention(&app, yours));
+    }
+
+    #[test]
+    fn a_mention_before_your_newer_message_is_read_though_yours_was_seen_first() {
+        // By its reactions with the cursor on it, or by `R`, also before
+        // the newest messages are loaded.
+        for (by_r, loaded) in [(false, true), (true, true), (true, false)] {
+            let mut app = test_app("mention-below-yours");
+            app.focus = Focus::Messages;
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let ids = message_ids(&app);
+            let [.., theirs, yours] = ids[..] else {
+                panic!("{ids:?}")
+            };
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in &mut open.messages {
+                (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+                msg.mention = id == theirs;
+                msg.unread_reactions = id == yours && !by_r;
+            }
+            open.selected = Some(yours);
+            if by_r {
+                let later = match loaded {
+                    true => BTreeMap::new(),
+                    false => open.messages.split_off(&theirs),
+                };
+                app.read_up_to(chat_id, None, yours);
+                app.open.as_mut().unwrap().messages.extend(later);
+            } else {
+                app.mark_seen();
+                assert!(!reactions_unread(&app, yours));
+            }
+            let mention = |app: &App| app.open.as_ref().unwrap().messages[&theirs].mention;
+            assert!(mention(&app), "not viewed yet");
+
+            app.open.as_mut().unwrap().selected = None;
+            app.mark_seen();
+            assert!(!mention(&app), "by R: {by_r}, loaded: {loaded}");
+        }
+    }
+
+    #[test]
+    fn viewing_an_older_message_doesnt_have_the_newest_viewed_again() {
+        let mut app = test_app("viewed-older");
+        let ids = message_ids(&app);
+        let open = app.open.as_mut().unwrap();
+        for outgoing in [false, true] {
+            open.messages
+                .values_mut()
+                .for_each(|m| m.outgoing = outgoing);
+            open.viewed(ids[2]);
+            open.viewed(ids[1]);
+        }
+        assert_eq!((open.seen, open.seen_yours), (ids[2], ids[2]));
+    }
+
+    #[test]
+    fn a_topic_described_late_goes_to_its_unread_only_if_nothing_was_viewed_in_it() {
+        // By `R` before its messages are loaded, last.
+        for (seen, seen_yours, by_r) in [(0, 0, false), (7, 0, false), (0, 7, false), (0, 0, true)]
+        {
+            let mut app = test_app("topic-known-viewed");
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let mut forum = Forum::new(chat_id);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 3,
+                ..topic(5, "Rust", 9, 2)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), seen, seen_yours);
+            if by_r {
+                app.read_up_to(chat_id, Some(5), 1000);
+            }
+            app.topic_known();
+            let moved = app.open.as_ref().unwrap().unread_line == Some(3);
+            let viewed = by_r || seen + seen_yours > 0;
+            assert_eq!(moved, !viewed, "{seen} {seen_yours} {by_r}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_in_saved_messages_is_read_though_everything_there_is_yours() {
+        let mut app = test_app("reminder-read");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_my_id(chat_id);
+        let newest = message_ids(&app).last().copied();
+        // Notes too, though they count nothing: a reminder after a page of
+        // them would else be out of sight as the chat opens.
+        for unread in [1, 0] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            open.seen_yours = 0;
+            for msg in open.messages.values_mut() {
+                (msg.outgoing, msg.state) = (true, SendState::Sent);
+            }
+            app.mark_seen();
+            assert_eq!(Some(app.open.as_ref().unwrap().seen_yours), newest);
+        }
     }
 
     #[test]

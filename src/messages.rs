@@ -1484,8 +1484,11 @@ pub struct OpenChat {
     /// the post's copy there. Every comment is drawn on the left, and a
     /// reply to the root (the post the comments are about) quotes nothing.
     pub thread: Option<i64>,
-    /// The newest message a read receipt was sent for.
+    /// The newest message from someone else viewed ([`OpenChat::viewed`]).
     pub seen: i64,
+    /// The newest viewed of yours, or that wasn't loaded. Apart from `seen`:
+    /// one of theirs from before it may not have been, or may still come.
+    pub seen_yours: i64,
     pub messages: BTreeMap<i64, Msg>,
     /// Message under the cursor. `None` means "the newest one, and follow new arrivals".
     pub selected: Option<i64>,
@@ -1573,6 +1576,7 @@ impl OpenChat {
             topic: None,
             thread: None,
             seen: 0,
+            seen_yours: 0,
             messages: BTreeMap::new(),
             selected: None,
             scroll: None,
@@ -2327,10 +2331,15 @@ impl OpenChat {
     /// before TDLib says so. The mention of a voice or video message is
     /// read only by playing it.
     pub fn viewed(&mut self, id: i64) {
+        let mut seen = &mut self.seen_yours;
         if let Some(msg) = self.messages.get_mut(&id) {
             msg.mention &= msg.unplayed;
             msg.unread_reactions = false;
+            if !msg.outgoing {
+                seen = &mut self.seen;
+            }
         }
+        *seen = id.max(*seen);
     }
 
     /// Starts the self-destruct timers TDLib starts when messages are read:
