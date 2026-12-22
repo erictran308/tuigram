@@ -101,11 +101,15 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Set how long messages in a secret chat last once seen" => {
             "Задать, сколько живут сообщения секретного чата после просмотра"
         }
-        "No unread mentions" => "Нет непрочитанных упоминаний",
         "Nobody mentioned you here" => "Здесь вас никто не упоминал",
         "No older mentions" => "Более старых упоминаний нет",
         "No newer mentions" => "Более новых упоминаний нет",
-        "No unread reactions" => "Нет непрочитанных реакций",
+        "Nobody reacted to you here" => "Здесь на ваши сообщения никто не реагировал",
+        "No older reactions" => "Более старых реакций нет",
+        "No newer reactions" => "Более новых реакций нет",
+        "No reactions on the nearest {count} of your messages" => {
+            "На ближайших ваших сообщениях ({count}) реакций нет"
+        }
         "Press gm on a topic to go to its mentions" => {
             "Нажмите gm на теме, чтобы перейти к упоминаниям в ней"
         }
@@ -997,8 +1001,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the chat at a message that mentions you" => {
             "Открыть чат на сообщении с упоминанием вас"
         }
-        "Open the chat at a message of yours with new reactions" => {
-            "Открыть чат на вашем сообщении с новыми реакциями"
+        "Open the chat at a message of yours with reactions" => {
+            "Открыть чат на вашем сообщении с реакциями"
         }
         "Next / previous folder, then the archive" => "Следующая / предыдущая папка, затем архив",
         "Filter chats by name" => "Фильтр чатов по имени",
@@ -1020,8 +1024,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the topic at a message that mentions you" => {
             "Открыть тему на сообщении с упоминанием вас"
         }
-        "Open the topic at a message of yours with new reactions" => {
-            "Открыть тему на вашем сообщении с новыми реакциями"
+        "Open the topic at a message of yours with reactions" => {
+            "Открыть тему на вашем сообщении с реакциями"
         }
         "Mark the topic as read (asks first)" => "Отметить тему прочитанной (сначала спросит)",
         "Resize the topics pane: h / l, = as at first" => "Ширина панели тем: h / l, = как было",
@@ -1084,8 +1088,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor" => {
             "К самому старому непрочитанному с упоминанием вас или ответом вам (@ в списке чатов), просмотр читает его; когда все просмотрены — к сообщению до / после курсора"
         }
-        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them" => {
-            "К самому старому вашему сообщению с непросмотренными реакциями (❤ в списке чатов), просмотр читает их"
+        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them; once you've seen them all, to the one before / after the cursor" => {
+            "К самому старому вашему сообщению с непросмотренными реакциями (❤ в списке чатов), просмотр читает их; когда все просмотрены — к сообщению до / после курсора"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Снова вперёд, как Ctrl-i (большинство терминалов шлют Ctrl-i как Tab)"
@@ -1716,8 +1720,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM/ge` непрочитанное/упоминание/реакция · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM/ge/gE` непрочитанное/упоминание/реакция · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
