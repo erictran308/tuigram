@@ -63,6 +63,15 @@ pub struct Topic {
 }
 
 impl Topic {
+    /// How many reactions and mentions in it you haven't seen. Never more
+    /// than its forum (`chat`) counts: when those are all seen at once,
+    /// TDLib leaves its topics' counts as they were.
+    pub fn unseen(&self, chat: Option<&chats::Chat>) -> (i32, i32) {
+        let (reactions, mentions) =
+            chat.map_or((i32::MAX, i32::MAX), |c| (c.reactions, c.mentions));
+        (self.reactions.min(reactions), self.mentions.min(mentions))
+    }
+
     pub fn of(topic: &types::ForumTopic) -> Self {
         let mut new = Self {
             id: topic.info.forum_topic_id,
@@ -359,19 +368,21 @@ impl Forum {
     /// row: [`Forum::read_through`], past where the chat is read
     /// (`chat_read_to`). Each place once, so a read TDLib doesn't take
     /// isn't sent again on every change in the forum. Not while a topic has
-    /// an unread mention or reactions: viewing that message would read
+    /// an unread mention, or that message is yours and its topic or the
+    /// chat (`chat_reactions`) has unread reactions: viewing it could read
     /// them, unseen.
-    pub fn recount(&mut self, chat_read_to: i64) -> Option<i64> {
-        if self
-            .topics
-            .iter()
-            .any(|t| t.mentions > 0 || t.reactions > 0)
-        {
-            return None;
-        }
+    pub fn recount(&mut self, chat_read_to: i64, chat_reactions: i32) -> Option<i64> {
         let up_to = self
             .read_through(chat_read_to)
             .filter(|&up_to| up_to > chat_read_to.max(self.recounted))?;
+        // Either count: TDLib raises the topic's first, and an older answer
+        // about the topic may have put it back.
+        let reactions = |t: &Topic| t.reactions.max(chat_reactions);
+        let reacted = |t: &Topic| t.newest == up_to && t.yours && reactions(t) > 0;
+        let could_read = |t: &Topic| t.mentions > 0 || reacted(t);
+        if self.topics.iter().any(could_read) {
+            return None;
+        }
         self.recounted = up_to;
         Some(up_to)
     }
@@ -447,6 +458,11 @@ impl Forum {
                 // nothing of it.
                 if new.newest == 0 && !gone {
                     new.newest = old.newest;
+                    // Unless that's unknown too, it having been deleted.
+                    if topic.last_message.is_none() && old.newest != 0 {
+                        (new.from, new.yours) = (old.from, old.yours);
+                        new.preview = old.preview.clone();
+                    }
                 }
                 if old.newest > new.newest || old.read_inbox > new.read_inbox {
                     return false;
@@ -542,6 +558,17 @@ impl Forum {
                 topic.unread = 0;
             }
         }
+    }
+
+    /// The whole forum has no unseen mentions left, so no topic has: TDLib
+    /// doesn't say so of each.
+    pub fn mentions_seen(&mut self) {
+        self.topics.iter_mut().for_each(|t| t.mentions = 0);
+    }
+
+    /// As [`Forum::mentions_seen`], for reactions to your messages.
+    pub fn reactions_seen(&mut self) {
+        self.topics.iter_mut().for_each(|t| t.reactions = 0);
     }
 
     /// A new message in the forum: its topic moves up, with one more
@@ -900,12 +927,16 @@ mod tests {
         );
         forum.add_message(&message(30, 1, false));
         forum.set_state(&state(1, 30, 0));
-        assert_eq!(forum.recount(30), None, "the chat is read that far");
-        assert_eq!(forum.recount(10), Some(30));
-        assert_eq!(forum.recount(10), None, "TDLib didn't take it: not again");
+        assert_eq!(forum.recount(30, 0), None, "the chat is read that far");
+        assert_eq!(forum.recount(10, 0), Some(30));
+        assert_eq!(
+            forum.recount(10, 0),
+            None,
+            "TDLib didn't take it: not again"
+        );
         forum.add_message(&message(40, 1, false));
         forum.set_state(&state(1, 40, 0));
-        assert_eq!(forum.recount(10), Some(40), "read further");
+        assert_eq!(forum.recount(10, 0), Some(40), "read further");
     }
 
     #[test]
@@ -924,9 +955,13 @@ mod tests {
             ..state(1, 30, 0)
         };
         forum.set_state(&mentioned);
-        assert_eq!(forum.recount(10), None, "viewing it would read the mention");
+        assert_eq!(
+            forum.recount(10, 0),
+            None,
+            "viewing it would read the mention"
+        );
         forum.set_state(&state(1, 30, 0));
-        assert_eq!(forum.recount(10), Some(30));
+        assert_eq!(forum.recount(10, 0), Some(30));
     }
 
     #[test]
@@ -937,16 +972,41 @@ mod tests {
             1,
             Some(&page(vec![topic(1, "t", 1, 0)], Offset::default(), 1)),
         );
-        forum.add_message(&message(30, 1, false));
-        // The newest may be yours, reacted to: viewing it reads them.
-        let reacted = types::UpdateForumTopic {
-            unread_reaction_count: 1,
-            ..state(1, 30, 0)
-        };
-        forum.set_state(&reacted);
-        assert_eq!(forum.recount(10), None, "viewing it would read them");
+        forum.add_message(&message(30, 1, true));
+        // The newest is yours, and may be reacted to: viewing it reads them.
+        forum.set_state(&state(1, 30, 1));
+        assert_eq!(forum.recount(10, 0), None, "viewing it would read them");
         forum.set_state(&state(1, 30, 0));
-        assert_eq!(forum.recount(10), Some(30));
+        assert_eq!(forum.recount(10, 0), Some(30));
+        // Someone else's has none: they're on one of yours further up.
+        forum.add_message(&message(40, 1, false));
+        forum.set_state(&state(1, 40, 1));
+        assert_eq!(forum.recount(10, 0), Some(40));
+
+        // An answer naming no newest message, made before someone reacted,
+        // doesn't make yours someone else's, and the chat counts it still.
+        forum.add_message(&message(50, 1, true));
+        forum.upsert(&types::ForumTopic {
+            last_read_inbox_message_id: 50,
+            ..topic(1, "t", 1, 0)
+        });
+        assert_eq!(forum.recount(10, 1), None);
+        assert_eq!(forum.recount(10, 0), Some(50));
+    }
+
+    #[test]
+    fn a_deleted_newest_messages_words_go_once_tdlib_names_none() {
+        let mut forum = Forum::new(-100);
+        forum.page_to_ask(1);
+        let empty = topic(1, "t", 1, 0);
+        forum.add_page(1, Some(&page(vec![empty.clone()], Offset::default(), 1)));
+        forum.add_message(&message(30, 1, false));
+        forum.upsert(&empty);
+        assert_eq!(forum.get(1).unwrap().preview, "hello", "still its newest");
+        forum.deleted(&[30], true);
+        forum.upsert(&empty);
+        let topic = forum.get(1).unwrap();
+        assert!(topic.preview.is_empty() && topic.from.is_none());
     }
 
     #[test]

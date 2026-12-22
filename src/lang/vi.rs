@@ -102,6 +102,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "No older mentions" => "Không có lượt nhắc đến cũ hơn",
         "No newer mentions" => "Không có lượt nhắc đến mới hơn",
         "No unread reactions" => "Không có cảm xúc chưa xem",
+        "Press gm on a topic to go to its mentions" => {
+            "Nhấn gm trên một chủ đề để xem các lượt nhắc đến bạn"
+        }
+        "Press ge on a topic to go to its reactions" => {
+            "Nhấn ge trên một chủ đề để xem các cảm xúc mới"
+        }
         "Waiting for network…" => "Đang chờ mạng…",
         "Connecting to the proxy…" => "Đang kết nối tới proxy…",
         "Updating…" => "Đang cập nhật…",
@@ -956,6 +962,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Mở tin nhắn của chủ đề (Enter / h nếu danh sách ở bên phải)"
         }
         "Open the topic and write" => "Mở chủ đề và soạn tin",
+        "Open the topic at a message that mentions you" => "Mở chủ đề tại tin nhắn nhắc đến bạn",
+        "Open the topic at a message of yours with new reactions" => {
+            "Mở chủ đề tại tin nhắn của bạn có cảm xúc mới"
+        }
         "Mark the topic as read (asks first)" => "Đánh dấu chủ đề là đã đọc (hỏi trước)",
         "Resize the topics pane: h / l, = as at first" => {
             "Đổi cỡ khung chủ đề: h / l, = như ban đầu"
@@ -1022,7 +1032,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Đến tin nhắn chưa đọc cũ nhất nhắc đến bạn hoặc trả lời tin nhắn của bạn (@ trong danh sách trò chuyện), xem là đã đọc; khi đã xem hết, đến tin trước / sau con trỏ"
         }
         "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them" => {
-            "Đến tin nhắn cũ nhất của bạn có cảm xúc chưa xem (❤ trong danh sách trò chuyện), xem là đã đọc"
+            "Đến tin nhắn cũ nhất của bạn có cảm xúc chưa xem (❤ trong danh sách trò chuyện), mở ra là tính đã xem"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Tiến tới lại, như Ctrl-i (đa số terminal gửi Ctrl-i thành Tab)"
@@ -1652,8 +1662,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM` chưa đọc/nhắc đến · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM/ge` chưa đọc/nhắc đến/cảm xúc · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"

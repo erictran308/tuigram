@@ -109,6 +109,14 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Open the topic's messages (Enter / h with the list on the right)"),
             ),
             ("i", lang::key("Open the topic and write")),
+            (
+                "gm",
+                lang::key("Open the topic at a message that mentions you"),
+            ),
+            (
+                "ge",
+                lang::key("Open the topic at a message of yours with new reactions"),
+            ),
             ("R", lang::key("Mark the topic as read (asks first)")),
             (
                 "Ctrl-r",

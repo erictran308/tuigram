@@ -1544,7 +1544,7 @@ pub struct OpenChat {
     /// messages: "Unread messages" shows over the first after it, and `gu`
     /// goes there, until it's left.
     pub unread_line: Option<i64>,
-    /// What `gm` or `gM` asked TDLib for, while the answer is on its way.
+    /// What `gm`, `gM` or `ge` asked TDLib for, while the answer is on its way.
     pub mentions_asked: Option<Mentions>,
     /// What the composer started with, the chat's draft, and the message it
     /// answers, or what was last kept as the draft since. Leaving keeps
@@ -2272,10 +2272,13 @@ impl OpenChat {
     }
 
     /// Message `id` was viewed, which reads its mention and its reactions,
-    /// before TDLib says so.
+    /// before TDLib says so. The mention of a voice or video message is
+    /// read only by playing it.
     pub fn viewed(&mut self, id: i64) {
-        self.set_mention_read(id);
-        self.set_unread_reactions(id, false);
+        if let Some(msg) = self.messages.get_mut(&id) {
+            msg.mention &= msg.unplayed;
+            msg.unread_reactions = false;
+        }
     }
 
     /// Starts the self-destruct timers TDLib starts when messages are read:

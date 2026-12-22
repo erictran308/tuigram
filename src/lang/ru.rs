@@ -106,6 +106,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "No older mentions" => "Более старых упоминаний нет",
         "No newer mentions" => "Более новых упоминаний нет",
         "No unread reactions" => "Нет непрочитанных реакций",
+        "Press gm on a topic to go to its mentions" => {
+            "Нажмите gm на теме, чтобы перейти к упоминаниям в ней"
+        }
+        "Press ge on a topic to go to its reactions" => {
+            "Нажмите ge на теме, чтобы перейти к реакциям в ней"
+        }
         "Waiting for network…" => "Ожидание сети…",
         "Connecting to the proxy…" => "Подключение к прокси…",
         "Updating…" => "Обновление…",
@@ -1011,6 +1017,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открыть сообщения темы (Enter / h, если список справа)"
         }
         "Open the topic and write" => "Открыть тему и писать",
+        "Open the topic at a message that mentions you" => {
+            "Открыть тему на сообщении с упоминанием вас"
+        }
+        "Open the topic at a message of yours with new reactions" => {
+            "Открыть тему на вашем сообщении с новыми реакциями"
+        }
         "Mark the topic as read (asks first)" => "Отметить тему прочитанной (сначала спросит)",
         "Resize the topics pane: h / l, = as at first" => "Ширина панели тем: h / l, = как было",
         "Back to the chat list (l with the list on the right)" => {
@@ -1704,8 +1716,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM/ge` непрочитанное/упоминание/реакция · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"

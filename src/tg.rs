@@ -415,6 +415,8 @@ const STICKER_SEARCH_LIMIT: i32 = 100;
 /// Mentions `gm` and `gM` ask for at once, TDLib's most: `gm` goes to
 /// the oldest unseen one, as `ge` to the oldest unseen reactions.
 const MENTIONS_PAGE: i32 = 100;
+/// Pages of unseen ones asked for at most, to reach the oldest.
+const MENTIONS_PAGES: usize = 10;
 /// Members an `@` completion asks for.
 const MEMBER_SEARCH_LIMIT: i32 = 20;
 /// Contacts a search in the `s` picker asks for.
@@ -1026,14 +1028,19 @@ impl Tg {
         let tx = self.tx.clone();
         let client_id = self.client_id;
         // A negative offset adds that many messages newer than `from`.
-        let (filter, from, offset) = match ask {
+        let (filter, mut from, offset) = match ask {
             Mentions::Unread => (enums::SearchMessagesFilter::UnreadMention, 0, 0),
             Mentions::Before(id) => (enums::SearchMessagesFilter::Mention, id, 0),
             Mentions::After(id) => (enums::SearchMessagesFilter::Mention, id, 1 - MENTIONS_PAGE),
             Mentions::Reactions => (enums::SearchMessagesFilter::UnreadReaction, 0, 0),
         };
+        // TDLib finds the newest first, and the oldest unseen one is wanted.
+        let pages = match ask {
+            Mentions::Unread | Mentions::Reactions => MENTIONS_PAGES,
+            Mentions::Before(_) | Mentions::After(_) => 1,
+        };
         self.task(async move {
-            let search = |topic| {
+            let search = |topic, from| {
                 functions::search_chat_messages(
                     chat_id,
                     forum_topic(topic),
@@ -1048,24 +1055,36 @@ impl Tg {
             };
             // TDLib may not narrow these filters to a topic: then the
             // forum's are asked for, and the topic's kept.
-            let mut result = search(topic).await;
-            if result.is_err() && topic.is_some() {
-                result = search(None).await;
-            }
-            let ids = match result {
-                Ok(enums::FoundChatMessages::FoundChatMessages(found)) => Some(
-                    found
-                        .messages
-                        .iter()
-                        .filter(|m| topic.is_none_or(|t| topic_of(m, general) == t))
-                        .map(|m| m.id)
-                        .collect(),
-                ),
-                Err(e) => {
-                    let _ = tx.send(TgEvent::Error(e.message));
-                    None
+            let mut narrowed = topic;
+            let mut ids = Vec::new();
+            let mut failed = false;
+            for page in 0..pages {
+                let mut result = search(narrowed, from).await;
+                if page == 0 && result.is_err() && topic.is_some() {
+                    narrowed = None;
+                    result = search(None, from).await;
                 }
-            };
+                match result {
+                    Ok(enums::FoundChatMessages::FoundChatMessages(found)) => {
+                        let here = found
+                            .messages
+                            .iter()
+                            .filter(|m| topic.is_none_or(|t| topic_of(m, general) == t));
+                        ids.extend(here.map(|m| m.id));
+                        from = found.next_from_message_id;
+                        if from == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TgEvent::Error(e.message));
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            // Those found before a page failed are still somewhere to go.
+            let ids = (!failed || !ids.is_empty()).then_some(ids);
             let _ = tx.send(TgEvent::Mentions {
                 chat_id,
                 topic,
