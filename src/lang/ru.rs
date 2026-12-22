@@ -260,12 +260,37 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages waiting to be sent: cancel one, or send it now" => {
             "Отложенные сообщения: отменить или отправить сейчас"
         }
-        "cancel it" => "отменить",
+        "delete it" => "удалить",
         "send it now" => "отправить сейчас",
         "Open a chat to see its scheduled messages" => {
             "Откройте чат, чтобы увидеть его отложенные сообщения"
         }
-        "That message isn't waiting to be sent any more" => "Это сообщение уже не ждёт отправки",
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Это отложенное сообщение тем временем отправили, отменили или изменили"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Теперь вместе с ним уйдут и другие: нажмите Enter ещё раз"
+        }
+        "The list is loading again: try in a moment" => {
+            "Список загружается заново: попробуйте чуть позже"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Список загружается заново: нажмите y чуть позже"
+        }
+        "It's still on its way to Telegram" => "Оно ещё отправляется в Telegram",
+        "Any others forwarded with it go too." => {
+            "Если вместе с ним переслали другие, они тоже уйдут."
+        }
+        "It may be for any topic of this forum." => {
+            "Оно может относиться к любой теме этого форума."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Оно повторяется: затем Telegram запланирует следующее."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Оно повторяется: все следующие тоже будут отменены."
+        }
+        "The rest of its album goes with it." => "Остальной альбом уйдёт вместе с ним.",
         "Scheduled: {when}" => "Запланировано: {when}",
         "Couldn't list the scheduled messages: {why}" => {
             "Не удалось получить отложенные сообщения: {why}"
@@ -716,6 +741,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
         }
         "That time has already passed" => "Это время уже прошло",
+        "{when}, repeating" => "{when}, с повтором",
         "when online" => "когда будет в сети",
         // record.rs
         "the file can't be made" => "не удаётся создать файл",

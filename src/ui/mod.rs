@@ -925,7 +925,8 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         draw_pinned(frame, chat_area, menu, open, &names, colors);
     }
     if let Some(menu) = &app.scheduled_menu {
-        scheduled::draw(frame, chat_area, menu, colors);
+        let whose = app.chats.title(menu.chat_id).unwrap_or_default();
+        scheduled::draw(frame, chat_area, menu, whose, colors);
     }
     if app.media_menu.is_some() {
         draw_media(frame, chat_area, app, colors);

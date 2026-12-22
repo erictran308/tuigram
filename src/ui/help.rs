@@ -330,6 +330,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("j / k", lang::key("Move")),
             ("g / G", lang::key("First / last")),
+            ("Ctrl-d / Ctrl-u", lang::key("Half a page down / up")),
             ("Enter", lang::key("Send it now (asks first)")),
             (
                 "d",

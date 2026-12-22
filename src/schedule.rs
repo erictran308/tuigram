@@ -10,7 +10,7 @@ use tdlib_rs::enums::MessageSchedulingState;
 use tdlib_rs::types::Message;
 
 use crate::lang;
-use crate::messages::Msg;
+use crate::messages::{Msg, SendState};
 
 /// The unix time `input` names, counting from `now`: `HH:MM` for the next
 /// such time, later today or tomorrow; `YYYY-MM-DD HH:MM` for a moment
@@ -106,6 +106,14 @@ pub struct Scheduled {
     pub at: SendAt,
     /// The message on one line, spoilers hidden.
     pub snippet: String,
+    /// Telegram has it, or it's still on its way there, or was refused:
+    /// TDLib keeps listing a refused one until it's deleted.
+    pub state: SendState,
+    /// It goes again after that time, and again, until it's cancelled.
+    pub repeats: bool,
+    /// Messages of one album share this id; 0 for the rest.
+    album: i64,
+    forwarded: bool,
 }
 
 impl Scheduled {
@@ -117,30 +125,59 @@ impl Scheduled {
             MessageSchedulingState::SendWhenVideoProcessed(s) => SendAt::Date(s.send_date),
             MessageSchedulingState::SendWhenOnline => SendAt::WhenOnline,
         };
+        let repeats = matches!(
+            &message.scheduling_state,
+            Some(MessageSchedulingState::SendAtDate(s)) if s.repeat_period != 0
+        );
+        let id = message.id;
+        let msg = Msg::from(message);
         Some(Self {
-            id: message.id,
+            id,
             at,
-            snippet: Msg::from(message).snippet(),
+            snippet: msg.snippet(),
+            state: msg.state,
+            repeats,
+            album: msg.album,
+            forwarded: msg.forwarded.is_some(),
         })
     }
 
-    /// When it goes, as the status bar says it after `:schedule`.
+    /// The same message, reading the same and going at the same times.
+    fn unchanged(&self, other: &Self) -> bool {
+        let of = |s: &Self| (s.id, s.at, s.repeats);
+        of(self) == of(other) && self.snippet == other.snippet
+    }
+
+    /// When it goes, as the status bar says it after `:schedule`; one
+    /// Telegram refused never does.
     pub fn when<Tz: TimeZone>(&self, now: &DateTime<Tz>) -> String {
+        if matches!(self.state, SendState::Failed { .. }) {
+            return lang::t("not sent").into();
+        }
         match self.at {
+            SendAt::Date(at) if self.repeats => {
+                lang::f("{when}, repeating", &[("when", &describe(at, now))])
+            }
             SendAt::Date(at) => describe(at, now),
             SendAt::WhenOnline => lang::t("when online").into(),
         }
     }
 }
 
-/// The `:scheduled` popup: the messages waiting to be sent in a chat, or a
-/// forum topic, soonest first. The cursor is kept on a message, not a row:
+/// The `:scheduled` popup: the messages waiting to be sent in a chat, or in
+/// all of a forum, soonest first. The cursor is kept on a message, not a row:
 /// they go out, or are cancelled or added on another device, while it's open.
 pub struct ScheduledMenu {
     pub chat_id: i64,
-    pub topic: Option<i32>,
-    /// The request whose answer it waits for: any other is stale.
+    /// The latest request, whose answer alone counts.
     pub request: u32,
+    /// Its answer hasn't come: more may be waiting than the rows say.
+    pub waiting: bool,
+    /// Messages that changed or went since that request, which its answer
+    /// may be from before.
+    since_asked: Vec<i64>,
+    /// Those listed that may not be as the rows say, until a newer list comes.
+    outdated: Vec<i64>,
     /// `None` until TDLib answers.
     pub rows: Option<Vec<Scheduled>>,
     /// The message under the cursor.
@@ -151,25 +188,59 @@ pub struct ScheduledMenu {
 
 impl ScheduledMenu {
     /// Not asked for yet.
-    pub fn new(chat_id: i64, topic: Option<i32>) -> Self {
+    pub fn new(chat_id: i64) -> Self {
         Self {
             chat_id,
-            topic,
             request: 0,
+            waiting: false,
+            since_asked: Vec::new(),
+            outdated: Vec::new(),
             rows: None,
             message_id: None,
             row: 0,
         }
     }
 
+    /// The list was asked for, as number `request`.
+    pub fn asked(&mut self, request: u32) {
+        self.request = request;
+        self.waiting = true;
+        self.since_asked.clear();
+    }
+
+    /// Messages `ids` of its chat changed or went. Whether to ask for the
+    /// list again: it has one of them.
+    pub fn touch(&mut self, ids: &[i64]) -> bool {
+        let rows = self.rows.iter().flatten().map(|s| s.id);
+        let listed: Vec<i64> = rows.filter(|id| ids.contains(id)).collect();
+        self.outdated.extend(&listed);
+        if self.waiting {
+            self.since_asked.extend(ids);
+        }
+        !listed.is_empty()
+    }
+
     /// TDLib's list. The cursor stays on its message, or, once that's gone,
     /// on the one now in its row: every action on it asks first, naming it.
-    pub fn set(&mut self, mut rows: Vec<Scheduled>) {
+    /// Whether to ask again: one listed changed after this was asked for.
+    pub fn set(&mut self, mut rows: Vec<Scheduled>) -> bool {
         rows.sort_by_key(|s| (s.at, s.id));
         let kept = rows.iter().position(|s| Some(s.id) == self.message_id);
         self.row = kept.unwrap_or(self.row.min(rows.len().saturating_sub(1)));
         self.message_id = rows.get(self.row).map(|s| s.id);
+        self.waiting = false;
+        self.outdated = std::mem::take(&mut self.since_asked);
+        self.outdated.retain(|&id| rows.iter().any(|s| s.id == id));
         self.rows = Some(rows);
+        !self.outdated.is_empty()
+    }
+
+    /// TDLib couldn't list them. Any row may be from before a change now.
+    /// Whether there are rows to keep up.
+    pub fn refused(&mut self) -> bool {
+        self.waiting = false;
+        self.outdated = self.rows.iter().flatten().map(|s| s.id).collect();
+        !self.outdated.is_empty()
     }
 
     pub fn row(&self) -> Option<usize> {
@@ -195,15 +266,59 @@ impl ScheduledMenu {
         }
     }
 
-    /// It lists one of `ids` of chat `chat_id`.
-    pub fn lists(&self, chat_id: i64, ids: &[i64]) -> bool {
-        chat_id == self.chat_id && (self.rows.iter().flatten()).any(|s| ids.contains(&s.id))
+    /// It lists `row` of chat `chat_id`, unchanged as far as TDLib said.
+    pub fn still_lists(&self, chat_id: i64, row: &Scheduled) -> bool {
+        chat_id == self.chat_id
+            && !self.outdated.contains(&row.id)
+            && (self.rows.iter().flatten()).any(|s| s.unchanged(row))
+    }
+
+    /// What Telegram also sends when `row` is sent now: the rest of its
+    /// album, and what was forwarded together with it. TDLib doesn't say
+    /// which those are, so any forwarded for the same time may be, and one
+    /// forwarded with its sender hidden can't be told from any other.
+    fn along(&self, row: &Scheduled) -> (Vec<i64>, Vec<i64>) {
+        let refused = |s: &Scheduled| matches!(s.state, SendState::Failed { .. });
+        let others = || (self.rows.iter().flatten()).filter(|s| s.id != row.id && !refused(s));
+        let of_its_album = |s: &&Scheduled| row.album != 0 && s.album == row.album;
+        let forwarded =
+            |s: &&Scheduled| row.forwarded && s.forwarded && s.at == row.at && !of_its_album(s);
+        (
+            others().filter(of_its_album).map(|s| s.id).collect(),
+            others().filter(forwarded).map(|s| s.id).collect(),
+        )
+    }
+
+    /// `row` and the messages that may go out with it.
+    pub fn ids_going(&self, row: &Scheduled) -> Vec<i64> {
+        let (album, forwarded) = self.along(row);
+        [vec![row.id], album, forwarded].concat()
+    }
+
+    /// The lines the `Confirm` to send `row` shows about the others.
+    pub fn goes_along(&self, row: &Scheduled) -> Vec<&'static str> {
+        let (album, forwarded) = self.along(row);
+        let mut lines = Vec::new();
+        if !album.is_empty() {
+            lines.push(lang::t("The rest of its album goes with it."));
+        }
+        if !forwarded.is_empty() {
+            lines.push(lang::t("Any others forwarded with it go too."));
+        }
+        lines
     }
 
     /// A message of its chat got the id Telegram gave it.
     pub fn renumber(&mut self, chat_id: i64, old_id: i64, id: i64) {
-        if chat_id == self.chat_id && self.message_id == Some(old_id) {
-            self.message_id = Some(id);
+        if chat_id != self.chat_id {
+            return;
+        }
+        let rows = self.rows.iter_mut().flatten().map(|s| &mut s.id);
+        let noted = self.outdated.iter_mut().chain(&mut self.since_asked);
+        for message in rows.chain(&mut self.message_id).chain(noted) {
+            if *message == old_id {
+                *message = id;
+            }
         }
     }
 }
