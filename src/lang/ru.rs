@@ -257,6 +257,48 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages can't be scheduled in secret chats" => {
             "В секретных чатах нельзя планировать сообщения"
         }
+        "Messages waiting to be sent: cancel one, or send it now" => {
+            "Отложенные сообщения: отменить или отправить сейчас"
+        }
+        "delete it" => "удалить",
+        "send it now" => "отправить сейчас",
+        "Open a chat to see its scheduled messages" => {
+            "Откройте чат, чтобы увидеть его отложенные сообщения"
+        }
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Это отложенное сообщение тем временем отправили, отменили или изменили"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Теперь вместе с ним уйдут и другие: нажмите Enter ещё раз"
+        }
+        "The list is loading again: try in a moment" => {
+            "Список загружается заново: попробуйте чуть позже"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Список загружается заново: нажмите y чуть позже"
+        }
+        "It's still on its way to Telegram" => "Оно ещё отправляется в Telegram",
+        "Any others forwarded with it go too." => {
+            "Если вместе с ним переслали другие, они тоже уйдут."
+        }
+        "It may be for any topic of this forum." => {
+            "Оно может относиться к любой теме этого форума."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Оно повторяется: затем Telegram запланирует следующее."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Оно повторяется: все следующие тоже будут отменены."
+        }
+        "The rest of its album goes with it." => "Остальной альбом уйдёт вместе с ним.",
+        "Scheduled: {when}" => "Запланировано: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Не удалось получить отложенные сообщения: {why}"
+        }
+        "Send this scheduled message now?" => "Отправить отложенное сообщение сейчас?",
+        "It goes out now instead." => "Оно уйдёт сейчас, а не в назначенное время.",
+        "Cancel this scheduled message?" => "Отменить отложенное сообщение?",
+        "It's deleted without being sent." => "Оно будет удалено без отправки.",
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
         "Open a secret chat first (:secret starts one)" => {
@@ -699,6 +741,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
         }
         "That time has already passed" => "Это время уже прошло",
+        "{when}, repeating" => "{when}, с повтором",
+        "when online" => "когда будет в сети",
         // record.rs
         "the file can't be made" => "не удаётся создать файл",
         "the file can't be written" => "не удаётся записать файл",
@@ -966,8 +1010,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Везде",
         "This help, and settings" => "Эта справка и настройки",
-        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Команда: info, poll, secret, key, timer, schedule, leave, proxy или logout"
+        "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout" => {
+            "Команда: info, poll, secret, key, timer, schedule, scheduled, leave, proxy или logout"
+        }
+        "Scheduled messages (:scheduled)" => "Отложенные сообщения (:scheduled)",
+        "First / last" => "Первое / последнее",
+        "Send it now (asks first)" => "Отправить сейчас (сначала спросит)",
+        "Cancel it: it's deleted unsent (asks first)" => {
+            "Отменить: оно удаляется неотправленным (сначала спросит)"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Отправить написанное позже: ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут"
@@ -1260,6 +1310,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Played by" => "Воспроизвели",
         "Played by ({count})" => "Воспроизвели ({count})",
         "Nobody yet" => "Пока никто",
+        // ui/scheduled.rs
+        "Scheduled messages" => "Отложенные сообщения",
+        " `Enter` send now · `d` cancel · `Esc` close " => {
+            " `Enter` отправить сейчас · `d` отменить · `Esc` закрыть "
+        }
+        "No messages are waiting to be sent here" => "Здесь нет сообщений, ждущих отправки",
         // ui/info.rs
         "secret chat" => "секретный чат",
         "channel" => "канал",
@@ -1674,6 +1730,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `P` открепить · `Esc` закрыть"
+        }
+        "  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close" => {
+            "  `j/k` выбор · `Enter` отправить сейчас · `d` отменить · `Esc` закрыть"
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `O` показать файл · `Esc` закрыть"
