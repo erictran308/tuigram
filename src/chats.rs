@@ -71,6 +71,9 @@ pub struct Chat {
     /// Unread messages that mention you or answer yours, which `gm` goes
     /// through.
     pub mentions: i32,
+    /// Messages of yours with reactions you haven't seen, which `ge` goes
+    /// through.
+    pub reactions: i32,
     /// Your messages up to this id have been read: by the other person, or
     /// by anyone in a group.
     pub read_outbox: i64,
@@ -406,6 +409,7 @@ impl Chats {
             is_private,
             unread: chat.unread_count,
             mentions: chat.unread_mention_count,
+            reactions: chat.unread_reaction_count,
             read_outbox: chat.last_read_outbox_message_id,
             read_inbox: chat.last_read_inbox_message_id,
             preview: chat.last_message.as_ref().map(preview).unwrap_or_default(),
@@ -537,6 +541,14 @@ impl Chats {
     pub fn set_mentions(&mut self, chat_id: i64, count: i32) {
         if let Some(chat) = self.by_id.get_mut(&chat_id) {
             chat.mentions = count;
+        }
+    }
+
+    /// How many messages of yours have reactions you haven't seen, from
+    /// `updateChatUnreadReactionCount` and `updateMessageUnreadReactions`.
+    pub fn set_reactions(&mut self, chat_id: i64, count: i32) {
+        if let Some(chat) = self.by_id.get_mut(&chat_id) {
+            chat.reactions = count;
         }
     }
 
@@ -1212,6 +1224,7 @@ impl Chat {
             is_private: false,
             unread: 0,
             mentions: 0,
+            reactions: 0,
             read_outbox: 0,
             read_inbox: 0,
             preview: String::new(),

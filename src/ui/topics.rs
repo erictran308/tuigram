@@ -15,14 +15,12 @@ use crate::theme::Colors;
 use crate::topics::{Forum, Topic};
 
 use super::messages::Names;
-use super::{border, truncate};
+use super::{MIN_NAME, border, truncate};
 
 /// The General topic's icon, as in Telegram.
 const GENERAL_ICON: &str = "#";
 /// Other topics', in their color.
 const ICON: &str = "●";
-/// On the right of a pinned topic with nothing unread.
-const PINNED: &str = "📌";
 /// Before what was left written in a topic.
 fn draft_label() -> &'static str {
     lang::t("Draft: ")
@@ -31,8 +29,6 @@ fn draft_label() -> &'static str {
 fn closed_label() -> &'static str {
     lang::t(" closed")
 }
-/// Columns a topic's name keeps at least, before "closed" makes way.
-const MIN_NAME: usize = 6;
 
 /// What the pane shows, from the app's state.
 pub struct TopicList<'a> {
@@ -142,24 +138,19 @@ fn rows(
     } else {
         Span::from(ICON).fg(colors.names[topic.accent()])
     };
-    let mut badges = Vec::new();
-    if topic.mentions > 0 {
-        let at = Span::from(" @ ").fg(colors.bg).bg(colors.primary);
-        badges.extend(super::pill(at, Style::new(), colors));
-    }
+    let mut count = Vec::new();
     if topic.unread > 0 {
-        if !badges.is_empty() {
-            badges.push(Span::from(" "));
-        }
-        let count = Span::from(format!(" {} ", topic.unread));
-        let count = count.fg(colors.bg).bg(colors.primary);
-        badges.extend(super::pill(count, Style::new(), colors));
-    } else if topic.pinned {
-        badges.push(Span::from(PINNED));
+        let unread = Span::from(format!(" {} ", topic.unread));
+        let unread = unread.fg(colors.bg).bg(colors.primary);
+        count = super::pill(unread, Style::new(), colors);
     }
-    let badges_w: usize = badges.iter().map(|b| b.content.width()).sum();
     // The icon and a space after it.
     let icon_w = 2;
+    let name_w = topic.name.width().min(MIN_NAME);
+    let room = width.saturating_sub(icon_w + name_w + 1);
+    let marks = topic.unseen(list.names.chats.get(list.forum.chat_id));
+    let badges = super::unread_badges(marks, count, topic.pinned, room, colors);
+    let badges_w = super::columns(&badges);
     // In a narrow pane, "closed" goes before the counts or the name would.
     let closed_label = closed_label();
     let closed = topic.closed && width >= icon_w + closed_label.width() + badges_w + MIN_NAME;
@@ -233,7 +224,8 @@ mod tests {
 
     fn draw_rows(forum: &Forum, width: u16, height: u16) -> Vec<String> {
         let mut chats = Chats::default();
-        chats.add_local(FORUM, "Rustaceans", None);
+        let chat = chats.add_local(FORUM, "Rustaceans", None);
+        (chat.reactions, chat.mentions) = (9, 9);
         draw_in(&chats, forum, width, height)
     }
 
@@ -356,6 +348,51 @@ mod tests {
         assert!(!rows[1].contains("closed"), "{rows:?}");
         let rows = draw_rows(&forum, 40, 6);
         assert!(rows[1].contains("closed"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_topic_with_unread_reactions_shows_a_heart_before_its_count() {
+        let mut forum = Forum::new(FORUM);
+        let mut topic = Topic::local(2, "Announcements", 0, 3, "");
+        topic.reactions = 1;
+        forum.add_local(topic);
+        let rows = draw_rows(&forum, 40, 6);
+        assert!(rows[1].ends_with(" ❤\u{FE0F}    3 │"), "{rows:?}");
+
+        // Once the whole forum has none, a count TDLib left says nothing.
+        let mut chats = Chats::default();
+        chats.add_local(FORUM, "Rustaceans", None);
+        let rows = draw_in(&chats, &forum, 40, 6);
+        assert!(
+            !rows[1].contains('❤') && rows[1].ends_with(" 3 │"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_heart_takes_the_pins_place_and_gives_way_to_a_name_in_a_narrow_pane() {
+        let mut forum = Forum::new(FORUM);
+        let mut topic = Topic::local(2, "Announcements", 0, 0, "");
+        (topic.reactions, topic.pinned) = (1, true);
+        forum.add_local(topic);
+        let rows = draw_rows(&forum, 40, 6);
+        assert!(rows[1].ends_with(" ❤\u{FE0F}  │"), "{rows:?}");
+
+        let mut forum = Forum::new(FORUM);
+        let mut topic = Topic::local(2, "Announcements", 0, 1234, "");
+        (topic.reactions, topic.mentions) = (1, 1);
+        forum.add_local(topic);
+        let rows = draw_rows(&forum, 20, 6);
+        assert!(rows[1].contains("Ann"), "{rows:?}");
+        assert!(rows[1].ends_with(" @   1234 │"), "{rows:?}");
+
+        // A short name leaves it room.
+        let mut forum = Forum::new(FORUM);
+        let mut topic = Topic::local(2, "Al", 0, 5, "");
+        (topic.reactions, topic.mentions) = (1, 1);
+        forum.add_local(topic);
+        let rows = draw_rows(&forum, 20, 6);
+        assert!(rows[1].contains("Al") && rows[1].contains('❤'), "{rows:?}");
     }
 
     #[test]
