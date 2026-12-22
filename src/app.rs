@@ -44,6 +44,7 @@ use crate::poll::{PollDraft, PollFlags, PollStep, Vote, VoteMenu};
 use crate::proxy;
 use crate::reactions::{self, ReactMenu, ReactionKind};
 use crate::record::{Recorder, Take};
+use crate::rights::What;
 use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
@@ -3971,11 +3972,22 @@ impl App {
         let Some(chat_id) = self.focused().map(|o| o.chat_id) else {
             return;
         };
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
+        // An edit goes on where nothing new can be sent.
+        if self.focused().is_some_and(|o| o.editing.is_some()) {
+            self.focus_on(self.writing());
             return;
         }
-        if in_comments || self.chats.joined(chat_id) {
+        // Nobody new writes in a channel, but following it is still offered.
+        let joined = in_comments || self.chats.joined(chat_id);
+        let channel = self.chats.get(chat_id).is_some_and(|c| c.is_channel);
+        if !joined && channel {
+            self.confirm_join(chat_id);
+            return;
+        }
+        if self.refused(chat_id, What::ANY) {
+            return;
+        }
+        if joined {
             self.focus_on(self.writing());
             return;
         }
@@ -4029,15 +4041,28 @@ impl App {
         self.confirm_join(open.chat_id);
     }
 
-    /// Why nothing can be sent in a secret chat now: it waits for the
-    /// other person, or it ended.
-    fn cant_send(&self, chat_id: i64) -> Option<String> {
-        let secret = self.chats.secret(chat_id)?;
+    /// Why none of `kinds` can be sent in the chat now: a secret chat waits
+    /// for the other person or ended, or see [`Chats::cant_send`].
+    fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+        let Some(secret) = self.chats.secret(chat_id) else {
+            return self.chats.cant_send(chat_id, kinds);
+        };
         let name = self
             .users
             .get(&secret.user_id)
             .map_or(lang::t("them"), String::as_str);
         secret.cant_send(name)
+    }
+
+    /// Whether none of `kinds` can be sent in the chat now, which the
+    /// status bar then says.
+    fn refused(&mut self, chat_id: i64, kinds: &[What]) -> bool {
+        let why = self.cant_send(chat_id, kinds);
+        let refused = why.is_some();
+        if refused {
+            self.status = why;
+        }
+        refused
     }
 
     fn leave_insert(&mut self) {
@@ -4244,11 +4269,10 @@ impl App {
             self.status = Some(lang::t("Over SSH, the microphone would be the server's").into());
             return;
         }
-        if let Some(why) = self.cant_send(open.chat_id) {
-            self.status = Some(why);
+        let (chat_id, topic) = (open.chat_id, open.topic);
+        if self.refused(chat_id, &[What::Voice]) {
             return;
         }
-        let (chat_id, topic) = (open.chat_id, open.topic);
         match Recorder::start(&self.outbox()) {
             Ok(recorder) => {
                 self.recording = Some(Recording {
@@ -4309,8 +4333,7 @@ impl App {
     /// once Telegram has it (`App::on_update`, `Update::MessageSendSucceeded`).
     /// Nothing is sent in a secret chat that ended meanwhile.
     fn send_voice(&mut self, chat_id: i64, topic: Option<i32>, take: Take) {
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
+        if self.refused(chat_id, &[What::Voice]) {
             return;
         }
         let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
@@ -4338,10 +4361,21 @@ impl App {
         else {
             return;
         };
-        let cant_send = self.cant_send(chat_id);
         let secret = self.chats.is_secret(chat_id);
         let text = text.trim().to_string();
         let rolls = self.rolls_die(chat_id, &text);
+        // A caption goes wherever its files may.
+        let kinds: Vec<What> = match self.focused() {
+            Some(open) if !open.attachments.is_empty() => (open.attachments.iter())
+                .map(|a| match a.sent_as(open.as_files) {
+                    attach::Kind::Photo { .. } => What::Photo,
+                    attach::Kind::File => What::File,
+                })
+                .collect(),
+            _ if rolls => vec![What::Extra],
+            _ => vec![What::Text],
+        };
+        let cant_send = (kinds.iter()).find_map(|&kind| self.cant_send(chat_id, &[kind]));
         let (reading, here) = (self.reading(), self.focused_pane());
         let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
@@ -4415,7 +4449,7 @@ impl App {
     fn rolls_die(&self, chat_id: i64, text: &str) -> bool {
         crate::dice::rolls(text)
             && !self.chats.is_secret(chat_id)
-            && self.chats.sends_other(chat_id)
+            && self.chats.cant_send(chat_id, &[What::Extra]).is_none()
     }
 
     /// A scheduled message Telegram refused: its text goes back in the
@@ -4505,11 +4539,11 @@ impl App {
                 Some(lang::t("Write the message first, then :schedule when to send it").into());
             return;
         }
-        if let Some(why) = self.cant_send(open.chat_id) {
-            self.status = Some(why);
+        let chat_id = open.chat_id;
+        if self.refused(chat_id, &[What::Text]) {
             return;
         }
-        if self.chats.is_secret(open.chat_id) {
+        if self.chats.is_secret(chat_id) {
             self.status = Some(lang::t("Messages can't be scheduled in secret chats").into());
             return;
         }
@@ -5464,8 +5498,7 @@ impl App {
         let Some((chat_id, _)) = self.open_secret_chat() else {
             return;
         };
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
+        if self.refused(chat_id, What::ANY) {
             return;
         }
         self.timer_menu = Some(TimerMenu::new(chat_id, self.chats.auto_delete(chat_id)));
@@ -5485,8 +5518,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('l') => {
                 let (chat_id, seconds) = (menu.chat_id, menu.choices[menu.selected]);
                 self.timer_menu = None;
-                if let Some(why) = self.cant_send(chat_id) {
-                    self.status = Some(why);
+                if self.refused(chat_id, What::ANY) {
                     return;
                 }
                 // Only if it changes: setting it again would send the chat a
@@ -6584,9 +6616,7 @@ impl App {
         if !can_retry {
             let said = lang::t("Telegram won't take this message again: `d` deletes it");
             self.status = Some(said.into());
-        } else if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
-        } else {
+        } else if !self.refused(chat_id, What::ANY) {
             self.tg.resend(chat_id, ids);
         }
         true
@@ -6595,6 +6625,11 @@ impl App {
     /// `r`: answer the message under the cursor. Goes straight to Insert mode,
     /// keeping whatever was already typed.
     fn reply_to_selected(&mut self) {
+        if let Some(chat_id) = self.focused().map(|o| o.chat_id)
+            && self.refused(chat_id, What::ANY)
+        {
+            return;
+        }
         // Its draft and reply come back, and the new reply replaces that one.
         self.end_edit();
         let writing = self.writing();
@@ -7108,6 +7143,9 @@ impl App {
             }
             Press::Copy(text) => self.copy_target(Target::Text(text)),
             Press::Send(text) => {
+                if self.refused(chat_id, &[What::Text]) {
+                    return;
+                }
                 // In a group it answers the bot's message, as Telegram's
                 // apps do, so the bot knows whose buttons they were.
                 let private = self.chats.get(chat_id).is_some_and(|c| c.is_private);
@@ -7385,7 +7423,7 @@ impl App {
                     from, message_ids, ..
                 },
                 Choice::Chat(to),
-            ) => match self.cant_send(to) {
+            ) => match self.cant_send(to, What::ANY) {
                 Some(why) => self.status = Some(why),
                 None => self.tg.forward(to, from, message_ids),
             },
@@ -7523,7 +7561,11 @@ impl App {
             self.status = Some(lang::t("An edit can't change a message into a sticker").into());
             return;
         }
-        self.stickers = Some(StickerPanel::new(open.chat_id));
+        let chat_id = open.chat_id;
+        if self.refused(chat_id, &[What::Extra]) {
+            return;
+        }
+        self.stickers = Some(StickerPanel::new(chat_id));
         self.tg.stickers(Source::Recent);
         self.tg.stickers(Source::Favorites);
         self.tg.sticker_sets();
@@ -7625,13 +7667,13 @@ impl App {
         let Some(sticker) = panel.current().cloned() else {
             return;
         };
-        if let Some(why) = self.cant_send(panel.chat_id) {
-            self.status = Some(why);
+        let chat_id = panel.chat_id;
+        if self.refused(chat_id, &[What::Extra]) {
             return;
         }
         let (reading, here) = (self.reading(), self.focused_pane());
         let here = pane_of(&mut self.open, &mut self.comments, here);
-        let Some(open) = here.filter(|o| o.chat_id == panel.chat_id) else {
+        let Some(open) = here.filter(|o| o.chat_id == chat_id) else {
             return;
         };
         let reply_to = open.reply.take().map(|r| r.id);
@@ -9411,7 +9453,10 @@ impl App {
                 self.status = Some(lang::t("Files can't be added to an edit").into());
                 false
             }
-            Some(_) => true,
+            Some(open) => {
+                let chat_id = open.chat_id;
+                !self.refused(chat_id, &[What::File, What::Photo])
+            }
         }
     }
 
@@ -9487,6 +9532,10 @@ impl App {
         let Some(open) = self.focused() else {
             return;
         };
+        let (chat_id, editing) = (open.chat_id, open.editing.is_some());
+        if !editing && self.refused(chat_id, What::ANY) {
+            return;
+        }
         // Over SSH the system clipboard is the other computer's. The
         // terminal's own paste brings the user's, as a bracketed paste.
         if self.clipboard.remote {
@@ -9496,8 +9545,10 @@ impl App {
             );
             return;
         }
-        self.clipboard.paste(open.destination());
-        self.pasting = true;
+        if let Some(place) = self.focused().map(OpenChat::destination) {
+            self.clipboard.paste(place);
+            self.pasting = true;
+        }
     }
 
     fn on_pasted(&mut self, pasted: Pasted) {
@@ -10160,8 +10211,7 @@ impl App {
                 Some(lang::t("Polls go to groups, channels, bots and Saved Messages").into());
             return;
         }
-        if self.chats.read_only(open.chat_id) {
-            self.status = Some(lang::t("Only the channel's admins post in it").into());
+        if self.refused(open.chat_id, &[What::Poll]) {
             return;
         }
         self.open_poll_prompt(PollStep::Question, PollDraft::default());
@@ -19271,6 +19321,163 @@ mod tests {
         app.chats.set_read_only(44, false);
         command(&mut app, "poll");
         assert!(app.prompt.is_some(), "an admin's");
+    }
+
+    /// A group open in the app, whose admins let its members send `members`.
+    fn open_group(app: &mut App, members: tdlib_rs::types::ChatPermissions) {
+        let group = 700;
+        app.chats.add_local(group, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_permissions(group, &members);
+        app.open = Some(OpenChat::new(group));
+        app.focus = Focus::Messages;
+    }
+
+    fn muted(until: i32) -> ChatMemberStatus {
+        ChatMemberStatus::Restricted(tdlib_rs::types::ChatMemberStatusRestricted {
+            is_member: true,
+            restricted_until_date: until,
+            permissions: Default::default(),
+        })
+    }
+
+    fn all_messages() -> tdlib_rs::types::ChatPermissions {
+        tdlib_rs::types::ChatPermissions {
+            can_send_basic_messages: true,
+            can_send_photos: true,
+            can_send_documents: true,
+            can_send_voice_notes: true,
+            can_send_polls: true,
+            can_send_other_messages: true,
+            ..Default::default()
+        }
+    }
+
+    const MUTED: &str = "The admins of this group have restricted your ability to send messages";
+
+    #[test]
+    fn nothing_starts_a_message_while_a_groups_admins_mute_you() {
+        let mut app = test_app("muted");
+        open_group(&mut app, all_messages());
+        let peer = Peer::Supergroup(9);
+        app.chats.set_status(peer, &muted(0));
+        for key in ['i', 'r', 'a', 'p', 'V'] {
+            app.status = None;
+            app.on_key(KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.status.as_deref(), Some(MUTED), "{key}");
+            assert_eq!(app.focus, Focus::Messages, "{key}");
+            assert!(app.prompt.is_none() && app.recording.is_none(), "{key}");
+        }
+        // Muted while writing: Enter keeps what's written.
+        app.focus = Focus::Input;
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        app.status = None;
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["hello"]);
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        assert!(app.stickers.is_none());
+
+        // Lifted, and over by its date.
+        app.focus = Focus::Messages;
+        for status in [ChatMemberStatus::Member(Default::default()), muted(1)] {
+            app.chats.set_status(peer, &status);
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus, Focus::Input);
+            app.focus = Focus::Messages;
+        }
+    }
+
+    #[test]
+    fn an_edit_goes_on_in_a_group_that_muted_you() {
+        let mut app = test_app("muted-edit");
+        let id = plain_message(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        assert!(app.cant_send(chat_id, What::ANY).is_some());
+        app.start_edit(id, "fixed".into());
+        app.focus = Focus::Messages;
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["fixed"]);
+    }
+
+    #[test]
+    fn a_group_that_takes_only_photos_refuses_the_text_alone() {
+        let mut app = test_app("photos-only");
+        let photos = tdlib_rs::types::ChatPermissions {
+            can_send_photos: true,
+            ..Default::default()
+        };
+        open_group(&mut app, photos);
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Input);
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send text messages")
+        );
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["hello"]);
+    }
+
+    #[test]
+    fn a_channel_you_only_read_isnt_written_in_but_can_be_joined() {
+        let mut app = test_app("read-only-channel");
+        let channel = app.chats.add_local(-10044, "News", None);
+        channel.is_channel = true;
+        channel.peer = Some(Peer::Supergroup(44));
+        app.chats.set_read_only(44, true);
+        app.open = Some(OpenChat::new(-10044));
+        app.focus = Focus::Messages;
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Only the channel's admins post in it")
+        );
+        app.chats.set_member(44, false);
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(app.confirm.is_some(), "it asks to join");
+    }
+
+    #[test]
+    fn the_message_box_says_why_nothing_can_be_written() {
+        let mut app = test_app("muted-box");
+        open_group(&mut app, all_messages());
+        let draw = |app: &mut App, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect::<Vec<String>>()
+                .join("\n")
+        };
+        app.screen = Screen::Main;
+        let before = draw(&mut app, 500);
+        assert!(before.contains("Press i to write a message"), "{before}");
+        assert!(before.contains("a attach"), "{before}");
+
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        // A draft from before is hidden, and comes back.
+        app.open.as_mut().unwrap().composer.insert_str("my draft");
+        let after = draw(&mut app, 500);
+        assert!(after.contains(MUTED), "{after}");
+        for gone in ["Press i to write", "my draft", "a attach", "r reply"] {
+            assert!(!after.contains(gone), "{gone}: {after}");
+        }
+        assert!(after.contains("y copy"), "{after}");
+        // Whole in a narrow window too, on more rows.
+        let narrow = draw(&mut app, 70);
+        for word in ["The admins", "restricted", "send messages"] {
+            assert!(narrow.contains(word), "{word}: {narrow}");
+        }
+        app.chats.set_status(
+            Peer::Supergroup(9),
+            &ChatMemberStatus::Creator(Default::default()),
+        );
+        assert!(draw(&mut app, 500).contains("my draft"));
     }
 
     #[test]
