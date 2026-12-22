@@ -2396,6 +2396,7 @@ mod tests {
             video_sticker: None,
             service: None,
             mention: false,
+            unread_reactions: false,
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,

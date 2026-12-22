@@ -21,7 +21,7 @@ use crate::lang;
 use crate::theme::Colors;
 
 use super::messages::Names;
-use super::{LOCK_WIDTH, activity, border, highlight, lock_spans, title_style, truncate};
+use super::{LOCK_WIDTH, MIN_NAME, activity, border, highlight, lock_spans, title_style, truncate};
 
 /// Rows of text per chat, so also the height of its photo.
 const PHOTO_ROWS: u16 = 2;
@@ -63,8 +63,6 @@ const MUTED: &str = " 🔕";
 fn sponsored_label() -> &'static str {
     lang::t(" proxy sponsor")
 }
-/// On the right of a pinned chat with nothing unread.
-const PINNED: &str = "📌";
 /// In place of the count of a chat marked as unread, with nothing in it
 /// unread.
 const MARKED_UNREAD: &str = "●";
@@ -179,35 +177,16 @@ pub fn draw(
             };
             let gap = Span::from(" ".repeat(indent.into()));
             let muted = chats.muted(id);
-            // The unread count, grey for a muted chat as in Telegram, after
-            // an @ while some mention you, which a mute doesn't grey; else
-            // a pin for a pinned one.
-            let mut badges = Vec::new();
-            if chat.mentions > 0 {
-                let at = Span::from(" @ ").fg(colors.bg).bg(colors.primary);
-                badges.extend(super::pill(at, Style::new(), colors));
-            }
+            // The unread count, grey for a muted chat as in Telegram.
+            let color = if muted { colors.muted } else { colors.primary };
+            let mut count = Vec::new();
             if chat.unread > 0 {
-                if !badges.is_empty() {
-                    badges.push(Span::from(" "));
-                }
-                let bg = if muted { colors.muted } else { colors.primary };
-                let count = Span::from(format!(" {} ", chat.unread));
-                badges.extend(super::pill(
-                    count.fg(colors.bg).bg(bg),
-                    Style::new(),
-                    colors,
-                ));
+                let unread = Span::from(format!(" {} ", chat.unread));
+                count = super::pill(unread.fg(colors.bg).bg(color), Style::new(), colors);
             } else if chat.marked_unread {
                 // Marked as unread on another device: a dot, in the count's
                 // color, where the count would be.
-                if !badges.is_empty() {
-                    badges.push(Span::from(" "));
-                }
-                let color = if muted { colors.muted } else { colors.primary };
-                badges.push(Span::from(MARKED_UNREAD).fg(color));
-            } else if badges.is_empty() && chats.pinned(id) {
-                badges.push(Span::from(PINNED));
+                count.push(Span::from(MARKED_UNREAD).fg(color));
             }
             let title = chats.title(id).unwrap_or_default();
             let mark = chats.badge(id);
@@ -223,7 +202,12 @@ pub fn draw(
             };
             let secret = chats.is_secret(id);
             let lock_w = if secret { LOCK_WIDTH } else { 0 };
-            let badge_w: usize = badges.iter().map(|b| b.content.width()).sum();
+            let beside = lock_w + mark_w + sponsored_w + mute_w;
+            let name_w = title.width().min(MIN_NAME);
+            let room = width.saturating_sub(beside + name_w + 1);
+            let marks = (chat.reactions, chat.mentions);
+            let badges = super::unread_badges(marks, count, chats.pinned(id), room, colors);
+            let badge_w = super::columns(&badges);
             let title = truncate(
                 title,
                 width.saturating_sub(lock_w + badge_w + mark_w + sponsored_w + mute_w + 1),
@@ -734,6 +718,47 @@ mod tests {
             colors.primary,
             "a mute doesn't grey it"
         );
+    }
+
+    #[test]
+    fn a_chat_with_unread_reactions_shows_a_heart_before_its_marks_even_muted() {
+        use tdlib_rs::types::ChatNotificationSettings;
+        let mut chats = Chats::default();
+        let chat = chats.add_local(1, "Team", None);
+        (chat.unread, chat.mentions, chat.reactions) = (5, 2, 1);
+        chats.add_local(2, "Read", None).reactions = 1;
+        chats.set_notifications(
+            1,
+            ChatNotificationSettings {
+                mute_for: 3600,
+                ..ChatNotificationSettings::default()
+            },
+        );
+        chats.refresh();
+        let colors = Colors::default();
+        let buf = render(
+            &list(&chats, None),
+            &mut images(ProtocolType::Halfblocks),
+            40,
+            10,
+        );
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let y = rows.iter().position(|r| r.contains("Team")).unwrap();
+        assert!(
+            rows[y].trim_end().ends_with(" ❤\u{FE0F}    @   5 │"),
+            "{rows:#?}"
+        );
+        let heart = rows[y].chars().position(|c| c == '❤').unwrap() as u16;
+        assert_eq!(
+            buf[(heart, y as u16)].bg,
+            colors.primary,
+            "a mute doesn't grey it"
+        );
+        // Everything else read, it's still there.
+        let y = rows.iter().position(|r| r.contains("Read")).unwrap();
+        assert!(rows[y].trim_end().ends_with(" ❤\u{FE0F}  │"), "{rows:#?}");
     }
 
     fn render(list: &ChatList, images: &mut Images, width: u16, height: u16) -> Buffer {
