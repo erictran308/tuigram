@@ -305,7 +305,8 @@ pub struct Msg {
     /// The text or caption as sent, without labels like "[File]". What `y` copies.
     pub source_text: String,
     /// That text or caption as Telegram has it, before [`text::clean`]: what
-    /// a reply's quote is part of. None for what has neither (a poll, a die).
+    /// a reply's quote is part of. None for a poll, a die or a checklist, whose
+    /// title isn't the message's own text.
     pub quotable: Option<types::FormattedText>,
     pub preview: Option<Preview>,
     /// The file Enter opens: the full photo, the video, the document…
@@ -459,14 +460,25 @@ impl Msg {
 
     /// Part `range` (in bytes) of the text `v` shows, `source_text`, as a
     /// reply's quote of the text Telegram has, without the spaces at its
-    /// ends. None where Telegram's text there isn't what's shown, which
-    /// [`text::clean`] took characters out of, or there's no such text.
-    pub fn quote(&self, range: Range<usize>) -> Option<tg::Quote> {
-        let quotable = self.quotable.as_ref()?;
-        let shown = self.source_text.get(range.clone())?;
+    /// ends: none for spaces alone. Or why it can't be quoted: Telegram's
+    /// text there isn't what's shown, as [`text::clean`] took characters out
+    /// of it, or it's too long, or there's no such text.
+    pub fn quote(&self, range: Range<usize>) -> Result<Option<tg::Quote>, String> {
+        let shown = self.source_text.get(range.clone()).unwrap_or_default();
         let words = shown.trim();
         if words.is_empty() {
-            return None;
+            return Ok(None);
+        }
+        let Some(quotable) = &self.quotable else {
+            return Err(
+                lang::t("Telegram takes no quotes of that: replying without a quote").into(),
+            );
+        };
+        if words.encode_utf16().count() > tg::MAX_QUOTE {
+            return Err(lang::f(
+                "A quote takes at most {max} characters: replying without a quote",
+                &[("max", &tg::MAX_QUOTE)],
+            ));
         }
         let from = range.start + shown.len() - shown.trim_start().len();
         let mut shown_at = 0;
@@ -481,48 +493,14 @@ impl Msg {
             }
             shown_at += c.len_utf8();
         }
-        let start = start?;
-        // Hidden characters inside it would make it longer there.
-        if quotable.text.get(start..start + words.len()) != Some(words) {
-            return None;
-        }
-        let utf16 = |s: &str| i32::try_from(s.encode_utf16().count()).ok();
-        let position = utf16(&quotable.text[..start])?;
-        let end = position.checked_add(utf16(words)?)?;
-        let entities = quotable.entities.iter().filter_map(|e| {
-            use TextEntityType as T;
-            let e_end = e.offset.saturating_add(e.length);
-            let (from, to) = (e.offset.max(position), e_end.min(end));
-            let kept = match e.r#type {
-                T::Bold | T::Italic | T::Underline | T::Strikethrough | T::Spoiler => true,
-                // Half an emoji is no emoji.
-                T::CustomEmoji(_) => (from, to) == (e.offset, e_end),
-                _ => false,
-            };
-            (kept && from < to).then(|| types::TextEntity {
-                offset: from - position,
-                length: to - from,
-                r#type: e.r#type.clone(),
-            })
+        // Hidden characters inside it aren't in `words`, so it isn't found.
+        let quote = start.and_then(|start| {
+            let position = quotable.text[..start].encode_utf16().count();
+            tg::Quote::of(quotable, words, i32::try_from(position).ok()?)
         });
-        Some(tg::Quote {
-            text: types::FormattedText {
-                text: words.to_string(),
-                entities: entities.collect(),
-            },
-            position,
+        quote.map(Some).ok_or_else(|| {
+            lang::t("Telegram has that part otherwise than shown: replying without a quote").into()
         })
-    }
-
-    /// Telegram's text still has `quote`'s words where it says they are.
-    pub fn still_quotes(&self, quote: &tg::Quote) -> bool {
-        let Some(quotable) = &self.quotable else {
-            return false;
-        };
-        let words = quote.text.text.encode_utf16();
-        let start = usize::try_from(quote.position).unwrap_or(usize::MAX);
-        let there = quotable.text.encode_utf16().skip(start);
-        there.take(words.clone().count()).eq(words)
     }
 
     /// It's drawn in an album's one bubble: a photo or video. Images sent
@@ -832,8 +810,8 @@ const SNIPPET_CHARS: usize = 300;
 pub struct Link {
     pub url: String,
     /// The words the link hides behind, when they aren't the URL itself.
-    /// Opening it asks first and shows where it really goes, since
-    /// `https://bank.com` can lead anywhere.
+    /// Opening it outside tuigram asks first and shows where it really goes,
+    /// since `https://bank.com` can lead anywhere.
     pub disguise: Option<String>,
 }
 
@@ -868,6 +846,9 @@ pub struct Replied {
     pub snippet: String,
     /// The part of it a reply quotes, picked with `v`.
     pub quote: Option<tg::Quote>,
+    /// It quoted a part that was dropped, which the bar over the composer
+    /// says until it's sent, cancelled or picked again, or the chat left.
+    pub unquoted: bool,
 }
 
 impl Replied {
@@ -878,7 +859,30 @@ impl Replied {
             outgoing: msg.outgoing,
             snippet: msg.snippet(),
             quote: None,
+            unquoted: false,
         }
+    }
+
+    /// Message `id`, `msg`, answered quoting `quote`, if its text still has
+    /// that.
+    pub fn quoting(id: i64, msg: &Msg, quote: Option<tg::Quote>) -> Self {
+        let mut reply = Self {
+            quote,
+            ..Self::new(id, msg)
+        };
+        reply.requote(msg.quotable.as_ref());
+        reply
+    }
+
+    /// The message's text is now `text`: the quote is as it has it, or
+    /// dropped. Returns whether it was dropped.
+    fn requote(&mut self, text: Option<&types::FormattedText>) -> bool {
+        let Some(was) = self.quote.take() else {
+            return false;
+        };
+        self.quote = was.now(text);
+        self.unquoted = self.quote.is_none();
+        self.unquoted
     }
 
     /// What TDLib is told a message answers.
@@ -991,6 +995,33 @@ fn expired(content: &MessageContent) -> bool {
     )
 }
 
+/// The text a reply can quote part of: a message's text or caption, but not
+/// a checklist's title, which isn't the message's own text.
+fn quotable(content: &MessageContent) -> Option<types::FormattedText> {
+    match content {
+        MessageContent::MessageChecklist(_) => None,
+        // To Telegram a text like any other: one emoji, maybe a custom one,
+        // which its sticker says once that's loaded.
+        MessageContent::MessageAnimatedEmoji(m) => {
+            let custom = match &m.animated_emoji.sticker.as_ref()?.full_type {
+                StickerFullType::CustomEmoji(c) => Some(types::TextEntity {
+                    offset: 0,
+                    length: i32::try_from(m.emoji.encode_utf16().count()).ok()?,
+                    r#type: TextEntityType::CustomEmoji(types::TextEntityTypeCustomEmoji {
+                        custom_emoji_id: c.custom_emoji_id,
+                    }),
+                }),
+                _ => None,
+            };
+            Some(types::FormattedText {
+                text: m.emoji.clone(),
+                entities: custom.into_iter().collect(),
+            })
+        }
+        _ => crate::chats::caption(content).cloned(),
+    }
+}
+
 /// The message as the bubble shows it; media shown only while it's open is
 /// named instead, if `cover`.
 fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
@@ -998,7 +1029,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     let mut body = Body {
         text: content_text_as_sent(content, outgoing),
         source_text: String::new(),
-        quotable: None,
+        quotable: quotable(content),
         preview: None,
         file: None,
         photo: None,
@@ -1230,7 +1261,6 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     }
     if let Some(source) = source {
         body.source_text = text::clean(&source.text);
-        body.quotable = Some(source.clone());
         body.formatted = source
             .entities
             .iter()
@@ -1264,17 +1294,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
             }
         }
     }
-    // A sender can attach a preview of another page than the links in the
-    // text, and Enter opens those links, not the preview's: a preview of
-    // paypal.com under a link to a look-alike would vouch for it. So it
-    // shows only when it's of one of the text's own links.
-    let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_string();
-    if let Some(card) = &body.card
-        && !body
-            .links
-            .iter()
-            .filter_map(|l| link_host(&l.url))
-            .any(|host| bare(&text::clean(&host)) == bare(&card.host))
+    // Enter opens the text's links, not the preview's, so a preview of
+    // another page would vouch for a look-alike.
+    if let C::MessageText(m) = content
+        && let Some(preview) = &m.link_preview
+        && !body.links.iter().any(|l| same_page(&l.url, &preview.url))
     {
         body.card = None;
     }
@@ -1426,6 +1450,38 @@ pub fn link_host(url: &str) -> Option<String> {
         _ => host.rsplit_once(':').map_or(host, |(host, _)| host),
     };
     (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Whether two web links open the same page, however each is written: `http`
+/// or `https`, with or without `www.`, a last `/`, a `#part` or `%` escapes.
+fn same_page(a: &str, b: &str) -> bool {
+    let page = |url: &str| {
+        let url = text::clean(url);
+        let host = link_host(&url)?;
+        let (_, rest) = url.split_once(':')?;
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let path = &rest[rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())..];
+        let path = path.split('#').next().unwrap_or_default();
+        let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+        Some((host, unescaped(path.trim_end_matches('/'))))
+    };
+    page(a).is_some_and(|a| Some(a) == page(b))
+}
+
+/// A link's path with its `%` escapes read, as bytes: they can spell anything.
+fn unescaped(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escape = (*first == b'%')
+            .then(|| std::str::from_utf8(after.get(..2)?).ok())
+            .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escape.unwrap_or(*first));
+        rest = if escape.is_some() { &after[2..] } else { after };
+    }
+    out
 }
 
 /// `1:05`, or `1:02:05` past an hour.
@@ -1580,8 +1636,11 @@ pub struct OpenChat {
     /// the post's copy there. Every comment is drawn on the left, and a
     /// reply to the root (the post the comments are about) quotes nothing.
     pub thread: Option<i64>,
-    /// The newest message a read receipt was sent for.
+    /// The newest message from someone else viewed ([`OpenChat::viewed`]).
     pub seen: i64,
+    /// The newest viewed of yours, or that wasn't loaded. Apart from `seen`:
+    /// one of theirs from before it may not have been, or may still come.
+    pub seen_yours: i64,
     pub messages: BTreeMap<i64, Msg>,
     /// Message under the cursor. `None` means "the newest one, and follow new arrivals".
     pub selected: Option<i64>,
@@ -1669,6 +1728,7 @@ impl OpenChat {
             topic: None,
             thread: None,
             seen: 0,
+            seen_yours: 0,
             messages: BTreeMap::new(),
             selected: None,
             scroll: None,
@@ -2247,11 +2307,38 @@ impl OpenChat {
         self.forget_replaced_view();
     }
 
+    /// Message `message_id` now holds `content`, loaded or not: quotes of it
+    /// are as its text has them now. Returns whether a reply lost its quote.
+    fn requote(&mut self, message_id: i64, content: &MessageContent) -> bool {
+        let text = quotable(content);
+        let text = text.as_ref();
+        let untouched = self.written().1 == self.draft.1;
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        let mut unquoted = false;
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id == message_id {
+                unquoted |= reply.requote(text);
+            }
+        }
+        if let Some(reply) = self.draft_reply.as_mut().filter(|r| r.id == message_id)
+            && let Some(was) = reply.quote.take()
+        {
+            reply.quote = was.now(text);
+            unquoted |= reply.quote.is_none();
+        }
+        // An edit by its sender doesn't make the reply one to save on leaving.
+        if untouched {
+            self.draft.1 = self.written().1;
+        }
+        unquoted
+    }
+
     /// Message `message_id` now holds `content`. Returns whether a reply to
     /// it lost its quote, which Telegram's text no longer has there.
     pub fn set_content(&mut self, message_id: i64, content: &MessageContent) -> bool {
+        let unquoted = self.requote(message_id, content);
         let Some(msg) = self.messages.get_mut(&message_id) else {
-            return false;
+            return unquoted;
         };
         let body = body(content, msg.outgoing);
         let once = msg.destruct.is_some_and(|d| d.after == 0);
@@ -2264,7 +2351,7 @@ impl OpenChat {
         {
             *hidden.other = body;
             hidden.gone = true;
-            return false;
+            return unquoted;
         }
         msg.set_body(body);
         msg.service = Service::of(content);
@@ -2278,15 +2365,9 @@ impl OpenChat {
             self.opening = None;
         }
         let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
-        let mut unquoted = false;
         for reply in self.reply.iter_mut().chain(stashed) {
-            if reply.id != message_id {
-                continue;
-            }
-            reply.snippet = msg.snippet();
-            if reply.quote.as_ref().is_some_and(|q| !msg.still_quotes(q)) {
-                reply.quote = None;
-                unquoted = true;
+            if reply.id == message_id {
+                reply.snippet = msg.snippet();
             }
         }
         unquoted
@@ -2438,10 +2519,15 @@ impl OpenChat {
     /// before TDLib says so. The mention of a voice or video message is
     /// read only by playing it.
     pub fn viewed(&mut self, id: i64) {
+        let mut seen = &mut self.seen_yours;
         if let Some(msg) = self.messages.get_mut(&id) {
             msg.mention &= msg.unplayed;
             msg.unread_reactions = false;
+            if !msg.outgoing {
+                seen = &mut self.seen;
+            }
         }
+        *seen = id.max(*seen);
     }
 
     /// Starts the self-destruct timers TDLib starts when messages are read:
@@ -3441,7 +3527,122 @@ pub(crate) mod tests {
     /// The quote of `part` of the text `v` shows of `msg`.
     fn quote_of(msg: &Msg, part: &str) -> Option<tg::Quote> {
         let start = msg.source_text.find(part).expect("shown");
-        msg.quote(start..start + part.len())
+        msg.quote(start..start + part.len()).unwrap_or_default()
+    }
+
+    /// Why `msg`'s whole text can't be quoted.
+    fn unquotable(msg: &Msg) -> String {
+        msg.quote(0..msg.source_text.len()).expect_err("refused")
+    }
+
+    #[test]
+    fn a_part_too_long_for_a_quote_or_no_text_of_telegrams_says_so() {
+        let long = msg_of(&text_message(&"é".repeat(1025), Vec::new()));
+        assert!(unquotable(&long).contains("1024"), "{}", unquotable(&long));
+        assert!(long.quote(0.."é".len() * 1024).unwrap().is_some());
+        let title = tg::plain("Trip packing".into());
+        let checklist = MessageContent::MessageChecklist(types::MessageChecklist {
+            list: types::Checklist {
+                title: title.clone(),
+                ..Default::default()
+            },
+        });
+        let poll = MessageContent::MessagePoll(types::MessagePoll {
+            poll: types::Poll {
+                id: 1,
+                question: title,
+                options: Vec::new(),
+                total_voter_count: 0,
+                recent_voter_ids: Vec::new(),
+                is_anonymous: true,
+                r#type: tdlib_rs::enums::PollType::Regular(types::PollTypeRegular::default()),
+                open_period: 0,
+                close_date: 0,
+                is_closed: false,
+            },
+        });
+        for content in [checklist, poll] {
+            let msg = msg_of(&content);
+            assert!(msg.source_text.contains("Trip packing"), "v shows it");
+            assert!(unquotable(&msg).contains("no quotes of that"));
+        }
+    }
+
+    #[test]
+    fn a_lone_emoji_is_quoted_with_the_custom_emoji_it_is() {
+        let MessageContent::MessageSticker(m) =
+            sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Webp))
+        else {
+            unreachable!();
+        };
+        let mut custom = m.sticker.clone();
+        custom.full_type = StickerFullType::CustomEmoji(types::StickerFullTypeCustomEmoji {
+            custom_emoji_id: 42,
+            needs_repainting: false,
+        });
+        let quoted = |sticker| {
+            let msg = msg_of(&MessageContent::MessageAnimatedEmoji(
+                types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker: Some(sticker),
+                        sticker_width: 512,
+                        sticker_height: 512,
+                        fitzpatrick_type: 0,
+                        sound: None,
+                    },
+                    emoji: "👍".into(),
+                },
+            ));
+            let quote = quote_of(&msg, "👍").expect("quoted");
+            assert_eq!((quote.text.text.as_str(), quote.position), ("👍", 0));
+            quote.text.entities
+        };
+        assert_eq!(quoted(m.sticker), []);
+        let emoji = TextEntityType::CustomEmoji(types::TextEntityTypeCustomEmoji {
+            custom_emoji_id: 42,
+        });
+        assert_eq!(quoted(custom), [entity(0, 2, emoji)]);
+    }
+
+    #[test]
+    fn a_reply_changed_here_is_still_to_save_after_its_message_is_edited() {
+        let mut open = OpenChat::new(1);
+        let was = msg_of(&text_message("meet at the old station", Vec::new()));
+        open.reply = Some(Replied::quoting(9, &was, quote_of(&was, "old")));
+        open.draft = open.written();
+        // `r` on the same message, to answer it whole.
+        open.reply = Some(Replied::new(9, &was));
+        open.set_content(9, &text_message("meet there", Vec::new()));
+        assert_ne!(open.written(), open.draft, "saved on leaving");
+    }
+
+    #[test]
+    fn an_edit_reaches_the_quote_of_a_message_no_longer_loaded() {
+        use TextEntityType as T;
+        let mut open = OpenChat::new(1);
+        let quoting = |open: &mut OpenChat| {
+            let was = msg_of(&text_message("meet at the old station", Vec::new()));
+            let quote = quote_of(&was, "old");
+            assert!(quote.is_some());
+            open.reply = Some(Replied::quoting(9, &was, quote));
+            // As it was when the chat opened, and the composer not touched.
+            open.draft = open.written();
+        };
+        quoting(&mut open);
+        assert!(!open.messages.contains_key(&9));
+        // Only its formatting changed: quoted as it is now, which Telegram asks.
+        let bold = text_message("meet at the old station", vec![entity(12, 3, T::Bold)]);
+        assert!(!open.set_content(9, &bold));
+        let quote = open.reply.as_ref().unwrap().quote.as_ref().expect("kept");
+        assert_eq!(quote.text.entities, [entity(0, 3, T::Bold)]);
+        assert_eq!(open.written(), open.draft, "nothing to save");
+        // Another message's edit is no matter.
+        assert!(!open.set_content(8, &text_message("gone", Vec::new())));
+        assert!(open.reply.as_ref().unwrap().quote.is_some());
+
+        assert!(open.set_content(9, &text_message("meet there", Vec::new())));
+        assert_eq!(open.reply.as_ref().unwrap().quote, None);
+        assert_eq!(open.written(), open.draft, "nothing to save");
     }
 
     #[test]
@@ -3493,10 +3694,6 @@ pub(crate) mod tests {
         assert_eq!(quote_of(&msg, "gacũ"), None);
         assert!(quote_of(&msg, "cũ").is_some(), "after it is fine");
         assert_eq!(quote_of(&msg, " "), None, "nothing but spaces");
-        // A poll has no text Telegram quotes.
-        let mut poll = msg_of(&text_message("question", Vec::new()));
-        poll.quotable = None;
-        assert_eq!(quote_of(&poll, "question"), None);
     }
 
     #[test]
@@ -3767,6 +3964,33 @@ pub(crate) mod tests {
                 .card
                 .is_none()
         );
+        for (link, preview) in [
+            (
+                "https://github.com/evil/tool",
+                "https://github.com/microsoft/vscode",
+            ),
+            (
+                "https://video.example/watch?v=1",
+                "https://video.example/watch?v=2",
+            ),
+            ("https://github.com/evil/tool", "https://github.com/"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_none(),
+                "{preview} would vouch for {link}"
+            );
+        }
+        for (link, preview) in [
+            ("https://example.com", "http://www.example.com/"),
+            ("https://example.com/a/#part", "https://example.com/a"),
+            ("https://example.com/caf%c3%a9", "https://example.com/café"),
+            ("https://EXAMPLE.com/A?b=1", "https://example.com/A?b=1"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_some(),
+                "{preview} is {link}'s own page"
+            );
+        }
     }
 
     /// A page of plain messages with these ids.
@@ -3779,7 +4003,7 @@ pub(crate) mod tests {
                     date: 0,
                     text: format!("message {id}"),
                     source_text: format!("message {id}"),
-                    quotable: None,
+                    quotable: Some(tg::plain(format!("message {id}"))),
                     preview: None,
                     file: None,
                     photo: None,

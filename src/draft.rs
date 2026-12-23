@@ -50,7 +50,11 @@ impl Draft {
             return None;
         };
         let reply_to = draft.reply_to.as_ref().and_then(tg::Reply::of);
-        if let Some(kept) = kept.filter(|k| k.formatted == input.text && k.reply_to == reply_to) {
+        let same_reply = |k: &Draft| match (&k.reply_to, &reply_to) {
+            (Some(kept), Some(echoed)) => kept.same(echoed),
+            (kept, echoed) => kept.is_none() && echoed.is_none(),
+        };
+        if let Some(kept) = kept.filter(|k| k.formatted == input.text && same_reply(k)) {
             return Some(kept.clone());
         }
         let text = tg::to_markdown(&input.text)
@@ -137,6 +141,17 @@ mod tests {
             ("old station", 12)
         );
         assert_eq!(Draft::of(Some(&saved), Some(&kept)), Some(kept.clone()));
+        // TDLib marks the links and mentions it finds in a quote.
+        let mut marked = kept.message();
+        let Some(InputMessageReplyTo::Message(r)) = &mut marked.reply_to else {
+            panic!("no reply saved");
+        };
+        r.quote.as_mut().unwrap().text.entities = vec![TextEntity {
+            offset: 0,
+            length: 3,
+            r#type: TextEntityType::Url,
+        }];
+        assert_eq!(Draft::of(Some(&marked), Some(&kept)), Some(kept.clone()));
         let elsewhere = Draft::of(Some(&saved), None).unwrap();
         assert_eq!(
             elsewhere.reply_to,

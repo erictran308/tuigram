@@ -23,7 +23,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, select: &mut TextSelect, color
     let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
     let popup = center(area, width, height);
     let keys = match select.selecting() {
-        true => lang::t(" `y` copy · `r` reply quoting it · `Esc` cancel "),
+        true => lang::t(" `y` copy · `r` quote · `Esc` cancel "),
         false => lang::t(" `v` select · `r` reply · `Esc` close "),
     };
     let title = lang::t(" Select text ");
