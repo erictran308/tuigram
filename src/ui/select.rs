@@ -1,4 +1,5 @@
-//! The `v` popup: a message's text, to select part of it and copy that.
+//! The `v` popup: a message's text, to select part of it and copy that or
+//! reply quoting it.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -22,8 +23,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, select: &mut TextSelect, color
     let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
     let popup = center(area, width, height);
     let keys = match select.selecting() {
-        true => lang::t(" `y` copy · `Esc` cancel "),
-        false => lang::t(" `v` select · `Esc` close "),
+        true => lang::t(" `y` copy · `r` quote · `Esc` cancel "),
+        false => lang::t(" `v` select · `r` reply · `Esc` close "),
     };
     let title = lang::t(" Select text ");
     let block = popup_block(title, keys, colors).padding(Padding::horizontal(1));

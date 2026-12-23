@@ -168,7 +168,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "v",
-                lang::key("Show the text to select part of it and copy that"),
+                lang::key("Show the text to select part of it, to copy or reply quoting it"),
             ),
             ("r", lang::key("Reply")),
             (
@@ -363,6 +363,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ),
             ),
             ("y", lang::key("Copy what's selected and close")),
+            (
+                "r",
+                lang::key("Reply quoting what's selected, or with nothing selected, the message"),
+            ),
             ("Esc", lang::key("Stop selecting, then close")),
         ],
     ),

@@ -160,6 +160,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Left" => "Вы вышли",
         "That message isn't in this topic" => "Этого сообщения нет в этой теме",
         "Message not sent: " => "Сообщение не отправлено: ",
+        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it" => {
+            "Telegram не принял цитату ({why}): Enter на сообщении отправит его снова без неё"
+        }
+        "The message you're quoting changed: replying without a quote" => {
+            "Цитируемое сообщение изменилось: ответ без цитаты"
+        }
+        "Secret chats take no quotes: replying without a quote" => {
+            "В секретных чатах нет цитат: ответ без цитаты"
+        }
+        "Telegram has that part otherwise than shown: replying without a quote" => {
+            "У Telegram этот фрагмент не такой, как на экране: ответ без цитаты"
+        }
+        "Telegram takes no quotes of that: replying without a quote" => {
+            "Telegram не даёт это цитировать: ответ без цитаты"
+        }
+        "A quote takes at most {max} characters: replying without a quote" => {
+            "В цитате не больше {max} символов: ответ без цитаты"
+        }
         "The message was edited: v selects again" => "Сообщение изменено: v выделяет заново",
         "This number has no Telegram account. Sign up in the official app first." => {
             "С этим номером нет аккаунта Telegram. Сначала зарегистрируйтесь в официальном приложении."
@@ -1116,8 +1134,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "В комментариях к посту во всплывающем окне: переход между постом над ними, который затем листают j/k, и комментариями"
         }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
-        "Show the text to select part of it and copy that" => {
-            "Выделить часть текста и скопировать её"
+        "Show the text to select part of it, to copy or reply quoting it" => {
+            "Выделить часть текста, чтобы скопировать её или ответить с цитатой"
         }
         "Reply" => "Ответить",
         "Forward to another chat (an album goes whole)" => {
@@ -1222,6 +1240,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Начать выделение с курсора или закончить; захватывает оба конца, как в vim"
         }
         "Copy what's selected and close" => "Скопировать выделенное и закрыть",
+        "Reply quoting what's selected, or with nothing selected, the message" => {
+            "Ответить, процитировав выделенное, а без выделения — на всё сообщение"
+        }
         "Stop selecting, then close" => "Закончить выделение, затем закрыть",
         "Move" => "Движение",
         "Previous / next tab: Recent, Favorites, your sets" => {
@@ -1621,6 +1642,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "no comments yet" => "комментариев пока нет",
         "File, uncompressed" => "Файл, без сжатия",
         "↩ Reply to " => "↩ Ответ: ",
+        "quote dropped · " => "цитата убрана · ",
         "✎ Edit message" => "✎ Изменение сообщения",
         " SEARCH " => " ПОИСК ",
         "  `Enter` done · `Esc` cancel " => "  `Enter` готово · `Esc` отмена ",
@@ -1734,11 +1756,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `Esc` close" => "  `Esc` закрыть",
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
-        "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
-            "  `y` скопировать · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
+        "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
+            "  `y` скопировать · `r` ответить с цитатой · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
         }
-        "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
-            "  `v` выделять · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
+        "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
+            "  `v` выделять · `r` ответить · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
         }
         "  `h/l` older/newer photo · `j/k` zoom in/out · `o` open in its app · `y` copy · `Enter` or `Esc` close" => {
             "  `h/l` старее/новее фото · `j/k` крупнее/мельче · `o` открыть в приложении · `y` скопировать · `Enter` или `Esc` закрыть"
@@ -1841,8 +1863,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",
         "thing|Unknown" => "Неизвестно",
         // ui/select.rs
-        " `y` copy · `Esc` cancel " => " `y` скопировать · `Esc` отмена ",
-        " `v` select · `Esc` close " => " `v` выделить · `Esc` закрыть ",
+        " `y` copy · `r` quote · `Esc` cancel " => {
+            " `y` скопировать · `r` цитировать · `Esc` отмена "
+        }
+        " `v` select · `r` reply · `Esc` close " => {
+            " `v` выделить · `r` ответить · `Esc` закрыть "
+        }
         " Select text " => " Выделение текста ",
         // ui/stickers.rs
         " Stickers " => " Стикеры ",

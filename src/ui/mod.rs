@@ -3210,14 +3210,20 @@ fn draw_bar(
             let name = names.author(reply.sender, reply.outgoing);
             let name = truncate(&name, width.saturating_sub(label.width()));
             let title = vec![Span::from(label), Span::from(name).bold()];
-            (colors.reply, title, &reply.snippet)
+            (colors.reply, title, reply.line())
         }
         ComposerBar::Edit(editing) => (
             colors.edit,
             vec![Span::from(lang::t("✎ Edit message")).bold()],
-            &editing.snippet,
+            editing.snippet.clone(),
         ),
     };
+    // Before the message, which gives way to it in a narrow pane.
+    let note = match bar {
+        ComposerBar::Reply(reply) if reply.unquoted => lang::t("quote dropped · "),
+        _ => "",
+    };
+    let snippet = truncate(&snippet, width.saturating_sub(note.width()));
     let side = || Span::from("▎ ").fg(color);
     let mut first = vec![side()];
     first.extend(title.into_iter().map(|span| span.fg(color)));
@@ -3225,7 +3231,8 @@ fn draw_bar(
         Line::from(first),
         Line::from(vec![
             side(),
-            Span::from(truncate(snippet, width)).fg(colors.subtle),
+            Span::from(note).fg(color).bold(),
+            Span::from(snippet).fg(colors.subtle),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), area);
@@ -3602,13 +3609,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 .fg(colors.bg)
                 .bg(colors.accent),
             lang::t(
-                "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting",
+                "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting",
             ),
         ),
         _ if app.text_select.is_some() => (
             normal,
             lang::t(
-                "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close",
+                "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close",
             ),
         ),
         _ if app.photo_view.is_some() => (
@@ -4723,6 +4730,8 @@ mod tests {
             sender: crate::messages::Sender::User(2),
             outgoing: false,
             snippet: "are we still on for a very long dinner tonight at the usual place".into(),
+            quote: None,
+            unquoted: false,
         };
         let mut open = OpenChat::new(1);
         open.reply = Some(reply);
@@ -4772,6 +4781,90 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_quoting_part_of_a_message_shows_that_part_over_the_composer() {
+        let colors = Colors::default();
+        let users = std::collections::HashMap::from([(2, "Chardy".to_string())]);
+        let chats = crate::chats::Chats::default();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        let mut open = OpenChat::new(1);
+        open.reply = Some(Replied {
+            id: 7,
+            sender: crate::messages::Sender::User(2),
+            outgoing: false,
+            snippet: "are we still on for dinner tonight".into(),
+            quote: Some(crate::tg::Quote {
+                text: crate::tg::plain("dinner\ntonight".into()),
+                position: 20,
+            }),
+            unquoted: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let writes = Writes {
+                    pane: Pane::Chat,
+                    sends_as: None,
+                };
+                let (area, mut images) = (f.area(), no_images());
+                draw_composer(
+                    f,
+                    &mut open,
+                    writes,
+                    &names,
+                    area,
+                    true,
+                    None,
+                    &mut images,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        assert!(rows[1].contains("▎ ↩ Reply to Chardy"), "{}", rows[1]);
+        assert!(
+            rows[2].contains("▎ dinner tonight "),
+            "on one line: {}",
+            rows[2]
+        );
+        assert!(!rows[2].contains("still on"), "{}", rows[2]);
+
+        // Dropped, it says so whole in a pane as narrow as a forum's chat
+        // gets in a window of 80 columns, the name still there.
+        let reply = open.reply.as_mut().unwrap();
+        (reply.quote, reply.unquoted) = (None, true);
+        let mut terminal = Terminal::new(TestBackend::new(26, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let writes = Writes {
+                    pane: Pane::Chat,
+                    sends_as: None,
+                };
+                let (area, mut images) = (f.area(), no_images());
+                draw_composer(
+                    f,
+                    &mut open,
+                    writes,
+                    &names,
+                    area,
+                    true,
+                    None,
+                    &mut images,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        assert!(rows[1].contains("▎ ↩ Reply to Chardy"), "{}", rows[1]);
+        assert!(rows[2].contains("▎ quote dropped · "), "{}", rows[2]);
+    }
+
+    #[test]
     fn files_to_send_are_listed_under_the_reply_and_the_text_is_their_caption() {
         let colors = Colors::default();
         let users = std::collections::HashMap::new();
@@ -4785,6 +4878,8 @@ mod tests {
             sender: crate::messages::Sender::User(2),
             outgoing: true,
             snippet: "the trail map".into(),
+            quote: None,
+            unquoted: false,
         };
         let file = |name: &str, size, kind| Attachment {
             path: std::path::PathBuf::new(),
@@ -5117,6 +5212,7 @@ mod tests {
             date: 0,
             text: "text".into(),
             source_text: "text".into(),
+            quotable: None,
             preview: None,
             file: None,
             photo: None,
