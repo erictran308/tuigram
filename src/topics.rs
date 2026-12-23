@@ -311,6 +311,12 @@ impl Forum {
         }
     }
 
+    /// The topic Enter opens. It may not be loaded yet: one opened from a
+    /// link.
+    pub fn current_id(&self) -> Option<i32> {
+        self.selected.or(self.topics.first().map(|topic| topic.id))
+    }
+
     /// The topic a message is in. Messages TDLib gives no topic are in
     /// General.
     pub fn topic_of(&self, message: &Message) -> i32 {

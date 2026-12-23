@@ -16,8 +16,8 @@ use crate::app::{
     Pane, PickMenu, PromptKind, Resizing, Screen, SettingsMenu, Target, Toast,
 };
 use crate::attach::{self, Attachment, Kind};
-use crate::buttons::ButtonMenu;
-use crate::chats::{Badge, Chat, SendsAs};
+use crate::buttons::{ButtonMenu, Press};
+use crate::chats::{Badge, Chat, Chats, MUTE_FOR, MuteMenu, SendsAs};
 use crate::chime::Sounds;
 use crate::complete::Completion;
 use crate::config;
@@ -76,6 +76,7 @@ mod info;
 mod messages;
 mod motion;
 mod qr;
+mod scheduled;
 mod seen;
 mod select;
 mod stickers;
@@ -839,7 +840,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
     if suggesting && let (Some(composer), Some(completion)) = (suggestions_at, &app.completion) {
         draw_suggestions(frame, composer, completion, colors);
     }
-    draw_status(frame, app, status, colors);
+    // Asked once a frame: in the forward picker it goes over the chat list.
+    let enter_refused = enter_refused(app);
+    draw_status(frame, app, status, enter_refused, colors);
     if let Some(prompt) = app
         .prompt
         .as_ref()
@@ -877,7 +880,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         draw_vote(frame, chat_area, menu, colors);
     }
     if let Some(menu) = &app.button_menu {
-        draw_buttons(frame, chat_area, menu, colors);
+        draw_buttons(frame, chat_area, menu, button_refused(app), colors);
     }
     if let Some(notice) = &app.notice {
         draw_notice(frame, chat_area, notice, colors);
@@ -889,6 +892,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         let current = app.chats.auto_delete(menu.chat_id);
         let with = app.chats.title(menu.chat_id).unwrap_or_default();
         draw_timer(frame, chat_area, menu, with, current, colors);
+    }
+    if let Some(menu) = &app.mute_menu {
+        draw_mute(frame, chat_area, menu, &app.chats, colors);
     }
     if let Some(key) = &app.key_view {
         draw_key(frame, chat_area, key, colors);
@@ -907,8 +913,10 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         };
         seen::draw(frame, chat_area, seen, &names, colors);
     }
+    let replies = (app.text_select.as_ref())
+        .is_some_and(|s| app.cant_send(s.chat_id, What::WRITTEN).is_none());
     if let Some(text_select) = &mut app.text_select {
-        select::draw(frame, chat_area, text_select, colors);
+        select::draw(frame, chat_area, text_select, replies, colors);
     }
     if let Some(list) = &app.who_reacted {
         let names = messages::Names {
@@ -923,6 +931,11 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             chats: &app.chats,
         };
         draw_pinned(frame, chat_area, menu, open, &names, colors);
+    }
+    if let Some(menu) = &app.scheduled_menu {
+        let whose = app.chats.title(menu.chat_id).unwrap_or_default();
+        let sends = app.cant_send(menu.chat_id, What::EVERY).is_none();
+        scheduled::draw(frame, chat_area, menu, whose, sends, colors);
     }
     if app.media_menu.is_some() {
         draw_media(frame, chat_area, app, colors);
@@ -943,7 +956,7 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             users: &app.users,
             chats: &app.chats,
         };
-        draw_picker(frame, chat_area, picker, &names, colors);
+        draw_picker(frame, chat_area, picker, &names, !enter_refused, colors);
     }
     if let Some(view) = &mut app.photo_view {
         viewer::draw(frame, body, view, &mut app.images, colors);
@@ -953,7 +966,8 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         crate::video::VideoView::draw(view, frame, body, font, colors);
     }
     if let Some(confirm) = &app.confirm {
-        draw_confirm(frame, confirm_area, confirm, colors);
+        let refused = app.confirm_refused().is_some();
+        draw_confirm(frame, confirm_area, confirm, refused, colors);
     }
     if let Some(menu) = &mut app.settings_menu {
         draw_settings(
@@ -1253,6 +1267,7 @@ fn draw_picker(
     area: Rect,
     picker: &mut ChatPicker,
     names: &messages::Names,
+    forwards: bool,
     colors: &Colors,
 ) {
     let chats = names.chats;
@@ -1281,7 +1296,8 @@ fn draw_picker(
     if picker.searching {
         title.push(Span::from(lang::t("· searching… ")).fg(colors.muted));
     }
-    let block = popup_block(Line::from(title), keys, colors);
+    let keys = without_keys(keys, if forwards { &[] } else { &["`Enter`"] });
+    let block = popup_block(Line::from(title), &keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
@@ -1992,11 +2008,13 @@ const MIN_SITE: usize = 20;
 /// that's too small, for a file that could run code, a link that hides where
 /// it goes, a chat to join, a bot's web app or a proxy. Long lines wrap, so a
 /// warning is read in full; in a window too small for that, it asks for a
-/// bigger one instead.
-fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &Confirm, colors: &Colors) {
+/// bigger one instead. `refused`: `y` could only say what it asks about
+/// can't be sent.
+fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &Confirm, refused: bool, colors: &Colors) {
     let cancel = format!("`Esc` {} ", lang::t("cancel"));
     let width = confirm_width(area, confirm);
     let (lines, keys) = match confirm_lines(area, confirm, colors) {
+        Some(lines) if refused => (lines, format!(" {cancel}")),
         Some(lines) => {
             let keys = format!(" `y` {} · {cancel}", confirm.action.verb());
             // Cut to fit, it would lose its start: the `y`.
@@ -2039,6 +2057,18 @@ fn confirm_verdict(badge: Badge) -> &'static str {
     }
 }
 
+/// [`confirm_verdict`] on rows of its own, a warning in the error color.
+fn verdict_lines(badge: Badge, room: usize, colors: &Colors) -> Vec<Line<'static>> {
+    let style = match badge {
+        Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
+        Badge::Official => Style::new().fg(colors.accent),
+    };
+    confirm_rows(confirm_verdict(badge), room, usize::MAX)
+        .into_iter()
+        .map(|row| Line::styled(format!(" {row}"), style))
+        .collect()
+}
+
 /// Columns a [`Confirm`] takes in `area`.
 fn confirm_width(area: Rect, confirm: &Confirm) -> u16 {
     let site = confirm.site.as_ref();
@@ -2072,13 +2102,7 @@ fn confirm_lines(area: Rect, confirm: &Confirm, colors: &Colors) -> Option<Vec<L
     // What Telegram says about the chat goes first, on a line of its own,
     // so a long name can't push it out of sight or pose as it.
     if let Some(badge) = confirm.badge {
-        let style = match badge {
-            Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
-            Badge::Official => Style::new().fg(colors.accent),
-        };
-        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
-            lines.push(Line::styled(format!(" {row}"), style));
-        }
+        lines.extend(verdict_lines(badge, room, colors));
     }
     let mut site = site_lines(confirm, room).into_iter();
     for (i, line) in confirm.lines.iter().enumerate() {
@@ -2162,7 +2186,14 @@ fn confirm_rows(line: &str, room: usize, most: usize) -> Vec<String> {
 /// buttons, then the message's file and links. Buttons that can't be pressed
 /// here are greyed out. Under them, what Enter does, in full: a button's
 /// words are cut to fit, and a reply button sends all of its own.
-fn draw_buttons(frame: &mut Frame, area: Rect, menu: &ButtonMenu, colors: &Colors) {
+/// `refused`: why the button's words can't be sent, all that Enter would say.
+fn draw_buttons(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &ButtonMenu,
+    refused: Option<String>,
+    colors: &Colors,
+) {
     let widest = menu
         .rows
         .iter()
@@ -2171,7 +2202,9 @@ fn draw_buttons(frame: &mut Frame, area: Rect, menu: &ButtonMenu, colors: &Color
         .max()
         .unwrap_or(0);
     let width = ((widest + 4).clamp(36, 76) as u16).min(area.width);
-    let about = menu.current().map_or(String::new(), |b| b.describe());
+    let keys_off: &[&str] = if refused.is_some() { &["`Enter`"] } else { &[] };
+    let does = || menu.current().map_or(String::new(), |b| b.describe());
+    let about = refused.unwrap_or_else(does);
     let about = messages::wrap(&about, usize::from(width.saturating_sub(5)).max(1));
     let about_rows = about.len().min(MAX_ABOUT_ROWS) as u16;
     // Borders, the message and a gap, the buttons, a gap and what Enter does.
@@ -2188,7 +2221,8 @@ fn draw_buttons(frame: &mut Frame, area: Rect, menu: &ButtonMenu, colors: &Color
             lang::t(" `Enter` press · `Esc` close "),
         )
     };
-    let block = popup_block(title, keys, colors);
+    let keys = without_keys(keys, keys_off);
+    let block = popup_block(title, &keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
@@ -2369,6 +2403,62 @@ fn draw_timer(
                 Span::from(mark).fg(colors.accent),
                 Span::from(secret::timer_words(seconds)),
             ]))
+        })
+        .collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(colors.selection)),
+        list,
+        &mut ListState::default().with_selected(Some(menu.selected)),
+    );
+}
+
+/// The `m` popup: the chat, under what Telegram says about it as a
+/// [`Confirm`] has it, then how long to mute it for.
+fn draw_mute(frame: &mut Frame, area: Rect, menu: &MuteMenu, chats: &Chats, colors: &Colors) {
+    let title = lang::t(" Mute notifications ");
+    let keys = lang::t(" `Enter` mute · `Esc` cancel ");
+    let badge = chats.badge(menu.chat_id);
+    let name = crate::messages::one_line(chats.title(menu.chat_id).unwrap_or_default());
+    // Wide enough for the whole name: two chats' may differ only at the end.
+    let longest = [
+        title.width(),
+        hint_width(keys),
+        name.width(),
+        badge.map_or(0, |b| confirm_verdict(b).width()),
+    ];
+    let wanted = longest.into_iter().max().unwrap_or(0) + 4;
+    let width = wanted.max(36).min(usize::from(area.width)) as u16;
+    let room = confirm_room(width);
+    // Rows left by the borders and one choice. The name takes the last of
+    // them: Enter mutes that chat, wherever the list's cursor went since.
+    let about_rows = usize::from(area.height).saturating_sub(3);
+    let mut lines = Vec::new();
+    if let Some(badge) = badge {
+        lines.extend(verdict_lines(badge, room, colors));
+        lines.truncate(about_rows.saturating_sub(1));
+    }
+    lines.push(Line::from(format!(" {}", truncate(&name, room))).bold());
+    lines.push(Line::default());
+    let rows = MUTE_FOR.len() as u16;
+    let popup = center(area, width, lines.len() as u16 + rows + 2);
+    let block = popup_block(title, keys, colors);
+    let inner = block.inner(popup);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(block, popup);
+    // The choice under the cursor always shows: Enter would mute by it.
+    let [about, list] =
+        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Min(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(lines), about);
+    let items: Vec<ListItem> = MUTE_FOR
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, words))| {
+            let bar = if i == menu.selected {
+                Span::from("▌").fg(colors.accent)
+            } else {
+                Span::from(" ")
+            };
+            ListItem::new(Line::from(vec![bar, Span::from(lang::t(words))]))
         })
         .collect();
     frame.render_stateful_widget(
@@ -2835,6 +2925,62 @@ fn draw_menu(frame: &mut Frame, area: Rect, menu: &PickMenu, colors: &Colors) {
     );
 }
 
+/// The keys that start a message, and the kinds each can send: none is
+/// hinted where all of its kinds are refused.
+const READING_KEYS: &[(&str, &[What])] = &[
+    ("`i`", What::WRITTEN),
+    ("`r`", What::WRITTEN),
+    ("`a`", What::ATTACHED),
+    ("`p`", What::WRITTEN),
+    ("`V`", &[What::Voice]),
+];
+/// The same in Insert mode.
+const WRITING_KEYS: &[(&str, &[What])] = &[("`Tab`", &[What::Extra]), ("`Ctrl-v`", What::ATTACHED)];
+
+/// The same in the lists of chats and topics, whose other keys aren't
+/// about sending.
+const LIST_KEYS: &[(&str, &[What])] = &[("`i`", What::WRITTEN)];
+
+/// Why the words that the button under the button popup's cursor sends can't
+/// be sent there now.
+fn button_refused(app: &App) -> Option<String> {
+    let menu = app.button_menu.as_ref()?;
+    let sends = matches!(menu.current()?.press, Press::Send(_));
+    sends.then(|| app.cant_send(menu.chat_id, &[What::Text]))?
+}
+
+/// Enter could only say why what's under it can't be sent: in `:scheduled`,
+/// the forward picker, the button popup, the sticker panel or while writing,
+/// where it saves an edit all the same.
+fn enter_refused(app: &App) -> bool {
+    if app.picker.is_some() {
+        return app.forward_refused().is_some();
+    }
+    if let Some(menu) = &app.scheduled_menu {
+        return app.cant_send(menu.chat_id, What::EVERY).is_some();
+    }
+    if app.popup_over_comments() || !app.focus.is_insert() {
+        return button_refused(app).is_some();
+    }
+    match &app.stickers {
+        Some(panel) => app.cant_send(panel.chat_id, &[What::Extra]).is_some(),
+        None => {
+            let editing = app.focused().is_some_and(|o| o.editing.is_some());
+            !editing && app.cant_send_written().is_some()
+        }
+    }
+}
+
+/// Key hints without those of `keys`, each written with its backticks.
+fn without_keys(hints: &str, keys: &[&str]) -> String {
+    let text = hints.trim_start();
+    let margin = &hints[..hints.len() - text.len()];
+    let kept: Vec<&str> = (text.split(" · "))
+        .filter(|hint| !keys.iter().any(|key| hint.starts_with(key)))
+        .collect();
+    format!("{margin}{}", kept.join(" · "))
+}
+
 /// What a composer writes: a chat's messages or a post's comments, and
 /// whom they go out as, when it isn't you.
 struct Writes {
@@ -2842,6 +2988,8 @@ struct Writes {
     sends_as: Option<SendsAs>,
     /// Why nothing can be written, said in place of the text.
     barred: Option<String>,
+    /// Whether stickers can go there, for Tab's hint.
+    stickers: bool,
 }
 
 /// The box messages are written in, under the messages of `open`. While
@@ -2924,9 +3072,9 @@ fn draw_composer(
         draw_text(frame, &mut open.composer, text, insert);
     }
     if let Some(why) = &writes.barred {
-        let lines: Vec<Line> = textwrap::wrap(why, usize::from(text.width.max(1)))
-            .into_iter()
-            .map(|line| Line::from(line.into_owned()).fg(colors.muted))
+        let rows = confirm_rows(why, usize::from(text.width), MAX_COMPOSER_ROWS);
+        let lines: Vec<Line> = (rows.into_iter())
+            .map(|row| Line::from(row).fg(colors.muted))
             .collect();
         frame.render_widget(Paragraph::new(lines), text);
         return;
@@ -2955,6 +3103,10 @@ fn draw_composer(
         (false, Some(false), _) => lang::t("Press `i` to write your reply"),
         (false, None, Pane::Chat) => lang::t("Press `i` to write a message"),
         (false, None, Pane::Comments) => lang::t("Press `i` to write a comment"),
+    };
+    let placeholder = match placeholder.split_once(" · ") {
+        Some((write, _tab)) if !writes.stickers => write,
+        _ => placeholder,
     };
     // Drawn over the empty text area rather than as its own placeholder,
     // which can't make the keys stand out. The cursor's look stays.
@@ -3153,14 +3305,20 @@ fn draw_bar(
             let name = names.author(reply.sender, reply.outgoing);
             let name = truncate(&name, width.saturating_sub(label.width()));
             let title = vec![Span::from(label), Span::from(name).bold()];
-            (colors.reply, title, &reply.snippet)
+            (colors.reply, title, reply.line())
         }
         ComposerBar::Edit(editing) => (
             colors.edit,
             vec![Span::from(lang::t("✎ Edit message")).bold()],
-            &editing.snippet,
+            editing.snippet.clone(),
         ),
     };
+    // Before the message, which gives way to it in a narrow pane.
+    let note = match bar {
+        ComposerBar::Reply(reply) if reply.unquoted => lang::t("quote dropped · "),
+        _ => "",
+    };
+    let snippet = truncate(&snippet, width.saturating_sub(note.width()));
     let side = || Span::from("▎ ").fg(color);
     let mut first = vec![side()];
     first.extend(title.into_iter().map(|span| span.fg(color)));
@@ -3168,7 +3326,8 @@ fn draw_bar(
         Line::from(first),
         Line::from(vec![
             side(),
-            Span::from(truncate(snippet, width)).fg(colors.subtle),
+            Span::from(note).fg(color).bold(),
+            Span::from(snippet).fg(colors.subtle),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), area);
@@ -3237,7 +3396,17 @@ fn draw_prompt(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             lang::t("  `a` anonymous · `m` several answers · `Enter` send · `Esc` cancel "),
         ),
     };
-    let hints = Line::from(hint_spans(hints, Style::new().fg(colors.muted), colors));
+    // What the status bar would say, such as why Enter did nothing, in place
+    // of the keys. What's typed keeps the room it needs, up to a quarter.
+    let hints = match &app.status {
+        Some(why) => {
+            let room = usize::from(area.width).saturating_sub(label.width() + 2);
+            let typed: usize = prompt.input.lines().iter().map(|line| line.width()).sum();
+            let room = room - (typed + 1).min(room / 4);
+            Line::from(format!("  {} ", truncate(why, room.saturating_sub(3)))).fg(colors.error)
+        }
+        None => Line::from(hint_spans(hints, Style::new().fg(colors.muted), colors)),
+    };
     let [mode, slash, input, keys] = Layout::horizontal([
         Constraint::Length(label.width() as u16),
         Constraint::Length(2),
@@ -3365,13 +3534,15 @@ fn draw_completions(frame: &mut Frame, area: Rect, names: &[String], colors: &Co
     frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
-/// Ctrl-t's hint while photos are attached: what it switches them to.
-fn as_files_hint(open: &OpenChat) -> Option<&'static str> {
+/// Ctrl-t's hint while photos are attached: what it switches them to, where
+/// that can be sent.
+fn as_files_hint(app: &App, open: &OpenChat) -> Option<&'static str> {
     let photos = open.attachments.iter().any(|a| a.kind.is_photo());
-    photos.then_some(match open.as_files {
-        true => lang::t("`Ctrl-t` send as photos"),
-        false => lang::t("`Ctrl-t` send as files"),
-    })
+    let (kind, hint) = match open.as_files {
+        true => (What::Photo, lang::t("`Ctrl-t` send as photos")),
+        false => (What::File, lang::t("`Ctrl-t` send as files")),
+    };
+    (photos && app.cant_send(open.chat_id, &[kind]).is_none()).then_some(hint)
 }
 
 /// Hints for keys that depend on the cursor: Enter on hidden spoilers, `gd`
@@ -3406,7 +3577,8 @@ fn jump_hints(open: &OpenChat, jumps: &Jumps) -> Vec<&'static str> {
     hints
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
+/// `enter_refused`: what [`enter_refused`] says.
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, colors: &Colors) {
     if app.prompt.is_some() {
         draw_prompt(frame, app, area, colors);
         return;
@@ -3435,12 +3607,18 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         .fg(colors.bg)
         .bg(colors.insert);
     let picking = writing && app.stickers.is_some();
-    let confirming = app.confirm.as_ref().map(|confirm| match confirm.cut {
-        true => lang::t("  `n` or `Esc` cancel").to_string(),
-        false => {
-            let verb = confirm.action.verb();
-            lang::f("  `y` {verb} · `n` or `Esc` cancel", &[("verb", &verb)])
+    // Why there's no `y`, or cancelling would look like all there is.
+    let no_yes = (app.confirm.as_ref().filter(|c| !c.cut)).and_then(|_| app.confirm_refused());
+    let confirming = app.confirm.as_ref().map(|confirm| {
+        let cancel = lang::t("  `n` or `Esc` cancel");
+        if confirm.cut {
+            return cancel.to_string();
         }
+        if let Some(why) = &no_yes {
+            return format!("  {why} · {}", cancel.trim_start());
+        }
+        let verb = confirm.action.verb();
+        lang::f("  `y` {verb} · `n` or `Esc` cancel", &[("verb", &verb)])
     });
     let (mode, hints) = match app.focus {
         _ if app.resizing.is_some() => (
@@ -3517,6 +3695,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` set the timer · `Esc` cancel"),
         ),
+        _ if app.mute_menu.is_some() => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` mute for that long · `Esc` cancel"),
+        ),
         _ if app.key_view.is_some() => (normal, lang::t("  `Enter` or `Esc` close")),
         _ if app
             .chat_info
@@ -3541,13 +3723,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
                 .fg(colors.bg)
                 .bg(colors.accent),
             lang::t(
-                "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting",
+                "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting",
             ),
         ),
         _ if app.text_select.is_some() => (
             normal,
             lang::t(
-                "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close",
+                "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close",
             ),
         ),
         _ if app.photo_view.is_some() => (
@@ -3566,6 +3748,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
+        _ if (app.scheduled_menu.as_ref()).is_some_and(|m| m.current().is_some()) => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close"),
+        ),
+        _ if app.scheduled_menu.is_some() => (normal, lang::t("  `Esc` close")),
         _ if app.media_menu.is_some() => {
             let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
                 && app.images.draws_photos();
@@ -3726,19 +3913,31 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         // `l` goes back to a chat list on the right.
         Side::Right => hints.replace(&back, &format!("`l` {}", lang::t("back"))),
     };
-    // Not the keys that would only say nothing can be sent here.
-    let barred = pane.is_some_and(|o| app.chats.cant_send(o.chat_id, What::ANY).is_some());
-    let hints = match reading && barred && !(editing || attaching || replying) {
-        true => (hints.split(" · "))
-            .filter(|hint| {
-                !["`i`", "`r`", "`a`", "`p`", "`V`"]
-                    .iter()
-                    .any(|k| hint.starts_with(k))
-            })
-            .collect::<Vec<_>>()
-            .join(" · "),
-        false => hints,
+    // Not the keys that would only say they can't send here.
+    let completing = app.completion.as_ref().is_some_and(|c| !c.items.is_empty());
+    let here = pane.map(|o| o.chat_id);
+    let (chat, sending): (_, &[(&str, &[What])]) = match app.focus {
+        Focus::Chats => (app.selected, LIST_KEYS),
+        Focus::Topics => (app.forum.as_ref().map(|f| f.chat_id), LIST_KEYS),
+        _ if reading => (here, READING_KEYS),
+        _ if editing || picking || completing => (here, &[]),
+        _ => (here, WRITING_KEYS),
     };
+    // In a forum, `i` in the lists goes to the topic under the cursor there.
+    let forum = (app.forum.as_ref()).filter(|f| !reading && chat == Some(f.chat_id));
+    let same_topic = forum.is_none_or(|f| f.current_id() == pane.and_then(|o| o.topic));
+    // An edit goes on where nothing new can be sent, and `i` asks to join a
+    // chat you're not in, but not a post's comments.
+    let edits = editing && chat == here && same_topic;
+    let joins = app.focus != Focus::Comments && chat.is_some_and(|id| !app.chats.joined(id));
+    let still = |key: &str| (edits && matches!(key, "`i`" | "`p`")) || (joins && key == "`i`");
+    let refused: Vec<&str> = (sending.iter())
+        .filter(|(key, _)| !still(key))
+        .filter(|(_, kinds)| chat.is_some_and(|id| app.cant_send(id, kinds).is_some()))
+        .map(|&(key, _)| key)
+        .chain(enter_refused.then_some("`Enter`"))
+        .collect();
+    let hints = without_keys(&hints, &refused);
     // The comments' popup is their pane: only what's over it hides its hints.
     let popup = app.popup_over_comments() || app.resizing.is_some();
     let mut context = match &app.open {
@@ -3755,6 +3954,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         o.cursor_id()
             .and_then(|id| o.messages.get(&id))
             .is_some_and(|m| m.state == SendState::Failed { can_retry: true })
+            && app.cant_send(o.chat_id, What::EVERY).is_none()
     });
     if reading && !popup && retry {
         context.insert(0, lang::t("`Enter` send again"));
@@ -3762,7 +3962,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
     if let Some(open) = pane
         && (reading || writing)
         && !popup
-        && let Some(hint) = as_files_hint(open)
+        && let Some(hint) = as_files_hint(app, open)
     {
         context.insert(0, hint);
     }
@@ -3809,7 +4009,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         spans.push(Span::from(looking).fg(colors.warning));
     } else if app.awaiting_read().is_some() {
         spans.push(Span::from(lang::t("  Asking Telegram…")).fg(colors.warning));
-    } else if let Some(message) = &app.status {
+    } else if let Some(message) = app.status.as_ref().filter(|s| no_yes.as_ref() != Some(*s)) {
         spans.push(Span::from(format!("  {message}")).fg(colors.error));
     } else if app.web_app_wait().is_some() {
         let opening = lang::t("  Opening the web app… (Esc stops)");
@@ -3882,6 +4082,26 @@ fn draw_pane(
         app.focus == pane.reading() && !on_post,
         app.focus == pane.writing(),
     );
+    let recording = match pane {
+        Pane::Chat => app.recording.as_ref().map(|r| r.duration()),
+        Pane::Comments => None,
+    };
+    let open = match pane {
+        Pane::Chat => app.open.as_ref()?,
+        Pane::Comments => &app.comments.as_ref()?.open,
+    };
+    // An edit goes on where nothing new can be sent. What was written before
+    // is hidden, not lost; while you're writing, it stays in sight.
+    let empty = open.composer.is_empty() && open.attachments.is_empty();
+    let barred = match open.editing {
+        Some(_) => None,
+        // A recording's line has the empty box.
+        None if empty && recording.is_some() => None,
+        None if empty => app.cant_send(open.chat_id, &[What::Text]),
+        None if !writing => app.cant_send(open.chat_id, What::WRITTEN),
+        None => None,
+    };
+    let takes_stickers = app.cant_send(open.chat_id, &[What::Extra]).is_none();
     let open = match pane {
         Pane::Chat => app.open.as_mut()?,
         Pane::Comments => &mut app.comments.as_mut()?.open,
@@ -3899,17 +4119,8 @@ fn draw_pane(
     }
     // Inside the border and the column of padding on each side.
     let width = area.width.saturating_sub(4);
-    // An edit goes on where nothing new can be sent. What was written before
-    // is hidden, not lost; while you're writing, it stays in sight.
-    let empty = open.composer.is_empty() && open.attachments.is_empty();
-    let barred = match open.editing {
-        Some(_) => None,
-        None if empty => app.chats.cant_send(open.chat_id, &[What::Text]),
-        None if !writing => app.chats.cant_send(open.chat_id, What::ANY),
-        None => None,
-    };
     let text_rows = match &barred {
-        Some(why) => textwrap::wrap(why, usize::from(width.max(1))).len(),
+        Some(why) => confirm_rows(why, usize::from(width), MAX_COMPOSER_ROWS).len(),
         None => text_rows(&open.composer, width),
     };
     let mut rows = text_rows.clamp(1, MAX_COMPOSER_ROWS) as u16;
@@ -3973,10 +4184,6 @@ fn draw_pane(
     if let Some(panel) = panel {
         stickers::draw(frame, panel_area, panel, &mut app.images, colors);
     }
-    let recording = match pane {
-        Pane::Chat => app.recording.as_ref().map(|r| r.duration()),
-        Pane::Comments => None,
-    };
     if here {
         let sends_as = (app.chats.sends_as(open.chat_id))
             .filter(|_| app.chats.get(open.chat_id).is_some_and(|c| !c.is_channel));
@@ -3987,6 +4194,7 @@ fn draw_pane(
                 pane,
                 sends_as,
                 barred,
+                stickers: takes_stickers,
             },
             &names,
             composer,
@@ -4603,6 +4811,7 @@ mod tests {
                         pane: Pane::Chat,
                         sends_as: None,
                         barred: None,
+                        stickers: true,
                     },
                     &names,
                     area,
@@ -4648,6 +4857,7 @@ mod tests {
                             pane: Pane::Chat,
                             sends_as: None,
                             barred: None,
+                            stickers: true,
                         },
                         &names,
                         area,
@@ -4689,6 +4899,8 @@ mod tests {
             sender: crate::messages::Sender::User(2),
             outgoing: false,
             snippet: "are we still on for a very long dinner tonight at the usual place".into(),
+            quote: None,
+            unquoted: false,
         };
         let mut open = OpenChat::new(1);
         open.reply = Some(reply);
@@ -4703,6 +4915,7 @@ mod tests {
                         pane: Pane::Chat,
                         sends_as: None,
                         barred: None,
+                        stickers: true,
                     },
                     &names,
                     area,
@@ -4739,6 +4952,135 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_in_the_box_wraps_between_thai_words() {
+        let colors = Colors::default();
+        let users = std::collections::HashMap::new();
+        let chats = crate::chats::Chats::default();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        let (first, second) = ("สวัสดี", "ครับ");
+        let writes = Writes {
+            pane: Pane::Chat,
+            sends_as: None,
+            barred: Some(format!("{first}{second}")),
+            stickers: true,
+        };
+        // Room for the first word and a column of the second.
+        let width = first.width() as u16 + 1 + 4;
+        let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+        let (mut open, mut images) = (OpenChat::new(1), no_images());
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                draw_composer(
+                    f,
+                    &mut open,
+                    writes,
+                    &names,
+                    area,
+                    false,
+                    None,
+                    &mut images,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        assert!(rows[2].contains(second), "{rows:?}");
+    }
+
+    #[test]
+    fn a_reply_quoting_part_of_a_message_shows_that_part_over_the_composer() {
+        let colors = Colors::default();
+        let users = std::collections::HashMap::from([(2, "Chardy".to_string())]);
+        let chats = crate::chats::Chats::default();
+        let names = messages::Names {
+            users: &users,
+            chats: &chats,
+        };
+        let mut open = OpenChat::new(1);
+        open.reply = Some(Replied {
+            id: 7,
+            sender: crate::messages::Sender::User(2),
+            outgoing: false,
+            snippet: "are we still on for dinner tonight".into(),
+            quote: Some(crate::tg::Quote {
+                text: crate::tg::plain("dinner\ntonight".into()),
+                position: 20,
+            }),
+            unquoted: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let writes = Writes {
+                    pane: Pane::Chat,
+                    sends_as: None,
+                    barred: None,
+                    stickers: true,
+                };
+                let (area, mut images) = (f.area(), no_images());
+                draw_composer(
+                    f,
+                    &mut open,
+                    writes,
+                    &names,
+                    area,
+                    true,
+                    None,
+                    &mut images,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        assert!(rows[1].contains("▎ ↩ Reply to Chardy"), "{}", rows[1]);
+        assert!(
+            rows[2].contains("▎ dinner tonight "),
+            "on one line: {}",
+            rows[2]
+        );
+        assert!(!rows[2].contains("still on"), "{}", rows[2]);
+
+        // Dropped, it says so whole in a pane as narrow as a forum's chat
+        // gets in a window of 80 columns, the name still there.
+        let reply = open.reply.as_mut().unwrap();
+        (reply.quote, reply.unquoted) = (None, true);
+        let mut terminal = Terminal::new(TestBackend::new(26, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let writes = Writes {
+                    pane: Pane::Chat,
+                    sends_as: None,
+                    barred: None,
+                    stickers: true,
+                };
+                let (area, mut images) = (f.area(), no_images());
+                draw_composer(
+                    f,
+                    &mut open,
+                    writes,
+                    &names,
+                    area,
+                    true,
+                    None,
+                    &mut images,
+                    false,
+                    &colors,
+                );
+            })
+            .unwrap();
+        let rows = buffer_rows(terminal.backend().buffer());
+        assert!(rows[1].contains("▎ ↩ Reply to Chardy"), "{}", rows[1]);
+        assert!(rows[2].contains("▎ quote dropped · "), "{}", rows[2]);
+    }
+
+    #[test]
     fn files_to_send_are_listed_under_the_reply_and_the_text_is_their_caption() {
         let colors = Colors::default();
         let users = std::collections::HashMap::new();
@@ -4752,6 +5094,8 @@ mod tests {
             sender: crate::messages::Sender::User(2),
             outgoing: true,
             snippet: "the trail map".into(),
+            quote: None,
+            unquoted: false,
         };
         let file = |name: &str, size, kind| Attachment {
             path: std::path::PathBuf::new(),
@@ -4787,6 +5131,7 @@ mod tests {
                             pane: Pane::Chat,
                             sends_as: None,
                             barred: None,
+                            stickers: true,
                         },
                         &names,
                         area,
@@ -4902,6 +5247,7 @@ mod tests {
                             pane: Pane::Chat,
                             sends_as: None,
                             barred: None,
+                            stickers: true,
                         },
                         &names,
                         area,
@@ -5086,6 +5432,7 @@ mod tests {
             date: 0,
             text: "text".into(),
             source_text: "text".into(),
+            quotable: None,
             preview: None,
             file: None,
             photo: None,
@@ -5277,7 +5624,7 @@ mod tests {
     #[test]
     fn the_command_list_shows_every_command_and_marks_what_is_typed() {
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
             .draw(|f| draw_commands(f, f.area(), "lo", None, &colors))
             .unwrap();
@@ -5414,7 +5761,7 @@ mod tests {
         for width in [60, 78, 80] {
             let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
             terminal
-                .draw(|f| draw_confirm(f, f.area(), &confirm, &colors))
+                .draw(|f| draw_confirm(f, f.area(), &confirm, false, &colors))
                 .unwrap();
             let rows = buffer_rows(terminal.backend().buffer());
             let site = rows.iter().find(|r| r.contains("It goes to:")).unwrap();
@@ -5443,7 +5790,7 @@ mod tests {
         confirm.site = Some(crate::app::Site::link("evil.example".into()));
         let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         let rows = buffer_rows(terminal.backend().buffer());
         let site = rows.iter().find(|r| r.contains("evil.example")).unwrap();
@@ -5472,7 +5819,7 @@ mod tests {
         confirm.badge = Some(Badge::Scam);
         let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         let rows = buffer_rows(terminal.backend().buffer());
         let words: Vec<&str> = rows
@@ -5501,7 +5848,7 @@ mod tests {
         let drawn = |width| {
             let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
             terminal
-                .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+                .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
                 .unwrap();
             buffer_rows(terminal.backend().buffer())
         };
@@ -5529,7 +5876,7 @@ mod tests {
         confirm.site = Some(crate::app::Site::link("secure.evil.example".into()));
         let mut terminal = Terminal::new(TestBackend::new(26, 14)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         let rows = buffer_rows(terminal.backend().buffer());
         let text: String = rows.iter().map(|r| r.trim_matches(['│', ' '])).collect();
@@ -5558,7 +5905,7 @@ mod tests {
         let confirm = Confirm::new("Прокси?", vec![], Confirmed::UseProxy(String::new()));
         let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         crate::lang::set(crate::lang::Lang::En);
         let rows = buffer_rows(terminal.backend().buffer()).join("\n");
@@ -5593,7 +5940,7 @@ mod tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(26, 14)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         let rows = buffer_rows(terminal.backend().buffer());
         assert!(
@@ -5613,7 +5960,7 @@ mod tests {
         confirm.badge = Some(Badge::Fake);
         let mut terminal = Terminal::new(TestBackend::new(18, 24)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
             .unwrap();
         let rows = buffer_rows(terminal.backend().buffer());
         let text: Vec<&str> = rows
@@ -5648,7 +5995,7 @@ mod tests {
         for width in 40..100 {
             let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
             terminal
-                .draw(|f| draw_confirm(f, f.area(), &confirm, &Colors::default()))
+                .draw(|f| draw_confirm(f, f.area(), &confirm, false, &Colors::default()))
                 .unwrap();
             let rows = buffer_rows(terminal.backend().buffer());
             let label = rows.iter().find(|r| r.contains("The text says:")).unwrap();
@@ -5674,7 +6021,7 @@ mod tests {
         confirm.site = Some(crate::app::Site::link("evil.example".into()));
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &colors))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &colors))
             .unwrap();
         let buf = terminal.backend().buffer();
         let rows = buffer_rows(buf);
@@ -5708,7 +6055,7 @@ mod tests {
         confirm.badge = Some(Badge::Scam);
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
-            .draw(|f| draw_confirm(f, f.area(), &confirm, &colors))
+            .draw(|f| draw_confirm(f, f.area(), &confirm, false, &colors))
             .unwrap();
         let buf = terminal.backend().buffer();
         let rows = buffer_rows(buf);
@@ -6215,7 +6562,7 @@ mod tests {
             vec!["Затем можно войти снова.".into()],
             Confirmed::Logout,
         );
-        let rows = render(70, &|f| draw_confirm(f, f.area(), &confirm, &colors));
+        let rows = render(70, &|f| draw_confirm(f, f.area(), &confirm, false, &colors));
         assert!(
             has(&rows, " y выйти из аккаунта · Esc отмена "),
             "{rows:#?}"
@@ -6414,7 +6761,7 @@ mod tests {
         let colors = Colors::default();
         let mut terminal = Terminal::new(TestBackend::new(200, 1)).unwrap();
         terminal
-            .draw(|f| draw_status(f, &app, f.area(), &colors))
+            .draw(|f| draw_status(f, &app, f.area(), false, &colors))
             .unwrap();
         let row = buffer_rows(terminal.backend().buffer()).concat();
         assert!(row.starts_with(" THƯỜNG "), "{row}");

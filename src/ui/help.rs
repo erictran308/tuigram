@@ -23,7 +23,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 ":",
                 lang::key(
-                    "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout",
+                    "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout",
                 ),
             ),
             (
@@ -85,7 +85,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "p",
                 lang::key("Pin or unpin the chat (on all your devices)"),
             ),
-            ("m", lang::key("Mute or unmute the chat")),
+            (
+                "m",
+                lang::key("Mute the chat (asks for how long), or unmute it"),
+            ),
             (
                 "a",
                 lang::key("Archive the chat, or move it out of the archive"),
@@ -165,7 +168,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "v",
-                lang::key("Show the text to select part of it and copy that"),
+                lang::key("Show the text to select part of it, to copy or reply quoting it"),
             ),
             ("r", lang::key("Reply")),
             (
@@ -326,6 +329,20 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        lang::key("Scheduled messages (:scheduled)"),
+        &[
+            ("j / k", lang::key("Move")),
+            ("g / G", lang::key("First / last")),
+            ("Ctrl-d / Ctrl-u", lang::key("Half a page down / up")),
+            ("Enter", lang::key("Send it now (asks first)")),
+            (
+                "d",
+                lang::key("Cancel it: it's deleted unsent (asks first)"),
+            ),
+            ("Esc / q", lang::key("Close")),
+        ],
+    ),
+    (
         lang::key("Selecting text (v)"),
         &[
             (
@@ -346,6 +363,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 ),
             ),
             ("y", lang::key("Copy what's selected and close")),
+            (
+                "r",
+                lang::key("Reply quoting what's selected, or with nothing selected, the message"),
+            ),
             ("Esc", lang::key("Stop selecting, then close")),
         ],
     ),
@@ -409,7 +430,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "Enter",
                 lang::key(
-                    "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words",
+                    "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words",
                 ),
             ),
             ("Esc / q", lang::key("Close")),

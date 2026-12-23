@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
-use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
+use crate::chats::{Badge, Chat, Chats, List, MUTE_FOR, MuteMenu, Peer, Presence};
 use crate::chime::{Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
@@ -55,7 +55,8 @@ use crate::stickers::{self, Source, StickerPanel};
 use crate::term::Terminal;
 use crate::text;
 use crate::tg::{
-    Deletable, EditText, Found, Invite, Mentions, Missed, Page, Tagged, Tg, TgEvent, Topic, Unsent,
+    Deletable, EditText, Found, Invite, Mentions, Missed, Page, Reply, Tagged, Tg, TgEvent, Topic,
+    Unsent,
 };
 use crate::theme::{Colors, Corners, Themes};
 use crate::tmux;
@@ -156,7 +157,9 @@ enum Layer {
     Pin,
     Media,
     Pinned,
+    Scheduled,
     Timer,
+    Mute,
     Info,
     Seen,
     WhoReacted,
@@ -168,6 +171,48 @@ enum Layer {
     Stickers,
     Insert,
     Normal,
+}
+
+impl Layer {
+    /// A key that isn't the one it looks like, where taking it for that one
+    /// would act: a letter with Ctrl or Alt, or Alt-Enter, which is also what
+    /// Esc and Enter that arrive together read as. Only the composer has an
+    /// Alt-Enter of its own.
+    fn ignores(self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char(_) => with_ctrl_or_alt(key) && self.takes_letters_alone(),
+            KeyCode::Enter => {
+                key.modifiers.contains(KeyModifiers::ALT)
+                    && !matches!(self, Layer::Login | Layer::Insert | Layer::Normal)
+            }
+            _ => false,
+        }
+    }
+
+    /// Popups where a letter alone acts, on Telegram or outside tuigram, and
+    /// none goes with Ctrl or Alt: one pressed with either
+    /// ([`with_ctrl_or_alt`]) must do nothing.
+    fn takes_letters_alone(self) -> bool {
+        matches!(
+            self,
+            Layer::Confirm
+                | Layer::Delete
+                | Layer::Vote
+                | Layer::Pin
+                | Layer::Pinned
+                | Layer::Timer
+                | Layer::Mute
+                | Layer::Menu
+        )
+    }
+}
+
+/// Ctrl-l (redraw) or Ctrl-y (scroll) pressed out of habit, or Esc and a
+/// letter that arrived together, which terminals without the kitty keyboard
+/// protocol can't tell from Alt with that letter: not the letter alone.
+fn with_ctrl_or_alt(key: KeyEvent) -> bool {
+    key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 pub enum LoginStep {
@@ -428,9 +473,49 @@ pub enum Confirmed {
         bot: i64,
         url: String,
     },
+    /// Delete this scheduled message of chat `chat_id`, unsent.
+    CancelScheduled {
+        chat_id: i64,
+        row: schedule::Scheduled,
+    },
+    /// Send this scheduled message of chat `chat_id` now.
+    SendScheduled {
+        chat_id: i64,
+        row: schedule::Scheduled,
+        /// The lines shown about what else goes out
+        /// ([`schedule::ScheduledMenu::goes_along`]).
+        along: Vec<&'static str>,
+    },
 }
 
 impl Confirmed {
+    /// The scheduled message it's about, as it was named, and its chat.
+    fn scheduled(&mut self) -> Option<(i64, &mut schedule::Scheduled)> {
+        match self {
+            Confirmed::CancelScheduled { chat_id, row }
+            | Confirmed::SendScheduled { chat_id, row, .. } => Some((*chat_id, row)),
+            _ => None,
+        }
+    }
+
+    /// If it's about a scheduled message, `menu` lists that as it was named,
+    /// and no more would go out with it than was said.
+    fn still_scheduled(&self, menu: Option<&schedule::ScheduledMenu>) -> bool {
+        let lists = |chat_id, row| menu.is_some_and(|m| m.still_lists(chat_id, row));
+        match self {
+            Confirmed::CancelScheduled { chat_id, row } => lists(*chat_id, row),
+            Confirmed::SendScheduled {
+                chat_id,
+                row,
+                along,
+            } => {
+                lists(*chat_id, row)
+                    && menu.is_some_and(|m| m.goes_along(row).iter().all(|l| along.contains(l)))
+            }
+            _ => true,
+        }
+    }
+
     /// How many of its [`Confirm`]'s lines, from the first, hold words from
     /// elsewhere, such as a name or a link, so long ones are cut. The rest
     /// are tuigram's own warnings, which never are.
@@ -449,7 +534,9 @@ impl Confirmed {
             | Confirmed::UseProxy(_)
             | Confirmed::NoProxy
             | Confirmed::Voice { .. }
-            | Confirmed::OpenWebApp { .. } => 1,
+            | Confirmed::OpenWebApp { .. }
+            | Confirmed::CancelScheduled { .. }
+            | Confirmed::SendScheduled { .. } => 1,
         }
     }
 
@@ -473,6 +560,8 @@ impl Confirmed {
             Confirmed::UseProxy(_) => lang::t("use it"),
             Confirmed::NoProxy => lang::t("connect directly"),
             Confirmed::Voice { .. } => lang::t("send"),
+            Confirmed::CancelScheduled { .. } => lang::t("delete it"),
+            Confirmed::SendScheduled { .. } => lang::t("send it now"),
         }
     }
 }
@@ -501,6 +590,17 @@ fn posts_in_channel(status: &ChatMemberStatus) -> bool {
         ChatMemberStatus::Creator(_) => true,
         ChatMemberStatus::Administrator(admin) => admin.rights.can_post_messages,
         _ => false,
+    }
+}
+
+/// Your place in a group or channel has you in it. A restriction outlasts
+/// leaving. Banned counts as in, since asking to join could only fail.
+fn is_in(status: &ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Left => false,
+        ChatMemberStatus::Restricted(r) => r.is_member,
+        ChatMemberStatus::Creator(c) => c.is_member,
+        _ => true,
     }
 }
 
@@ -915,12 +1015,13 @@ pub enum Command {
     Poll,
     Proxy,
     Schedule,
+    Scheduled,
     Secret,
     Timer,
 }
 
 impl Command {
-    pub const ALL: [Command; 9] = [
+    pub const ALL: [Command; 10] = [
         Command::Info,
         Command::Key,
         Command::Leave,
@@ -928,6 +1029,7 @@ impl Command {
         Command::Poll,
         Command::Proxy,
         Command::Schedule,
+        Command::Scheduled,
         Command::Secret,
         Command::Timer,
     ];
@@ -941,6 +1043,7 @@ impl Command {
             Command::Poll => "poll",
             Command::Proxy => "proxy",
             Command::Schedule => "schedule",
+            Command::Scheduled => "scheduled",
             Command::Secret => "secret",
             Command::Timer => "timer",
         }
@@ -959,6 +1062,9 @@ impl Command {
                 lang::t("Connect through a proxy where Telegram is blocked, or directly")
             }
             Command::Schedule => lang::t("Send what's written later, at a time you set"),
+            Command::Scheduled => {
+                lang::t("Messages waiting to be sent: cancel one, or send it now")
+            }
             Command::Secret => lang::t("Start a secret chat with this person (asks first)"),
             Command::Timer => lang::t("Set how long messages in a secret chat last once seen"),
         }
@@ -1105,6 +1211,14 @@ pub struct App {
     pub pin_menu: Option<PinMenu>,
     /// `gp`: the chat's pinned messages, to go to.
     pub pinned_menu: Option<PinnedMenu>,
+    /// `:scheduled`: the messages waiting to be sent in the open chat, or in
+    /// all of a forum.
+    pub scheduled_menu: Option<schedule::ScheduledMenu>,
+    /// The number of the latest `:scheduled` list asked for, across popups.
+    scheduled_asked: u32,
+    /// Scheduled messages being sent now, by chat: until TDLib answers, their
+    /// rows, and those of what may go with them, take no keys.
+    sending_scheduled: Vec<(i64, schedule::Scheduled)>,
     /// The media browser a `/` search with `has:` opens.
     pub media_menu: Option<MediaMenu>,
     /// Columns in the media browser's grid of previews; `-` and `=`
@@ -1113,6 +1227,8 @@ pub struct App {
     pub media_columns: usize,
     /// `:timer`: how long messages in a secret chat last.
     pub timer_menu: Option<TimerMenu>,
+    /// `m` on a chat that isn't muted: how long to mute it for.
+    pub mute_menu: Option<MuteMenu>,
     /// `:key`: a secret chat's key, to compare.
     pub key_view: Option<KeyView>,
     /// Enter on a photo: it, as big as the window allows.
@@ -1143,7 +1259,8 @@ pub struct App {
     /// Pages of who reacted asked for, counted so an answer to an earlier
     /// one, or for another tab, is dropped.
     who_reacted_asked: u32,
-    /// `v`: a message's text, to select part of it and copy that.
+    /// `v`: a message's text, to select part of it and copy that, or reply
+    /// quoting it.
     pub text_select: Option<TextSelect>,
     /// `f` to forward a message, or `s` to find a chat to open.
     pub picker: Option<ChatPicker>,
@@ -1342,9 +1459,13 @@ impl App {
             notice: None,
             pin_menu: None,
             pinned_menu: None,
+            scheduled_menu: None,
+            scheduled_asked: 0,
+            sending_scheduled: Vec::new(),
             media_menu: None,
             media_columns: search::GRID_DEFAULT_COLUMNS,
             timer_menu: None,
+            mute_menu: None,
             key_view: None,
             photo_view: None,
             video_view: None,
@@ -1499,13 +1620,7 @@ impl App {
             {
                 self.toast = None;
             }
-            self.chats.refresh();
-            if self
-                .selected
-                .is_none_or(|id| !self.chats.ids().contains(&id))
-            {
-                self.selected = self.chats.ids().first().copied();
-            }
+            self.follow_the_list();
             self.cover_unseen();
             // Sixel and iTerm2 pictures stay on screen until every cell of
             // them is drawn over, which tmux may skip for blank ones: the
@@ -1832,6 +1947,7 @@ impl App {
                 }
             }
             Event::Paste(text) if self.picker.is_some() => {
+                self.status = None;
                 // A pasted link or name goes into the search, on one line.
                 let text = text::clean(&text).replace(['\n', '\t'], " ");
                 if let Some(picker) = self.picker.as_mut() {
@@ -1839,6 +1955,7 @@ impl App {
                 }
             }
             Event::Paste(text) if self.prompt.is_some() => {
+                self.status = None;
                 if let Some(prompt) = self.prompt.as_mut() {
                     prompt.input.insert_str(text.replace(['\r', '\n'], " "));
                 }
@@ -1856,7 +1973,10 @@ impl App {
             Event::Paste(_) if self.over_comments() => {
                 self.status = Some(lang::t("Close what's open to paste").into());
             }
-            Event::Paste(text) if self.in_pane() => self.on_paste(text),
+            Event::Paste(text) if self.in_pane() => {
+                self.status = None;
+                self.on_paste(text);
+            }
             _ => {}
         }
     }
@@ -2012,6 +2132,15 @@ impl App {
                 request,
                 messages,
             } => self.on_pinned((chat_id, topic), request, messages),
+            TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            } => self.on_scheduled(chat_id, request, messages),
+            TgEvent::ScheduledSent {
+                chat_id,
+                message_id,
+            } => self.on_scheduled_sent(chat_id, message_id),
             TgEvent::Pinnable {
                 chat_id,
                 message_id,
@@ -2197,6 +2326,16 @@ impl App {
                     if let Some(completion) = self.completion.as_mut() {
                         completion.set_items(items);
                     }
+                }
+            }
+            TgEvent::Boosts {
+                supergroup_id,
+                mine,
+                needed,
+            } => {
+                // An update that overtook this answer is newer.
+                if !self.chats.boosts_known(supergroup_id) {
+                    self.chats.set_boosts(supergroup_id, mine, needed);
                 }
             }
             TgEvent::Commands { chat_id, commands } => {
@@ -2682,8 +2821,7 @@ impl App {
                 self.chats.set_badge(Peer::Supergroup(group.id), badge);
                 self.chats
                     .set_username(Peer::Supergroup(group.id), group.usernames.as_ref());
-                let member = !matches!(group.status, ChatMemberStatus::Left);
-                self.chats.set_member(group.id, member);
+                self.chats.set_member(group.id, is_in(&group.status));
                 let read_only = group.is_channel && !posts_in_channel(&group.status);
                 self.chats.set_read_only(group.id, read_only);
                 self.chats.set_forum(group.id, group.is_forum);
@@ -2695,13 +2833,23 @@ impl App {
                 self.chats
                     .set_status(Peer::BasicGroup(group.id), &group.status);
             }
+            Update::SupergroupFullInfo(u) => {
+                let info = &u.supergroup_full_info;
+                self.chats.set_boosts(
+                    u.supergroup_id,
+                    info.my_boost_count,
+                    info.unrestrict_boost_count,
+                );
+            }
             Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
             Update::ChatMessageSender(u) => {
                 let sender = u.message_sender_id.as_ref().map(Sender::from);
                 self.chats.set_send_as(u.chat_id, sender);
             }
             // A scheduled message arrives again, as a new one, once it's sent.
-            Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
+            Update::NewMessage(u) if u.message.scheduling_state.is_some() => {
+                self.scheduled_changed(u.message.chat_id)
+            }
             Update::NewMessage(u)
                 if self.comments.as_ref().is_some_and(|c| {
                     c.takes(u.message.chat_id, crate::comments::thread_of(&u.message))
@@ -2779,19 +2927,37 @@ impl App {
                     }
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
+                match u.message.scheduling_state {
+                    Some(_) => self.scheduled_changed(u.message.chat_id),
+                    // An ordinary message, or a scheduled one whose time had
+                    // come: `d` on its row would delete it for everyone.
+                    None => {
+                        let ids = [u.old_message_id, u.message.id];
+                        self.scheduled_touched(u.message.chat_id, &ids);
+                    }
+                }
                 for open in self.shown_of(u.message.chat_id) {
                     open.replace(u.old_message_id, u.message.clone());
                 }
             }
             Update::MessageSendFailed(u) => {
-                self.status = Some(format!(
-                    "{}{}",
-                    lang::t("Message not sent: "),
-                    u.error.message
-                ));
+                // Not an album, whose quote TDLib keeps, nor a scheduled one,
+                // which is in no history to press Enter on.
+                let enter_drops_quote = quote_refused(&u.message)
+                    && u.message.media_album_id == 0
+                    && u.message.scheduling_state.is_none();
+                let why = &u.error.message;
+                self.status = Some(match enter_drops_quote {
+                    true => lang::f(
+                        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it",
+                        &[("why", why)],
+                    ),
+                    false => format!("{}{why}", lang::t("Message not sent: ")),
+                });
                 // A scheduled message is in no history to send again from.
                 if u.message.scheduling_state.is_some() {
                     self.give_back_scheduled(&u.message, &u.error.message);
+                    self.scheduled_changed(u.message.chat_id);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
                 for open in self.shown_of(u.message.chat_id) {
@@ -2804,8 +2970,13 @@ impl App {
                 }
             }
             Update::MessageContent(u) => {
+                self.scheduled_touched(u.chat_id, &[u.message_id]);
+                let mut unquoted = false;
                 for open in self.shown_of(u.chat_id) {
-                    open.set_content(u.message_id, &u.new_content);
+                    unquoted |= open.set_content(u.message_id, &u.new_content);
+                }
+                if unquoted {
+                    self.status = Some(quote_dropped());
                 }
                 if let Some(open) = self.showing(u.chat_id) {
                     // Edited to another photo, or to no photo at all.
@@ -2839,6 +3010,7 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
+                self.scheduled_touched(u.chat_id, &[u.message_id]);
                 for open in self.shown_of(u.chat_id) {
                     open.set_edited(u.message_id);
                     open.set_keyboard(u.message_id, u.reply_markup.as_ref());
@@ -2846,6 +3018,11 @@ impl App {
                 // Its buttons may be other ones now.
                 (self.button_menu)
                     .take_if(|m| (m.chat_id, m.message_id) == (u.chat_id, u.message_id));
+            }
+            // A scheduled message moved to another time gets another id: the
+            // old one goes, but not for good.
+            Update::DeleteMessages(u) if !u.is_permanent => {
+                self.scheduled_touched(u.chat_id, &u.message_ids)
             }
             Update::MessageIsPinned(u) => {
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
@@ -2867,7 +3044,10 @@ impl App {
                 }
                 self.refresh_reacted(u.chat_id, u.message_id);
             }
-            Update::DeleteMessages(u) if u.is_permanent => {
+            Update::DeleteMessages(u) => {
+                // A scheduled one was sent (it comes back as a new message)
+                // or cancelled.
+                self.scheduled_touched(u.chat_id, &u.message_ids);
                 if u.message_ids
                     .iter()
                     .any(|&id| self.player.is_on(u.chat_id, id))
@@ -3051,7 +3231,11 @@ impl App {
             }
             _ => key,
         };
-        match self.layer() {
+        let layer = self.layer();
+        if layer.ignores(key) {
+            return;
+        }
+        match layer {
             Layer::Login => self.on_login_key(key),
             Layer::Confirm => self.on_confirm_key(key),
             Layer::Notice => {
@@ -3078,7 +3262,9 @@ impl App {
             Layer::Pin => self.on_pin_key(key),
             Layer::Media => self.on_media_key(key, ctrl),
             Layer::Pinned => self.on_pinned_key(key),
+            Layer::Scheduled => self.on_scheduled_key(key, ctrl),
             Layer::Timer => self.on_timer_key(key),
+            Layer::Mute => self.on_mute_key(key),
             Layer::Info => self.on_info_key(key, ctrl),
             Layer::Seen => self.on_seen_key(key, ctrl),
             Layer::WhoReacted => self.on_reacted_key(key),
@@ -3297,7 +3483,9 @@ impl App {
             (self.pin_menu.is_some(), Layer::Pin),
             (self.media_menu.is_some(), Layer::Media),
             (self.pinned_menu.is_some(), Layer::Pinned),
+            (self.scheduled_menu.is_some(), Layer::Scheduled),
             (self.timer_menu.is_some(), Layer::Timer),
+            (self.mute_menu.is_some(), Layer::Mute),
             (self.chat_info.is_some(), Layer::Info),
             (self.seen.is_some(), Layer::Seen),
             (self.who_reacted.is_some(), Layer::WhoReacted),
@@ -4016,21 +4204,14 @@ impl App {
             self.focus_on(self.writing());
             return;
         }
-        // Nobody new writes in a channel, but following it is still offered.
-        let joined = in_comments || self.chats.joined(chat_id);
-        let channel = self.chats.get(chat_id).is_some_and(|c| c.is_channel);
-        if !joined && channel {
+        // Offered even where joining won't let you write.
+        if !in_comments && !self.chats.joined(chat_id) {
             self.confirm_join(chat_id);
             return;
         }
-        if self.refused(chat_id, What::ANY) {
-            return;
-        }
-        if joined {
+        if !self.refused(chat_id, What::WRITTEN) {
             self.focus_on(self.writing());
-            return;
         }
-        self.confirm_join(chat_id);
     }
 
     /// Asks to join the public group or channel `chat_id`, which joining
@@ -4042,12 +4223,14 @@ impl App {
         let (ask, why) = if channel {
             (
                 lang::t("Join this channel?"),
-                lang::t("Join it to have it in your chat list."),
+                lang::t("Join it to have it in your chat list.").into(),
             )
+        } else if let Some(why) = self.cant_send(chat_id, What::WRITTEN) {
+            (lang::t("Join this group?"), why)
         } else {
             (
                 lang::t("Join to write here?"),
-                lang::t("Join it to write, and to have it in your chat list."),
+                lang::t("Join it to write, and to have it in your chat list.").into(),
             )
         };
         // Russian says it otherwise for a channel.
@@ -4063,7 +4246,7 @@ impl App {
         };
         let not_in = lang::fill(not_in, &[("title", &title.unwrap_or(this))]);
         let action = Confirmed::Join { chat_id, channel };
-        let mut confirm = Confirm::new(ask, vec![not_in, why.into()], action);
+        let mut confirm = Confirm::new(ask, vec![not_in, why], action);
         confirm.badge = self.chats.badge(chat_id);
         self.confirm = Some(confirm);
     }
@@ -4082,7 +4265,7 @@ impl App {
 
     /// Why none of `kinds` can be sent in the chat now: a secret chat waits
     /// for the other person or ended, or see [`Chats::cant_send`].
-    fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+    pub fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
         let Some(secret) = self.chats.secret(chat_id) else {
             return self.chats.cant_send(chat_id, kinds);
         };
@@ -4183,7 +4366,7 @@ impl App {
     }
 
     /// What's written in the open chat ([`OpenChat::written`]).
-    fn written(&self) -> Option<(String, Option<i64>)> {
+    fn written(&self) -> Option<(String, Option<Reply>)> {
         self.open.as_ref().map(OpenChat::written)
     }
 
@@ -4196,7 +4379,7 @@ impl App {
         if open.draft == written {
             return None;
         }
-        let draft = Draft::new(&written.0, written.1);
+        let draft = Draft::new(&written.0, written.1.clone());
         // A reply with nothing written yet isn't a draft, and there was none.
         let had_none = open.draft.0.is_empty();
         open.draft = written;
@@ -4247,22 +4430,29 @@ impl App {
         message_id: i64,
         message: Option<Message>,
     ) {
-        let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|o| o.place() == place && o.draft_reply == Some(message_id))
-        else {
+        let Some(open) = self.open.as_mut().filter(|o| {
+            o.place() == place && o.draft_reply.as_ref().map(|r| r.id) == Some(message_id)
+        }) else {
             return;
         };
-        open.draft_reply = None;
+        let Some(draft) = open.draft_reply.take() else {
+            return;
+        };
         if let Some(message) = message
             && open.reply.is_none()
             && open.editing.is_none()
         {
-            open.reply = Some(Replied::new(
-                message_id,
-                &crate::messages::Msg::from(message),
-            ));
+            let msg = crate::messages::Msg::from(message);
+            let reply = Replied::quoting(message_id, &msg, draft.quote.clone());
+            // As it's quoted now, it's still the draft nobody touched here.
+            // A scheduled message given back has a status of its own.
+            if open.draft.1.as_ref() == Some(&draft) {
+                open.draft.1 = Some(reply.reply());
+                if draft.quote.is_some() && reply.quote.is_none() {
+                    self.status = Some(quote_dropped());
+                }
+            }
+            open.reply = Some(reply);
         }
     }
 
@@ -4370,11 +4560,7 @@ impl App {
 
     /// Sends the recording to the chat it was made in; its file is deleted
     /// once Telegram has it (`App::on_update`, `Update::MessageSendSucceeded`).
-    /// Nothing is sent in a secret chat that ended meanwhile.
     fn send_voice(&mut self, chat_id: i64, topic: Option<i32>, take: Take) {
-        if self.refused(chat_id, &[What::Voice]) {
-            return;
-        }
         let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
         self.tg
             .send_voice(chat_id, topic.map(Topic::Forum), temp, duration, waveform);
@@ -4403,18 +4589,7 @@ impl App {
         let secret = self.chats.is_secret(chat_id);
         let text = text.trim().to_string();
         let rolls = self.rolls_die(chat_id, &text);
-        // A caption goes wherever its files may.
-        let kinds: Vec<What> = match self.focused() {
-            Some(open) if !open.attachments.is_empty() => (open.attachments.iter())
-                .map(|a| match a.sent_as(open.as_files) {
-                    attach::Kind::Photo { .. } => What::Photo,
-                    attach::Kind::File => What::File,
-                })
-                .collect(),
-            _ if rolls => vec![What::Extra],
-            _ => vec![What::Text],
-        };
-        let cant_send = (kinds.iter()).find_map(|&kind| self.cant_send(chat_id, &[kind]));
+        let cant_send = self.cant_send_written();
         let (reading, here) = (self.reading(), self.focused_pane());
         let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
@@ -4481,6 +4656,45 @@ impl App {
         }
     }
 
+    /// Why the message the `Confirm` asks about can't be sent now.
+    pub fn confirm_refused(&self) -> Option<String> {
+        match self.confirm.as_ref()?.action {
+            Confirmed::Voice { chat_id, .. } => self.cant_send(chat_id, &[What::Voice]),
+            Confirmed::SendScheduled { chat_id, .. } => self.cant_send(chat_id, What::EVERY),
+            _ => None,
+        }
+    }
+
+    /// Why nothing can be forwarded to the chat under the picker's cursor.
+    pub fn forward_refused(&self) -> Option<String> {
+        let picker = self.picker.as_ref().filter(|p| p.forwarding())?;
+        match picker.current(&picker.choices(&self.chats))? {
+            Choice::Chat(to) => self.cant_send(to, What::EVERY),
+            _ => None,
+        }
+    }
+
+    /// Why what's written or attached in the pane with the keys can't be
+    /// sent now. A caption goes wherever its files may.
+    pub fn cant_send_written(&self) -> Option<String> {
+        let open = self.focused()?;
+        if !open.attachments.is_empty() {
+            return open.attachments.iter().find_map(|file| {
+                let kind = match file.sent_as(open.as_files) {
+                    attach::Kind::Photo { .. } => What::Photo,
+                    attach::Kind::File => What::File,
+                };
+                self.cant_send(open.chat_id, &[kind])
+            });
+        }
+        let kind = if self.rolls_die(open.chat_id, open.composer.lines().join("\n").trim()) {
+            What::Extra
+        } else {
+            What::Text
+        };
+        self.cant_send(open.chat_id, &[kind])
+    }
+
     /// Whether Enter sends what's written in chat `chat_id` as a roll of
     /// the die: a lone 🎲, as Telegram's apps send it, where you may send
     /// dice: not in a secret chat, nor a group that keeps them from you
@@ -4488,7 +4702,7 @@ impl App {
     fn rolls_die(&self, chat_id: i64, text: &str) -> bool {
         crate::dice::rolls(text)
             && !self.chats.is_secret(chat_id)
-            && self.chats.cant_send(chat_id, &[What::Extra]).is_none()
+            && self.chats.takes_extras(chat_id)
     }
 
     /// A scheduled message Telegram refused: its text goes back in the
@@ -4520,10 +4734,25 @@ impl App {
             && r.chat_id == message.chat_id
             && open.reply.is_none()
         {
+            // A quote Telegram picked by itself isn't the sender's, and one
+            // it refused would be refused again.
+            let quote = (r.quote.as_ref())
+                .filter(|q| q.is_manual && !quote_refused(message))
+                .map(|q| crate::tg::Quote {
+                    text: q.text.clone(),
+                    position: q.position,
+                });
             match open.messages.get(&r.message_id) {
-                Some(msg) => open.reply = Some(Replied::new(r.message_id, msg)),
+                Some(msg) => {
+                    let mut reply = Replied::quoting(r.message_id, msg, quote);
+                    reply.unquoted |= quote_refused(message);
+                    open.reply = Some(reply);
+                }
                 None => {
-                    open.draft_reply = Some(r.message_id);
+                    open.draft_reply = Some(Reply {
+                        id: r.message_id,
+                        quote,
+                    });
                     self.tg.draft_reply(open.chat_id, open.topic, r.message_id);
                 }
             }
@@ -4534,8 +4763,8 @@ impl App {
         ));
     }
 
-    /// A command that sends into the chat, refused with the keys in its
-    /// comments, where what's sent would be taken for a comment.
+    /// A command that sends into the chat, or lists what will, refused with
+    /// the keys in its comments, where it would be taken for theirs.
     fn refused_in_comments(&mut self, command: Command) -> bool {
         let refused = self.in_comments();
         if refused {
@@ -4579,7 +4808,8 @@ impl App {
             return;
         }
         let chat_id = open.chat_id;
-        if self.refused(chat_id, &[What::Text]) {
+        if let Some(why) = self.cant_send_written() {
+            self.status = Some(why);
             return;
         }
         if self.chats.is_secret(chat_id) {
@@ -4723,7 +4953,10 @@ impl App {
                     Some(paths) if !path.exists() => paths,
                     _ => vec![path],
                 };
-                self.attach(paths, None);
+                // Its path stays, to fix, under the reason it wasn't added.
+                if self.attach(paths, None) == 0 && self.status.is_some() {
+                    self.prompt = Some(prompt);
+                }
             }
             PromptKind::Proxy if !submit => {}
             PromptKind::Proxy => self.ask_to_change_proxy(&query),
@@ -4740,6 +4973,7 @@ impl App {
                 Some(Command::Poll) => self.start_poll(),
                 Some(Command::Proxy) => self.open_proxy_prompt(),
                 Some(Command::Schedule) => self.open_schedule_prompt(),
+                Some(Command::Scheduled) => self.open_scheduled_menu(),
                 Some(Command::Secret) => self.ask_secret_chat(),
                 Some(Command::Timer) => self.open_timer_menu(),
                 None => self.status = Some(format!("{}{query}", lang::t("Not a command: "))),
@@ -4750,7 +4984,11 @@ impl App {
     /// Sends a read receipt for the newest incoming message once you can
     /// see it: the chat pane and the terminal window have focus, and the view
     /// is on the newest message (see [`App::watching`]). Viewing it marks the
-    /// whole chat as read. A message that mentions you, answers yours, or
+    /// whole chat as read. While the chat counts unread messages, a newer one
+    /// of yours is viewed too, as a scheduled one that went out comes unread.
+    /// In Saved Messages it always is, or a reminder after many notes would
+    /// be out of sight as they open. One with reactions you haven't seen
+    /// isn't, as that would read them. A message that mentions you, answers yours, or
     /// is yours with reactions you haven't seen, is read once the cursor is
     /// on it, or its album, with nothing over the chat, as Telegram's apps read it once
     /// it's on screen, and the chat up to it; not in a secret chat, where
@@ -4764,25 +5002,37 @@ impl App {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let newest = open.messages.iter().rev().find(|(_, m)| !m.outgoing);
-        if watching
-            && let Some((&id, _)) = newest
-            && id > open.seen
-        {
-            open.seen = id;
-            open.viewed(id);
-            self.tg.view_messages(open.chat_id, open.topic, vec![id]);
+        // Saved Messages always. Elsewhere a scheduled one that went out
+        // counts as unread, in a forum's row, not its topic's.
+        let reads_yours =
+            self.chats.is_saved(chat_id) || self.chats.get(chat_id).is_some_and(|c| c.unread > 0);
+        let yours = |m: &Msg| reads_yours && m.state == SendState::Sent && !m.unread_reactions;
+        let latest = || open.messages.iter().rev();
+        let theirs = latest()
+            .find(|(_, m)| !m.outgoing)
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen);
+        let yours = latest()
+            .take_while(|(_, m)| m.outgoing)
+            .find(|(_, m)| yours(m))
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen.max(open.seen_yours));
+        // Theirs too when yours is newer: a mention on it is read only by
+        // viewing it.
+        let newest: Vec<i64> = theirs.into_iter().chain(yours).collect();
+        if watching && let Some(&last) = newest.last() {
+            newest.iter().for_each(|&id| open.viewed(id));
+            self.tg.view_messages(open.chat_id, open.topic, newest);
             // Read, their self-destruct timers start.
-            open.start_timers(false, id, SystemTime::now());
+            open.start_timers(false, last, SystemTime::now());
         }
         // Unless one was it, just viewed.
         let unread: Vec<i64> = unread
             .into_iter()
             .filter(|id| open.messages.get(id).is_some_and(Msg::read_by_seeing))
             .collect();
-        if let Some(&last) = unread.last() {
+        if !unread.is_empty() {
             unread.iter().for_each(|&id| open.viewed(id));
-            open.seen = open.seen.max(last);
             self.tg.view_messages(open.chat_id, open.topic, unread);
         }
     }
@@ -5497,7 +5747,7 @@ impl App {
             .as_mut()
             .filter(|o| o.chat_id == chat_id && o.topic == topic)
         {
-            open.seen = open.seen.max(newest);
+            open.viewed(newest);
             open.start_timers(false, newest, SystemTime::now());
         }
     }
@@ -5666,6 +5916,7 @@ impl App {
         self.selected = None;
         self.open = None;
         self.forum = None;
+        self.sending_scheduled.clear();
         // A read agreed to by the old account mustn't go on in the next.
         self.read_forum = None;
         self.focus = Focus::Chats;
@@ -5909,7 +6160,7 @@ impl App {
         }
         self.leave_chat();
         // TDLib only sends some updates (e.g. for channels) while a chat is open.
-        self.tg.open_chat(chat_id);
+        self.open_in_tdlib(chat_id);
         self.chats.opened(chat_id);
         if marked {
             self.unmark_unread(chat_id);
@@ -5923,6 +6174,17 @@ impl App {
             open.open_at_unread(self.chats.read_inbox(chat_id));
         }
         self.show_messages(open);
+    }
+
+    /// Opens a chat in TDLib, and asks what else decides what you may send
+    /// in it.
+    fn open_in_tdlib(&self, chat_id: i64) {
+        self.tg.open_chat(chat_id);
+        if let Some(chat) = self.chats.get(chat_id).filter(|c| !c.is_channel)
+            && let Some(Peer::Supergroup(id)) = chat.peer
+        {
+            self.tg.boosts(id);
+        }
     }
 
     /// Shows a forum's topics in a pane of their own, the keys there, to
@@ -5939,7 +6201,7 @@ impl App {
         }
         self.leave_chat();
         // Topics are only kept up to date while the forum is open.
-        self.tg.open_chat(chat_id);
+        self.open_in_tdlib(chat_id);
         self.chats.opened(chat_id);
         if marked {
             self.unmark_unread(chat_id);
@@ -6010,7 +6272,7 @@ impl App {
         let Some(open) = self.open.as_mut().filter(|o| {
             o.unread_line.is_none()
                 && o.selected.is_none()
-                && o.seen == 0
+                && o.seen.max(o.seen_yours) == 0
                 && !matches!(o.loading, Some(Page::Around(_)))
         }) else {
             return;
@@ -6032,12 +6294,7 @@ impl App {
 
     /// Enter on a topic in the pane.
     fn open_selected_topic(&mut self) {
-        // The one selected may not be loaded yet: one opened from a link.
-        let id = self
-            .forum
-            .as_ref()
-            .and_then(|f| f.current().map(|t| t.id).or(f.selected));
-        if let Some(id) = id {
+        if let Some(id) = self.forum.as_ref().and_then(Forum::current_id) {
             self.open_topic(id);
         }
     }
@@ -6094,6 +6351,7 @@ impl App {
         self.notice = None;
         self.settings_menu = None;
         self.picker = None;
+        self.mute_menu = None;
     }
 
     /// Closes the popups about the open chat and its messages, and the
@@ -6112,6 +6370,7 @@ impl App {
         self.button_menu = None;
         self.pin_menu = None;
         self.pinned_menu = None;
+        self.scheduled_menu = None;
         self.media_menu = None;
         self.timer_menu = None;
         self.key_view = None;
@@ -6180,9 +6439,9 @@ impl App {
         };
         if let Some(draft) = draft.cloned() {
             open.composer.insert_str(&draft.text);
-            if let Some(id) = draft.reply_to {
-                open.draft_reply = Some(id);
-                self.tg.draft_reply(open.chat_id, open.topic, id);
+            if let Some(reply) = &draft.reply_to {
+                open.draft_reply = Some(reply.clone());
+                self.tg.draft_reply(open.chat_id, open.topic, reply.id);
             }
             open.draft = (draft.text, draft.reply_to);
         }
@@ -6389,7 +6648,9 @@ impl App {
         };
         // Enter goes to the message; `l` does too in the list, where it
         // has no cell to the right to move to.
-        if matches!(key.code, KeyCode::Enter) || (matches!(key.code, KeyCode::Char('l')) && !grid) {
+        if key.code == KeyCode::Enter
+            || (key.code == KeyCode::Char('l') && !grid && !with_ctrl_or_alt(key))
+        {
             let id = menu.current().map(|r| r.id);
             self.media_menu = None;
             if let Some(id) = id {
@@ -6429,7 +6690,7 @@ impl App {
             KeyCode::Char('h') if !grid => self.media_menu = None,
             // As `O` on its message: downloaded first if need be, then
             // shown in the file manager.
-            KeyCode::Char('O') => {
+            KeyCode::Char('O') if !with_ctrl_or_alt(key) => {
                 let file_id = menu.current().and_then(|r| r.file_id);
                 match file_id {
                     Some(id) if self.revealing.insert(id) => {
@@ -6475,6 +6736,236 @@ impl App {
                 }
             }
             KeyCode::Esc | KeyCode::Char('q' | 'h') => self.pinned_menu = None,
+            _ => {}
+        }
+    }
+
+    /// `:scheduled`: the messages waiting to be sent in the open chat, or in
+    /// all of a forum, to cancel one or send it now.
+    fn open_scheduled_menu(&mut self) {
+        if self.refused_in_comments(Command::Scheduled) {
+            return;
+        }
+        let open = self.open.as_ref().map(|o| o.chat_id);
+        let Some(chat_id) = open.or(self.forum.as_ref().map(|f| f.chat_id)) else {
+            self.status = Some(lang::t("Open a chat to see its scheduled messages").into());
+            return;
+        };
+        if self.chats.is_secret(chat_id) {
+            self.status = Some(lang::t("Messages can't be scheduled in secret chats").into());
+            return;
+        }
+        if self.chats.read_only(chat_id) {
+            self.status = Some(lang::t("Only the channel's admins post in it").into());
+            return;
+        }
+        self.scheduled_menu = Some(schedule::ScheduledMenu::new(chat_id));
+        self.ask_scheduled();
+    }
+
+    /// Asks for the list `:scheduled` shows, again whenever it may have
+    /// changed: only the answer to the latest question counts.
+    fn ask_scheduled(&mut self) {
+        let Some(menu) = self.scheduled_menu.as_mut() else {
+            return;
+        };
+        self.scheduled_asked = self.scheduled_asked.wrapping_add(1);
+        menu.asked(self.scheduled_asked);
+        self.tg.scheduled_messages(menu.chat_id, menu.request);
+    }
+
+    /// A message of chat `chat_id` was scheduled, or one scheduled got its
+    /// real id or was refused: the list up for that chat is asked for again.
+    fn scheduled_changed(&mut self, chat_id: i64) {
+        if self
+            .scheduled_menu
+            .as_ref()
+            .is_some_and(|m| m.chat_id == chat_id)
+        {
+            self.ask_scheduled();
+        }
+    }
+
+    /// Messages `ids` of chat `chat_id` changed or went: if the list shows
+    /// one, it's asked for again, and until it comes nothing is done with
+    /// that one, whose row may not say what `y` would act on.
+    fn scheduled_touched(&mut self, chat_id: i64, ids: &[i64]) {
+        let menu = self.scheduled_menu.as_mut();
+        let Some(menu) = menu.filter(|m| m.chat_id == chat_id) else {
+            return;
+        };
+        if menu.touch(ids) {
+            self.ask_scheduled();
+            self.check_scheduled_confirm();
+        }
+    }
+
+    /// TDLib answered `y` to send scheduled message `message_id` now, or
+    /// couldn't: it and those going with it take keys again, once the list
+    /// says what's left.
+    fn on_scheduled_sent(&mut self, chat_id: i64, message_id: i64) {
+        let sent =
+            |(chat, row): &(i64, schedule::Scheduled)| (*chat, row.id) == (chat_id, message_id);
+        let Some(i) = self.sending_scheduled.iter().position(sent) else {
+            return;
+        };
+        let (_, row) = self.sending_scheduled.remove(i);
+        if self.sending_scheduled.is_empty() && self.status.as_deref() == Some(lang::t("Sending…"))
+        {
+            self.status = None;
+        }
+        let menu = self.scheduled_menu.as_mut();
+        if let Some(menu) = menu.filter(|m| m.chat_id == chat_id) {
+            menu.touch(&menu.ids_going(&row));
+            // Even with none listed yet: that answer may be from before.
+            self.ask_scheduled();
+        }
+    }
+
+    /// Closes a `Confirm` about a scheduled message that no longer holds
+    /// ([`Confirmed::still_scheduled`]), saying why.
+    fn check_scheduled_confirm(&mut self) {
+        let menu = self.scheduled_menu.as_ref();
+        let stale = |c: &mut Confirm| !c.action.still_scheduled(menu);
+        let Some(mut confirm) = self.confirm.take_if(stale) else {
+            return;
+        };
+        let asked = confirm.action.scheduled();
+        let same = asked.is_some_and(|(chat, row)| menu.is_some_and(|m| m.still_lists(chat, row)));
+        self.status = Some(match same {
+            true => lang::t("More would go out with it now: press Enter again").into(),
+            false => {
+                lang::t("That scheduled message was sent, cancelled or changed meanwhile").into()
+            }
+        });
+    }
+
+    /// TDLib's answer to `:scheduled`, kept only if it's the latest asked
+    /// for the popup still up.
+    fn on_scheduled(&mut self, chat_id: i64, request: u32, messages: Result<Vec<Message>, String>) {
+        let Some(menu) =
+            (self.scheduled_menu.as_mut()).filter(|m| (m.chat_id, m.request) == (chat_id, request))
+        else {
+            return;
+        };
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(why) => {
+                if !menu.refused() {
+                    self.scheduled_menu = None;
+                }
+                self.confirm.take_if(|c| c.action.scheduled().is_some());
+                self.status = Some(lang::f(
+                    "Couldn't list the scheduled messages: {why}",
+                    &[("why", &why)],
+                ));
+                return;
+            }
+        };
+        // A forum's all together: TDLib drops the topic of scheduled messages.
+        let rows = messages
+            .into_iter()
+            .filter_map(schedule::Scheduled::of)
+            .collect();
+        if menu.set(rows) {
+            self.ask_scheduled();
+        } else if self.status.as_deref().is_some_and(|s| {
+            s == lang::t("The list is loading again: press y in a moment")
+                || s == lang::t("The list is loading again: try in a moment")
+        }) {
+            self.status = None;
+        }
+        self.check_scheduled_confirm();
+    }
+
+    /// The `:scheduled` popup takes all keys while it's up: `d` cancels the
+    /// message under the cursor and Enter sends it now, each asking first.
+    fn on_scheduled_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(menu) = self.scheduled_menu.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up => menu.move_by(-1),
+            KeyCode::Char('g') => menu.move_by(isize::MIN),
+            KeyCode::Char('G') => menu.move_by(isize::MAX),
+            KeyCode::Char('d') if ctrl => menu.move_by(HALF_PAGE),
+            KeyCode::Char('u') if ctrl => menu.move_by(-HALF_PAGE),
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
+            KeyCode::Enter | KeyCode::Char('d') => {
+                let Some(row) = menu.current().cloned() else {
+                    return;
+                };
+                let chat_id = menu.chat_id;
+                let going = |(chat, sent): &(i64, schedule::Scheduled)| {
+                    *chat == chat_id && menu.ids_going(sent).contains(&row.id)
+                };
+                if self.sending_scheduled.iter().any(going) {
+                    self.status = Some(lang::t("Sending…").into());
+                    return;
+                }
+                if !menu.still_lists(chat_id, &row) {
+                    // The last one asked for may have been refused.
+                    if !menu.waiting {
+                        self.ask_scheduled();
+                    }
+                    self.status =
+                        Some(lang::t("The list is loading again: try in a moment").into());
+                    return;
+                }
+                let when = match row.state {
+                    SendState::Failed { .. } => lang::t("This message wasn't sent").into(),
+                    _ => lang::f(
+                        "Scheduled: {when}",
+                        &[("when", &row.when(&chrono::Local::now()))],
+                    ),
+                };
+                let mut lines = vec![row.snippet.clone(), when];
+                let along = menu.goes_along(&row);
+                let (title, action) = if key.code == KeyCode::Enter {
+                    // TDLib sends now only what Telegram has.
+                    let why = match row.state {
+                        SendState::Sent => None,
+                        SendState::Pending => Some(lang::t("It's still on its way to Telegram")),
+                        SendState::Failed { .. } => Some(lang::t("This message wasn't sent")),
+                    };
+                    if let Some(why) = why {
+                        self.status = Some(why.into());
+                        return;
+                    }
+                    if self.refused(chat_id, What::EVERY) {
+                        return;
+                    }
+                    lines.push(lang::t("It goes out now instead.").into());
+                    if row.repeats {
+                        let next = lang::t("It repeats: Telegram then schedules the next one.");
+                        lines.push(next.into());
+                    }
+                    lines.extend(along.iter().map(|l| l.to_string()));
+                    (
+                        lang::t("Send this scheduled message now?"),
+                        Confirmed::SendScheduled {
+                            chat_id,
+                            row,
+                            along,
+                        },
+                    )
+                } else {
+                    lines.push(lang::t("It's deleted without being sent.").into());
+                    if row.repeats {
+                        lines.push(lang::t("It repeats: every later one is cancelled too.").into());
+                    }
+                    (
+                        lang::t("Cancel this scheduled message?"),
+                        Confirmed::CancelScheduled { chat_id, row },
+                    )
+                };
+                if self.chats.is_forum(chat_id) {
+                    lines.push(lang::t("It may be for any topic of this forum.").into());
+                }
+                self.confirm = Some(Confirm::new(title, lines, action));
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.scheduled_menu = None,
             _ => {}
         }
     }
@@ -6685,7 +7176,7 @@ impl App {
         if !can_retry {
             let said = lang::t("Telegram won't take this message again: `d` deletes it");
             self.status = Some(said.into());
-        } else if !self.refused(chat_id, What::ANY) {
+        } else if !self.refused(chat_id, What::EVERY) {
             self.tg.resend(chat_id, ids);
         }
         true
@@ -6694,31 +7185,72 @@ impl App {
     /// `r`: answer the message under the cursor. Goes straight to Insert mode,
     /// keeping whatever was already typed.
     fn reply_to_selected(&mut self) {
+        if let Some(id) = self.focused().and_then(OpenChat::cursor_id) {
+            self.reply_to(id, None);
+        }
+    }
+
+    /// Answers message `id` of the pane with the keys, quoting part of it if
+    /// given, in Insert mode. Returns whether it could.
+    fn reply_to(&mut self, id: i64, quote: Option<crate::tg::Quote>) -> bool {
         if let Some(chat_id) = self.focused().map(|o| o.chat_id)
-            && self.refused(chat_id, What::ANY)
+            && self.refused(chat_id, What::WRITTEN)
         {
-            return;
+            return false;
         }
         // Its draft and reply come back, and the new reply replaces that one.
         self.end_edit();
         let writing = self.writing();
         let Some(open) = self.focused_mut() else {
-            return;
+            return false;
         };
-        let Some((&id, msg)) = open
-            .cursor_id()
-            .and_then(|id| open.messages.get_key_value(&id))
-        else {
-            return;
+        let Some(msg) = open.messages.get(&id) else {
+            return false;
         };
         if matches!(msg.state, SendState::Failed { .. }) {
             self.status = Some(lang::t("Can't reply to a message that wasn't sent").into());
-            return;
+            return false;
         }
-        open.reply = Some(Replied::new(id, msg));
+        open.reply = Some(Replied::quoting(id, msg, quote));
         // The draft's reply, still being fetched, can't come back over it.
         open.draft_reply = None;
         self.focus = writing;
+        true
+    }
+
+    /// `r` in the `v` popup: answers its message, quoting what's selected.
+    /// A part Telegram takes no quote of ([`crate::messages::Msg::quote`]),
+    /// or one in a secret chat, which takes none, is answered whole, which
+    /// the status bar says.
+    fn reply_quoting_selection(&mut self) {
+        let Some(select) = self.text_select.as_ref() else {
+            return;
+        };
+        let secret = self.chats.is_secret(select.chat_id);
+        let Some(msg) = (self.focused())
+            .filter(|o| o.chat_id == select.chat_id)
+            .and_then(|o| o.messages.get(&select.message_id))
+        else {
+            // The popup stays: its text can still be copied.
+            self.status = Some(lang::t("That message isn't loaded any more").into());
+            return;
+        };
+        let quote = match select.selected_range() {
+            None => Ok(None),
+            Some(_) if secret => {
+                Err(lang::t("Secret chats take no quotes: replying without a quote").into())
+            }
+            Some(range) => msg.quote(range),
+        };
+        let id = select.message_id;
+        let quote = quote.unwrap_or_else(|why| {
+            self.status = Some(why);
+            None
+        });
+        // One that wasn't sent takes no reply, but can still be copied.
+        if self.reply_to(id, quote) {
+            self.text_select = None;
+        }
     }
 
     /// `e`: edits the message under the cursor in the composer, once TDLib
@@ -7003,9 +7535,9 @@ impl App {
     }
 
     /// The reaction popup takes all keys while it's up. In the grid, `h/j/k/l`
-    /// move; after `/`, keys type the search and the arrows move, Ctrl-c or
-    /// Esc ends it, and other letters with Ctrl than Ctrl-n/p and Ctrl-u/w
-    /// do nothing.
+    /// move; after `/`, keys type the search and the arrows move, and Ctrl-c
+    /// or Esc ends it. Letters with Ctrl do nothing, except Ctrl-n/p and, in
+    /// the search, Ctrl-u/w; in the grid, nor do letters with Alt.
     fn on_react_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.react_menu.as_mut() else {
             return;
@@ -7038,6 +7570,8 @@ impl App {
                     menu.edit_query(|q| q.push(c));
                 }
             }
+            // `X` takes your reactions back.
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('h') => menu.move_by(-1),
             KeyCode::Char('l') => menu.move_by(1),
             KeyCode::Char('k') => menu.move_by(-row),
@@ -7140,7 +7674,7 @@ impl App {
 
     /// Enter in the button popup: does what the button under the cursor
     /// does, and closes the popup. One greyed out, which tuigram can't press,
-    /// says why, and the popup stays.
+    /// or whose words can't be sent here says why, and the popup stays.
     fn press_button(&mut self) {
         let Some(menu) = &self.button_menu else {
             return;
@@ -7153,6 +7687,9 @@ impl App {
             return;
         }
         let (chat_id, message_id) = (menu.chat_id, menu.message_id);
+        if matches!(button.press, Press::Send(_)) && self.refused(chat_id, &[What::Text]) {
+            return;
+        }
         self.button_menu = None;
         let Some(here) = self.pane_showing(chat_id) else {
             return;
@@ -7212,13 +7749,10 @@ impl App {
             }
             Press::Copy(text) => self.copy_target(Target::Text(text)),
             Press::Send(text) => {
-                if self.refused(chat_id, &[What::Text]) {
-                    return;
-                }
                 // In a group it answers the bot's message, as Telegram's
                 // apps do, so the bot knows whose buttons they were.
                 let private = self.chats.get(chat_id).is_some_and(|c| c.is_private);
-                let reply_to = (!private).then_some(message_id);
+                let reply_to = (!private).then(|| Reply::to(message_id));
                 let topic = self.pane(here).and_then(|o| o.destination().1);
                 self.tg.send_plain(chat_id, topic, text, reply_to);
                 self.jump_to_newest(here);
@@ -7475,8 +8009,14 @@ impl App {
     }
 
     /// Enter in the picker: forwards there, or opens it, looking it up
-    /// first if it's a username, a link or a contact with no chat yet.
+    /// first if it's a username, a link or a contact with no chat yet. Where
+    /// nothing can be forwarded it says why, and the picker stays.
     fn pick_chat(&mut self) {
+        // It stays up, to pick another.
+        if let Some(why) = self.forward_refused() {
+            self.status = Some(why);
+            return;
+        }
         let Some(picker) = self.picker.as_ref() else {
             return;
         };
@@ -7492,10 +8032,7 @@ impl App {
                     from, message_ids, ..
                 },
                 Choice::Chat(to),
-            ) => match self.cant_send(to, What::ANY) {
-                Some(why) => self.status = Some(why),
-                None => self.tg.forward(to, from, message_ids),
-            },
+            ) => self.tg.forward(to, from, message_ids),
             (Purpose::Forward { .. }, _) => {}
             (Purpose::Open, Choice::Chat(id)) => self.open_chat(id),
             (Purpose::Open, Choice::User(user_id)) => {
@@ -7745,7 +8282,7 @@ impl App {
         let Some(open) = here.filter(|o| o.chat_id == chat_id) else {
             return;
         };
-        let reply_to = open.reply.take().map(|r| r.id);
+        let reply_to = open.reply.take().map(|r| r.reply());
         let (chat_id, topic) = open.destination();
         self.tg.send_sticker(chat_id, topic, &sticker, reply_to);
         self.stickers = None;
@@ -8437,10 +8974,7 @@ impl App {
         };
         // Ctrl-o, out of habit for going back, isn't `o`, which hands the
         // photo to another app.
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -8745,10 +9279,7 @@ impl App {
         let Some(view) = self.video_view.as_mut() else {
             return;
         };
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -9050,8 +9581,10 @@ impl App {
             || self.button_menu.is_some()
             || self.pin_menu.is_some()
             || self.pinned_menu.is_some()
+            || self.scheduled_menu.is_some()
             || self.media_menu.is_some()
             || self.timer_menu.is_some()
+            || self.mute_menu.is_some()
             || self.key_view.is_some()
             || self.photo_view.is_some()
             || self.video_view.is_some()
@@ -9099,6 +9632,22 @@ impl App {
                     .as_ref()
                     .is_some_and(|c| c.shown.elapsed() >= CONFIRM_GRACE && !c.cut) =>
             {
+                self.check_scheduled_confirm();
+                // It stays up until it can go or `n` drops it: a recording
+                // can't be made again.
+                if let Some(why) = self.confirm_refused() {
+                    self.status = Some(why);
+                    return;
+                }
+                // The list on its way may have more that would go out with it.
+                let sends = |c: &Confirm| matches!(c.action, Confirmed::SendScheduled { .. });
+                if self.confirm.as_ref().is_some_and(sends)
+                    && self.scheduled_menu.as_ref().is_some_and(|m| m.waiting)
+                {
+                    self.status =
+                        Some(lang::t("The list is loading again: press y in a moment").into());
+                    return;
+                }
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
                         Confirmed::OpenFile(path) => {
@@ -9168,6 +9717,14 @@ impl App {
                             let since = SystemTime::now();
                             self.opening_web_app = Some(since);
                             self.tg.open_web_app(chat_id, topic, bot, url, since);
+                        }
+                        Confirmed::CancelScheduled { chat_id, row } => {
+                            self.tg.delete_message(chat_id, row.id, true)
+                        }
+                        Confirmed::SendScheduled { chat_id, row, .. } => {
+                            self.tg.send_scheduled_now(chat_id, row.id);
+                            self.sending_scheduled.push((chat_id, row));
+                            self.status = Some(lang::t("Sending…").into());
                         }
                     }
                 }
@@ -9435,7 +9992,7 @@ impl App {
                     if let Some(kept) = kept {
                         self.tg.close_chat(kept);
                     }
-                    self.tg.open_chat(group);
+                    self.open_in_tdlib(group);
                 }
                 self.load(Pane::Comments, Page::Latest);
             }
@@ -9463,10 +10020,10 @@ impl App {
             open.as_files = unsent.as_files && !open.attachments.is_empty();
             // Answering it again only if it's still there, and nothing else was picked.
             if open.reply.is_none()
-                && let Some(id) = unsent.reply_to
-                && let Some(msg) = open.messages.get(&id)
+                && let Some(reply) = unsent.reply_to
+                && let Some(msg) = open.messages.get(&reply.id)
             {
-                open.reply = Some(Replied::new(id, msg));
+                open.reply = Some(Replied::quoting(reply.id, msg, reply.quote));
             }
         });
         let given = given.is_some();
@@ -9492,7 +10049,9 @@ impl App {
         let photo = self.photo_view.as_mut();
         let video = self.video_view.as_mut();
         let inline = self.inline_video.as_mut();
+        let scheduled = self.confirm.as_mut().and_then(|c| c.action.scheduled());
         let open = [
+            scheduled.map(|(chat, row)| (chat, &mut row.id)),
             select.map(|s| (s.chat_id, &mut s.message_id)),
             photo.map(|p| (p.chat_id, &mut p.message_id)),
             video.map(|v| (v.chat_id, &mut v.message_id)),
@@ -9503,11 +10062,14 @@ impl App {
                 *message = id;
             }
         }
+        if let Some(menu) = self.scheduled_menu.as_mut() {
+            menu.renumber(chat_id, old_id, id);
+        }
     }
 
     /// `v`: the text of the message under the cursor in a popup, to select
-    /// part of it with vim's motions and copy that. In an album, the photo
-    /// sent with the caption, as for `e`.
+    /// part of it with vim's motions and copy that, or reply quoting it. In
+    /// an album, the photo sent with the caption, as for `e`.
     fn open_text_select(&mut self) {
         let Some(open) = self.focused_mut() else {
             return;
@@ -9530,7 +10092,8 @@ impl App {
     }
 
     /// The `v` popup: vim's motions move the cursor, `v` starts or drops a
-    /// selection, and `y` copies it and closes the popup.
+    /// selection, `y` copies it and closes the popup, and `r` replies
+    /// quoting it.
     fn on_select_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(select) = self.text_select.as_mut() else {
             return;
@@ -9540,7 +10103,7 @@ impl App {
             return;
         }
         match key.code {
-            _ if ctrl => {}
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('v') => select.toggle(),
             KeyCode::Esc if select.selecting() => select.cancel(),
             KeyCode::Esc | KeyCode::Char('q') => self.text_select = None,
@@ -9553,6 +10116,7 @@ impl App {
                     self.status = Some(lang::t("Nothing selected: v starts a selection").into())
                 }
             },
+            KeyCode::Char('r') => self.reply_quoting_selection(),
             _ => {}
         }
     }
@@ -9669,7 +10233,7 @@ impl App {
             }
             Some(open) => {
                 let chat_id = open.chat_id;
-                !self.refused(chat_id, &[What::File, What::Photo])
+                !self.refused(chat_id, What::ATTACHED)
             }
         }
     }
@@ -9682,6 +10246,8 @@ impl App {
         if !self.can_attach() {
             return 0;
         }
+        // Where only photos go, nothing else can be made one.
+        let no_files = (self.focused()).and_then(|o| self.cant_send(o.chat_id, &[What::File]));
         let (writing, here) = (self.writing(), self.focused_pane());
         let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return 0;
@@ -9689,6 +10255,9 @@ impl App {
         let mut added = 0;
         for path in paths {
             match self.clipboard.attachment(&path) {
+                Ok(file) if no_files.is_some() && file.sent_as(false) == attach::Kind::File => {
+                    self.status = no_files.clone();
+                }
                 Ok(attachment) => {
                     open.attachments.push(attachment);
                     added += 1;
@@ -9706,12 +10275,32 @@ impl App {
 
     /// A paste into the chat (Cmd-V, or files dropped on the window). Paths
     /// to files are attached, which Ctrl-z undoes; other text is typed in
-    /// Insert mode. While editing, it's all text.
+    /// Insert mode. While editing, it's all text, as paths are while you
+    /// write where one of them can't go, not even a photo as a file, which
+    /// the status bar says.
     fn on_paste(&mut self, text: String) {
         let editing = self.focused().is_some_and(|o| o.editing.is_some());
         if !editing && let Some(paths) = attach::pasted_paths(&text) {
-            self.attach(paths, Some(text));
-            return;
+            let writing = self.focused().filter(|_| self.focus.is_insert());
+            let why = writing.and_then(|open| {
+                // Where files go, so does a photo, with Ctrl-t.
+                let no_files = self.cant_send(open.chat_id, &[What::File])?;
+                let neither = self.cant_send(open.chat_id, What::ATTACHED);
+                neither.or_else(|| {
+                    let mut files =
+                        (paths.iter()).filter_map(|path| self.clipboard.attachment(path).ok());
+                    files
+                        .any(|file| file.sent_as(false) == attach::Kind::File)
+                        .then_some(no_files)
+                })
+            });
+            if why.is_none() {
+                self.attach(paths, Some(text));
+                return;
+            }
+            self.status = why;
+            // Nor is a path sent to Telegram as a sticker search.
+            self.stickers = None;
         }
         // In a secret chat, a paste meant for the message isn't sent to
         // Telegram's servers as a sticker search: it goes in the message.
@@ -9747,7 +10336,7 @@ impl App {
             return;
         };
         let (chat_id, editing) = (open.chat_id, open.editing.is_some());
-        if !editing && self.refused(chat_id, What::ANY) {
+        if !editing && self.refused(chat_id, What::WRITTEN) {
             return;
         }
         // Over SSH the system clipboard is the other computer's. The
@@ -9804,6 +10393,12 @@ impl App {
                 self.attach(vec![path], None);
             }
             Ok(Paste::Text(text)) => {
+                // You may have been muted while it was read.
+                let open = self.focused().filter(|o| o.editing.is_none());
+                let chat_id = open.map(|o| o.chat_id);
+                if chat_id.is_some_and(|id| self.refused(id, What::WRITTEN)) {
+                    return;
+                }
                 self.focus = self.writing();
                 self.on_paste(text);
             }
@@ -10338,15 +10933,72 @@ impl App {
         self.tg.pin_chat(self.chats.shown(), chat_id, !pinned);
     }
 
-    /// `m` in the list: mutes the selected chat for good, or unmutes it, on
-    /// Telegram.
+    /// Before each frame: the list as it is now, the cursor on a chat in it.
+    fn follow_the_list(&mut self) {
+        self.chats.refresh();
+        if self
+            .selected
+            .is_none_or(|id| !self.chats.ids().contains(&id))
+        {
+            self.selected = self.chats.ids().first().copied();
+        }
+    }
+
+    /// `m` in the list: unmutes the selected chat, or asks how long to
+    /// mute it for, on Telegram.
     fn toggle_mute(&mut self) {
         let Some(chat_id) = self.selected else {
             return;
         };
-        let mute = !self.chats.muted(chat_id);
-        if let Some(settings) = self.chats.with_mute(chat_id, mute) {
-            self.tg.set_notifications(chat_id, settings);
+        // TDLib refuses it.
+        if self.chats.is_saved(chat_id) {
+            self.status = Some(lang::t("Notifications of Saved Messages can't be changed").into());
+        } else if self.chats.muted(chat_id) {
+            self.mute(chat_id, 0);
+        } else {
+            self.mute_menu = Some(MuteMenu::new(chat_id));
+        }
+    }
+
+    /// Mutes a chat for `mute_for` seconds; 0 unmutes it. TDLib then sends
+    /// `updateChatNotificationSettings`, and again once the mute runs out.
+    fn mute(&mut self, chat_id: i64, mute_for: i32) {
+        let Some(settings) = self.chats.with_mute(chat_id, mute_for) else {
+            return;
+        };
+        self.tg.set_notifications(chat_id, settings.clone());
+        // Kept at once, so `m` again before TDLib answers undoes this one.
+        self.chats.set_notifications(chat_id, settings);
+        if mute_for > 0 && mute_for != crate::chats::MUTE_FOREVER {
+            let now = chrono::Local::now();
+            let when = schedule::describe(now.timestamp() as i32 + mute_for, &now);
+            let chat = one_line(self.chats.title(chat_id).unwrap_or_default());
+            let words = lang::f(
+                "Muted until {when}: {chat}",
+                &[("when", &when), ("chat", &chat)],
+            );
+            self.status = Some(words);
+        }
+    }
+
+    /// The `m` popup takes all keys while it's up.
+    fn on_mute_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.mute_menu.as_mut() else {
+            return;
+        };
+        let last = MUTE_FOR.len() - 1;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.selected = (menu.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Char('g') => menu.selected = 0,
+            KeyCode::Char('G') => menu.selected = last,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let (chat_id, mute_for) = menu.choice();
+                self.mute_menu = None;
+                self.mute(chat_id, mute_for);
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'h') => self.mute_menu = None,
+            _ => {}
         }
     }
 
@@ -10454,7 +11106,12 @@ impl App {
         let next = match step {
             PollStep::Question => draft.set_question(query),
             PollStep::Answer => draft.add_answer(query),
-            PollStep::Flags => match PollFlags::parse(query, channel) {
+            PollStep::Flags => match PollFlags::parse(query, channel).and_then(|flags| {
+                // You may have been muted while you typed it.
+                let open = self.open.as_ref();
+                let why = open.and_then(|o| self.cant_send(o.chat_id, &[What::Poll]));
+                why.map_or(Ok(flags), Err)
+            }) {
                 Ok(flags) => {
                     if let Some(open) = &self.open {
                         self.tg.send_poll(
@@ -10983,6 +11640,17 @@ fn login_screen(step: LoginStep) -> Screen {
     Screen::Login(Box::new(Login::new(step)))
 }
 
+/// Telegram didn't take what `message`, which wasn't sent, quotes.
+fn quote_refused(message: &Message) -> bool {
+    matches!(&message.sending_state,
+        Some(tdlib_rs::enums::MessageSendingState::Failed(f)) if f.need_another_reply_quote)
+}
+
+/// A reply's quote was dropped, as its message was edited.
+fn quote_dropped() -> String {
+    lang::t("The message you're quoting changed: replying without a quote").into()
+}
+
 /// [`App::pane_mut`], borrowing only these fields of the app, so the
 /// others can be used alongside.
 fn pane_of<'a>(
@@ -11508,8 +12176,13 @@ mod tests {
         let menu = app.react_menu.as_ref().expect("still up");
         assert_eq!(menu.query.as_deref(), Some("e"));
         assert_eq!(menu.selected, 0, "not moved");
-        // Out of the search, its keys work as before.
+        // Out of the search too; there its keys work as before without Ctrl.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('X'), ctrl_shift);
+        press(&mut app, KeyCode::Char('X'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.selected, 0, "not moved");
         press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.react_menu.is_none());
     }
@@ -14391,7 +15064,7 @@ mod tests {
     fn a_message_telegram_refuses_goes_back_where_it_was_written() {
         let mut app = test_app("refused");
         let chat = app.open.as_ref().unwrap().chat_id;
-        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "message here")]);
         let refused = |chat_id, topic, text: &str| TgEvent::Refused {
             chat_id,
             topic,
@@ -14445,7 +15118,14 @@ mod tests {
             }),
             why: "CHAT_SEND_MEDIA_FORBIDDEN".into(),
         };
-        app.on_tg(files(Some(1)));
+        let quote = crate::tg::Quote {
+            text: crate::tg::plain("message".into()),
+            position: 0,
+        };
+        app.on_tg(files(Some(Reply {
+            id: 1,
+            quote: Some(quote.clone()),
+        })));
         let comments = &app.comments.as_ref().unwrap().open;
         assert_eq!(in_comments(&app), "the caption");
         let names: Vec<&str> = comments
@@ -14456,15 +15136,15 @@ mod tests {
         assert_eq!(names, ["tuigram-test-refused.txt"]);
         assert!(comments.as_files, "as Ctrl-t had them");
         assert_eq!(
-            comments.reply.as_ref().map(|r| r.id),
-            Some(1),
-            "answering what it did"
+            comments.reply.as_ref().map(|r| (r.id, r.quote.clone())),
+            Some((1, Some(quote))),
+            "answering what it did, quoting what it quoted"
         );
         // A reply to a message no longer there is dropped.
         let comments = &mut app.comments.as_mut().unwrap().open;
         (comments.composer, comments.attachments) = (new_composer(), Vec::new());
         comments.reply = None;
-        app.on_tg(files(Some(77)));
+        app.on_tg(files(Some(Reply::to(77))));
         let comments = &app.comments.as_ref().unwrap().open;
         assert_eq!(in_comments(&app), "the caption");
         assert!(comments.reply.is_none());
@@ -15479,9 +16159,18 @@ mod tests {
         crate::tg::quiet();
         let mut app = test_app("drafts-elsewhere");
         let (here, other) = two_chats(&app);
-        // Written on the phone while the chat is open here.
+        // Written on the phone while the chat is open here, quoting part
+        // of message 7.
+        let quote = crate::tg::Quote {
+            text: crate::tg::plain("the old station".into()),
+            position: 8,
+        };
+        let reply = Reply {
+            id: 7,
+            quote: Some(quote.clone()),
+        };
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(reply.clone())));
         app.open_chat(other);
         assert_eq!(draft_text(&app, here), Some("from my phone"));
         // Opened again, it's in the composer, answering its message once
@@ -15492,10 +16181,37 @@ mod tests {
             "from my phone"
         );
         let open = app.open.as_ref().unwrap();
-        assert_eq!((open.draft_reply, open.reply.is_none()), (Some(7), true));
+        assert_eq!(
+            (open.draft_reply.clone(), open.reply.is_none()),
+            (Some(reply.clone()), true)
+        );
         // Left before the answer came, it still answers it.
         app.open_chat(other);
-        assert_eq!(app.chats.draft(here).and_then(|d| d.reply_to), Some(7));
+        assert_eq!(
+            app.chats.draft(here).and_then(|d| d.reply_to.clone()),
+            Some(reply)
+        );
+        // Once it comes, the bar shows the part quoted.
+        app.open_chat(here);
+        let answered = tdlib_text(here, 7, "meet at the old station at five");
+        app.on_draft_reply((here, None), 7, Some(answered));
+        let shown = app.open.as_ref().unwrap().reply.as_ref().expect("shown");
+        assert_eq!(shown.quote, Some(quote));
+        assert_eq!(shown.line(), "the old station");
+        assert_eq!(app.status, None);
+
+        // Edited while the chat was closed: the words are no longer there.
+        app.open_chat(other);
+        app.open_chat(here);
+        let edited = tdlib_text(here, 7, "meet at the new station at five");
+        app.on_draft_reply((here, None), 7, Some(edited));
+        let open = app.open.as_ref().unwrap();
+        let shown = open.reply.as_ref().expect("still a reply");
+        assert_eq!((shown.id, shown.quote.as_ref()), (7, None));
+        assert!(shown.unquoted, "the bar says so");
+        assert_eq!(open.written(), open.draft, "nobody touched the draft");
+        let status = app.status.take().expect("says so");
+        assert!(status.contains("without a quote"), "{status}");
     }
 
     #[test]
@@ -15505,14 +16221,14 @@ mod tests {
         let none = KeyModifiers::NONE;
         let (here, other) = two_chats(&app);
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(Reply::to(7))));
         app.open_chat(other);
         app.open_chat(here);
         app.focus = Focus::Messages;
         // `r` on another message while message 7 is still being fetched,
         // then that reply cancelled: nothing shows over the composer.
         let open = app.open.as_mut().unwrap();
-        assert_eq!(open.draft_reply, Some(7));
+        assert_eq!(open.draft_reply, Some(Reply::to(7)));
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         let another = 2;
         open.selected = Some(another);
@@ -15529,17 +16245,17 @@ mod tests {
         // next message won't once it comes.
         app.open_chat(other);
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(Reply::to(7))));
         app.open_chat(here);
         let open = app.open.as_mut().unwrap();
-        assert_eq!(open.draft_reply, Some(7));
+        assert_eq!(open.draft_reply, Some(Reply::to(7)));
         assert_eq!(open.take_reply(), None);
         assert_eq!(open.draft_reply, None);
         // A reply that's shown is sent.
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         open.selected = Some(2);
         press(&mut app, KeyCode::Char('r'), none);
-        assert_eq!(app.open.as_mut().unwrap().take_reply(), Some(2));
+        assert_eq!(app.open.as_mut().unwrap().take_reply(), Some(Reply::to(2)));
     }
 
     #[test]
@@ -18155,7 +18871,10 @@ mod tests {
         let chat = app.chats.add_local(chat_id, "Catch up", None);
         chat.unread = 5;
         chat.last_message = 42;
+        let (_, mut newest) = app.open.as_mut().unwrap().messages.pop_first().unwrap();
+        newest.outgoing = false;
         app.open_chat(chat_id);
+        app.open.as_mut().unwrap().messages.insert(42, newest);
         app.focus = Focus::Chats;
         app.selected = Some(chat_id);
 
@@ -18179,6 +18898,368 @@ mod tests {
         assert!(app.confirm.is_none(), "read");
         // The open chat's view follows it: its timers went on time.
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
+    }
+
+    /// TDLib's word on how a chat notifies: muted for `mute_for` seconds
+    /// more, as TDLib counts them when it sends the update.
+    fn notifies(app: &mut App, chat_id: i64, mute_for: i32) {
+        app.on_update(Update::ChatNotificationSettings(
+            tdlib_rs::types::UpdateChatNotificationSettings {
+                chat_id,
+                notification_settings: tdlib_rs::types::ChatNotificationSettings {
+                    mute_for,
+                    ..Default::default()
+                },
+            },
+        ));
+    }
+
+    /// TDLib moves a chat in the main list; order 0 takes it out.
+    fn move_in_list(app: &mut App, chat_id: i64, order: i64) {
+        let position = tdlib_rs::types::ChatPosition {
+            list: tdlib_rs::enums::ChatList::Main,
+            order,
+            is_pinned: false,
+            source: None,
+        };
+        app.on_update(Update::ChatPosition(tdlib_rs::types::UpdateChatPosition {
+            chat_id,
+            position,
+        }));
+        app.chats.refresh();
+    }
+
+    /// The list's cursor on a new chat called `title`, at the top.
+    fn chat_on_top(app: &mut App, chat_id: i64, title: &str, order: i64) {
+        app.chats.add_local(chat_id, title, None);
+        move_in_list(app, chat_id, order);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+    }
+
+    #[test]
+    fn m_on_a_chat_that_isnt_muted_asks_how_long_naming_the_chat() {
+        let mut app = test_app("mute-asks");
+        let chat_id = 9201;
+        app.chats.add_local(chat_id, "Quiet Corner", None).peer = Some(Peer::User(9201));
+        app.chats.set_badge(Peer::User(9201), Some(Badge::Scam));
+        move_in_list(&mut app, chat_id, 9_000_000);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let menu = app.mute_menu.as_ref().expect("asks how long");
+        // On Forever, what one tap on mute does in Telegram's apps.
+        assert_eq!(menu.choice(), (chat_id, i32::MAX));
+        let rows = screen(&mut app);
+        let verdict = rows
+            .iter()
+            .position(|r| r.contains("Telegram marks it as a SCAM"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[verdict + 1].contains("Quiet Corner"),
+            "the name under its verdict: {rows:#?}"
+        );
+        let choices = ["For 1 hour", "For 8 hours", "For 2 days", "Forever"];
+        let at: Vec<usize> = choices
+            .iter()
+            .map(|c| rows.iter().position(|r| r.contains(c)).unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{rows:#?}");
+        assert!(rows[at[3]].contains("▌Forever"), "the cursor: {rows:#?}");
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(app.status.is_none(), "nothing muted");
+    }
+
+    #[test]
+    fn enter_mutes_the_chat_the_popup_names_for_as_long_as_picked_whatever_the_list_did() {
+        let mut app = test_app("mute-8-hours");
+        let (named, other) = (9211, 9212);
+        chat_on_top(&mut app, other, "Other Room", 9_000_000);
+        chat_on_top(&mut app, named, "Named Room", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+
+        // A message in the other chat puts it on top, and the list's cursor
+        // ends up on it.
+        move_in_list(&mut app, other, 9_000_002);
+        assert_eq!(app.chats.ids().first(), Some(&other));
+        app.selected = Some(other);
+
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.mute_menu.as_ref().unwrap().choice(), (named, 28800));
+        let rows = screen(&mut app);
+        let first = rows.iter().position(|r| r.contains("For 1 hour")).unwrap();
+        assert!(rows[first - 2].contains("Named Room"), "{rows:#?}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.starts_with("Muted until "), "{status}");
+        assert!(status.ends_with(": Named Room"), "{status}");
+        let kept = &app.chats.get(named).unwrap().notifications;
+        assert_eq!(kept.mute_for, 28800);
+        assert!(!app.chats.muted(other));
+    }
+
+    #[test]
+    fn m_on_a_muted_chat_unmutes_it_without_asking() {
+        let mut app = test_app("mute-unmute");
+        let chat_id = 9221;
+        chat_on_top(&mut app, chat_id, "Loud Room", 9_000_000);
+        notifies(&mut app, chat_id, 3600);
+        assert!(app.chats.muted(chat_id));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(!app.chats.muted(chat_id));
+    }
+
+    #[test]
+    fn m_on_saved_messages_says_its_notifications_cant_be_changed() {
+        let mut app = test_app("mute-saved");
+        let chat_id = 9251;
+        chat_on_top(&mut app, chat_id, "Me", 9_000_000);
+        app.chats.set_my_id(chat_id);
+        // Drawn as muted or not: private chats may be, by default.
+        for mute_for in [0, 3600] {
+            notifies(&mut app, chat_id, mute_for);
+            press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(app.mute_menu.is_none());
+            assert_eq!(app.chats.muted(chat_id), mute_for > 0, "left as it was");
+            assert_eq!(
+                app.status.take().as_deref(),
+                Some("Notifications of Saved Messages can't be changed")
+            );
+        }
+    }
+
+    #[test]
+    fn alt_enter_starts_a_new_line_in_the_composer_and_is_no_enter_in_what_esc_closes() {
+        let mut app = test_app("alt-enter");
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Picker);
+
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Prompt);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Prompt);
+
+        app.focus = Focus::Input;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        let written = app.open.as_ref().unwrap().composer.lines().join("\n");
+        assert_eq!(written, "a\nb");
+    }
+
+    #[test]
+    fn alt_with_a_letter_neither_cancels_a_scheduled_message_nor_copies_a_selection() {
+        let mut app = test_app("alt-letters");
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.confirm.is_none());
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.take().is_some());
+        app.scheduled_menu = None;
+
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.text_select = Some(TextSelect::new(chat_id, 1, "some words".into()));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert!(!app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        assert!(app.text_select.is_some(), "not copied");
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_l_or_o_does_nothing_in_the_media_list() {
+        let mut app = test_app("media-ctrl-l");
+        let ask = crate::search::parse("has:link").unwrap();
+        app.media_menu = Some(crate::search::MediaMenu::new("has:link".into(), ask));
+        for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            press(&mut app, KeyCode::Char('l'), with);
+            assert!(app.media_menu.is_some());
+            press(&mut app, KeyCode::Char('O'), with | KeyModifiers::SHIFT);
+            assert_eq!(app.status, None);
+        }
+        press(&mut app, KeyCode::Char('O'), KeyModifiers::SHIFT);
+        assert_eq!(app.status.as_deref(), Some("No file in this message"));
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.media_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_does_nothing_in_a_popup_where_the_letter_acts() {
+        let mut app = test_app("popup-ctrl");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (&id, msg) = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .last_key_value()
+            .unwrap();
+        let pinned = Pinned::new(id, msg);
+        app.open.as_mut().unwrap().pinned = vec![pinned];
+
+        // Each popup, and the key that acts in it without Ctrl.
+        type Opens = fn(&mut App, i64, i64);
+        let popups: [(Layer, char, Opens); 8] = [
+            (Layer::Confirm, 'y', |app, chat_id, _| {
+                let mut confirm = Confirm::new("Leave?", vec![], Confirmed::Leave(chat_id));
+                confirm.shown = Instant::now() - CONFIRM_GRACE;
+                app.confirm = Some(confirm);
+            }),
+            (Layer::Delete, 'l', |app, chat_id, message_id| {
+                app.delete_menu = Some(DeleteMenu {
+                    chat_id,
+                    message_id,
+                    snippet: "hi".into(),
+                    choices: vec![DeleteChoice::Everyone],
+                    selected: 0,
+                });
+            }),
+            (Layer::Vote, 'l', |app, chat_id, message_id| {
+                app.vote_menu = Some(VoteMenu {
+                    chat_id,
+                    message_id,
+                    question: "?".into(),
+                    answers: vec!["a".into()],
+                    ticked: vec![false],
+                    several: false,
+                    can_retract: false,
+                    selected: 0,
+                });
+            }),
+            (Layer::Pin, 'l', |app, _, id| {
+                let mut menu = PinMenu::new(id, "hi".into(), Place::Group, String::new());
+                menu.choices = vec![crate::pins::PinChoice::Quietly];
+                app.pin_menu = Some(menu);
+            }),
+            (Layer::Pinned, 'l', |app, _, _| {
+                app.pinned_menu = PinnedMenu::new(&app.open.as_ref().unwrap().pinned);
+            }),
+            (Layer::Timer, 'l', |app, chat_id, _| {
+                app.timer_menu = Some(TimerMenu::new(chat_id, 0));
+            }),
+            (Layer::Mute, 'l', |app, chat_id, _| {
+                app.mute_menu = Some(MuteMenu::new(chat_id));
+            }),
+            (Layer::Menu, 'h', |app, _, _| {
+                app.menu = Some(PickMenu {
+                    action: MenuAction::Copy,
+                    targets: vec![Target::Text("hi".into())],
+                    selected: 0,
+                });
+            }),
+        ];
+        for (layer, acts, open) in popups {
+            open(&mut app, chat_id, id);
+            assert_eq!(app.layer(), layer);
+            // Esc and a letter that arrive together are read as Alt-letter.
+            for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                for c in ['l', 'h', 'y', 'q'] {
+                    press(&mut app, KeyCode::Char(c), with);
+                    assert_eq!(app.layer(), layer, "{with}-{c}");
+                }
+            }
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.layer(), layer, "Alt-Enter");
+            press(&mut app, KeyCode::Char(acts), KeyModifiers::NONE);
+            assert_ne!(app.layer(), layer, "{acts} alone");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_is_as_wide_as_its_chats_name_where_there_is_room() {
+        let mut app = test_app("mute-long-name");
+        let name = "Acme Engineering Announcements - Backend";
+        chat_on_top(&mut app, 9281, name, 9_000_000);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        let rows = screen_of(&mut app, 160);
+        assert!(rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        let rows = screen_of(&mut app, 60);
+        assert!(!rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("▌Forever")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_mute_popup_shows_its_chat_and_the_choice_under_the_cursor_in_a_short_window() {
+        let mut app = test_app("mute-short");
+        let chat_id = 9271;
+        chat_on_top(&mut app, chat_id, "Fake Bank", 9_000_000);
+        app.chats.add_local(chat_id, "Fake Bank", None).peer = Some(Peer::User(9271));
+        app.chats.set_badge(Peer::User(9271), Some(Badge::Fake));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        for height in 5..=9 {
+            let rows = screen_sized(&mut app, 100, height);
+            let shows = |what: &str| rows.iter().any(|r| r.contains(what));
+            assert!(shows("▌For 2 days") && shows("Fake Bank"), "{rows:#?}");
+            // Its verdict too, as far as there's room.
+            assert_eq!(shows("marks it as FAKE"), height >= 6, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_stays_when_its_chat_leaves_the_list_and_closes_on_logging_out() {
+        let mut app = test_app("mute-gone");
+        let (gone, kept) = (9231, 9232);
+        chat_on_top(&mut app, kept, "Kept", 9_000_000);
+        chat_on_top(&mut app, gone, "Gone", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // Read on the phone, say, in a folder without read chats: Enter must
+        // not reach the list, where it would open another chat.
+        move_in_list(&mut app, gone, 0);
+        app.follow_the_list();
+        assert_ne!(app.selected, Some(gone));
+        let open = app.open.as_ref().map(|o| o.chat_id);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.chats.muted(gone) && !app.chats.muted(kept));
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), open);
+
+        app.selected = Some(kept);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_some());
+        app.forget_session();
+        assert!(app.mute_menu.is_none());
+    }
+
+    #[test]
+    fn a_chat_comes_back_from_muted_in_the_list_once_tdlib_says_its_mute_ran_out() {
+        let mut app = test_app("mute-ran-out");
+        let chat_id = 9241;
+        chat_on_top(&mut app, chat_id, "Back Soon", 9_000_000);
+        app.chats.set_unread(chat_id, 3);
+        let row = |app: &mut App| {
+            let rows = screen(app);
+            rows.into_iter().find(|r| r.contains("Back Soon")).unwrap()
+        };
+        assert!(!row(&mut app).contains('🔕'));
+        notifies(&mut app, chat_id, 3600);
+        assert!(row(&mut app).contains('🔕'));
+        // TDLib's own update when the hour is up.
+        notifies(&mut app, chat_id, 0);
+        assert!(!row(&mut app).contains('🔕'));
     }
 
     /// An app with these chats last in its list, by id and unread count,
@@ -19624,8 +20705,42 @@ mod tests {
         let group = 700;
         app.chats.add_local(group, "Hiking", None).peer = Some(Peer::Supergroup(9));
         app.chats.set_permissions(group, &members);
+        app.chats.set_boosts(9, 0, 0);
         app.open = Some(OpenChat::new(group));
         app.focus = Focus::Messages;
+    }
+
+    /// Your place in [`open_group`]'s group, as TDLib says it.
+    fn group_status(status: ChatMemberStatus) -> Update {
+        Update::Supergroup(tdlib_rs::types::UpdateSupergroup {
+            supergroup: tdlib_rs::types::Supergroup {
+                id: 9,
+                usernames: None,
+                date: 0,
+                status,
+                member_count: 3,
+                boost_level: 0,
+                has_automatic_translation: false,
+                has_linked_chat: false,
+                has_location: false,
+                sign_messages: false,
+                show_message_sender: false,
+                join_to_send_messages: false,
+                join_by_request: false,
+                is_slow_mode_enabled: false,
+                is_channel: false,
+                is_broadcast_group: false,
+                is_forum: false,
+                is_direct_messages_group: false,
+                is_administered_direct_messages_group: false,
+                verification_status: None,
+                has_direct_messages_group: false,
+                has_forum_tabs: false,
+                restriction_info: None,
+                paid_message_star_count: 0,
+                active_story_state: None,
+            },
+        })
     }
 
     fn muted(until: i32) -> ChatMemberStatus {
@@ -19653,7 +20768,11 @@ mod tests {
     #[test]
     fn nothing_starts_a_message_while_a_groups_admins_mute_you() {
         let mut app = test_app("muted");
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
         open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
         let peer = Peer::Supergroup(9);
         app.chats.set_status(peer, &muted(0));
         for key in ['i', 'r', 'a', 'p', 'V'] {
@@ -19663,6 +20782,13 @@ mod tests {
             assert_eq!(app.focus, Focus::Messages, "{key}");
             assert!(app.prompt.is_none() && app.recording.is_none(), "{key}");
         }
+        // `r` in the `v` popup too, which stays for its text to be copied.
+        app.status = None;
+        app.on_key(KeyEvent::from(KeyCode::Char('v')));
+        app.on_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.text_select.take().is_some());
+        assert!(app.open.as_ref().unwrap().reply.is_none());
         // Muted while writing: Enter keeps what's written.
         app.focus = Focus::Input;
         app.open.as_mut().unwrap().composer.insert_str("hello");
@@ -19673,13 +20799,36 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Tab));
         assert!(app.stickers.is_none());
 
-        // Lifted, and over by its date.
-        app.focus = Focus::Messages;
-        for status in [ChatMemberStatus::Member(Default::default()), muted(1)] {
-            app.chats.set_status(peer, &status);
+        // Over once TDLib says so, before its date by this computer's clock
+        // too, or by its date, as TDLib doesn't always say.
+        let member = ChatMemberStatus::Member(Default::default());
+        for over in [member, muted(1)] {
+            app.focus = Focus::Messages;
+            app.on_update(group_status(muted(i32::MAX)));
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus, Focus::Messages);
+            app.on_update(group_status(over));
             app.on_key(KeyEvent::from(KeyCode::Char('i')));
             assert_eq!(app.focus, Focus::Input);
-            app.focus = Focus::Messages;
+        }
+    }
+
+    #[test]
+    fn enter_isnt_hinted_while_writing_where_it_would_be_refused() {
+        let mut app = test_app("muted-enter-hint");
+        app.screen = Screen::Main;
+        open_group(&mut app, all_messages());
+        app.focus = Focus::Input;
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        let member = ChatMemberStatus::Member(Default::default());
+        for panel in [false, true] {
+            app.stickers = panel.then(|| StickerPanel::new(700));
+            for (status, there) in [(member.clone(), true), (muted(0), false)] {
+                app.on_update(group_status(status));
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains("Enter send"), there, "{shown}");
+                assert!(shown.contains("Esc"), "{shown}");
+            }
         }
     }
 
@@ -19715,6 +20864,708 @@ mod tests {
             Some("This group doesn't let its members send text messages")
         );
         assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["hello"]);
+    }
+
+    #[test]
+    fn a_group_you_boosted_enough_lets_you_write_where_its_members_cant() {
+        let mut app = test_app("boosted");
+        open_group(&mut app, Default::default());
+        for (mine, needed, writes) in [(0, 0, false), (1, 2, false), (2, 2, true)] {
+            app.focus = Focus::Messages;
+            app.chats.set_boosts(9, mine, needed);
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus == Focus::Input, writes, "{mine} of {needed}");
+        }
+        // Your own restriction stays.
+        app.focus = Focus::Messages;
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        // Until TDLib says how much you boosted a group, Telegram decides.
+        app.chats.add_local(701, "Climbing", None).peer = Some(Peer::Supergroup(10));
+        app.chats.set_permissions(701, &Default::default());
+        assert_eq!(app.cant_send(701, What::ANY), None);
+        // The answer says so first; one an update overtook changes nothing.
+        let answer = |mine| TgEvent::Boosts {
+            supergroup_id: 10,
+            mine,
+            needed: 2,
+        };
+        app.on_tg(answer(0));
+        assert!(app.cant_send(701, What::ANY).is_some());
+        app.chats.set_boosts(10, 2, 2);
+        app.on_tg(answer(0));
+        assert_eq!(app.cant_send(701, What::ANY), None);
+    }
+
+    fn only_text() -> tdlib_rs::types::ChatPermissions {
+        tdlib_rs::types::ChatPermissions {
+            can_send_basic_messages: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_path_pasted_where_files_cant_go_stays_text() {
+        let mut app = test_app("paste-path-text");
+        open_group(&mut app, only_text());
+        let file = std::env::temp_dir().join("tuigram-test-paste-path-text.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.composer.lines(), [path.as_str()]);
+        assert!(open.attachments.is_empty());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send files")
+        );
+        // Nor where photos go but not files, as this one would.
+        let photos = tdlib_rs::types::ChatPermissions {
+            can_send_photos: true,
+            ..only_text()
+        };
+        open_group(&mut app, photos);
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.composer.lines(), [path.as_str()]);
+        assert!(open.attachments.is_empty());
+        // Nor from `a`, which keeps the path to fix.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste(path.clone()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        assert_eq!(app.prompt.take().unwrap().query(), path);
+        // Not writing, it isn't attached either: it could never go.
+        app.focus = Focus::Messages;
+        app.status = None;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send files")
+        );
+        // A photo is attached where only files go: Ctrl-t sends it as one.
+        let files = tdlib_rs::types::ChatPermissions {
+            can_send_documents: true,
+            ..only_text()
+        };
+        open_group(&mut app, files);
+        app.focus = Focus::Input;
+        let photo = std::env::temp_dir().join("tuigram-test-paste-path-photo.png");
+        image::RgbImage::new(40, 30).save(&photo).unwrap();
+        app.status = Some("This group doesn't let its members send files".into());
+        app.on_terminal_event(Event::Paste(photo.to_string_lossy().into_owned()));
+        assert_eq!(app.status, None, "what an earlier key said is over");
+        assert_eq!(app.open.as_ref().unwrap().attachments.len(), 1);
+        assert!(app.cant_send_written().is_some(), "not as a photo");
+        app.screen = Screen::Main;
+        app.status = None;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Ctrl-t send as files"), "{shown}");
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(app.cant_send_written(), None, "as a file");
+        // Nor is Ctrl-t hinted where it only leads to a refusal.
+        app.status = None;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(!shown.contains("Ctrl-t send as"), "{shown}");
+        let _ = std::fs::remove_file(&photo);
+        // Where files go, it's attached.
+        open_group(&mut app, all_messages());
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path));
+        assert_eq!(app.open.as_ref().unwrap().attachments.len(), 1);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_mute_that_comes_midway_stops_a_poll_a_paste_and_a_scheduled_message() {
+        let mut app = test_app("muted-midway");
+        let none = KeyModifiers::NONE;
+        let peer = Peer::Supergroup(9);
+        open_group(&mut app, all_messages());
+        command(&mut app, "poll");
+        for line in ["Lunch?", "Pizza", "Sushi", ""] {
+            for c in line.chars() {
+                press(&mut app, KeyCode::Char(c), none);
+            }
+            press(&mut app, KeyCode::Enter, none);
+        }
+        app.chats.set_status(peer, &muted(0));
+        press(&mut app, KeyCode::Enter, none);
+        app.screen = Screen::Main;
+        let shown = screen_of(&mut app, 200).join("\n");
+        assert!(shown.contains("POLL   a"), "{shown}");
+        assert_eq!(shown.matches(MUTED).count(), 2, "the box, the bar: {shown}");
+        let bar = screen_of(&mut app, 80).pop().unwrap();
+        assert!(bar.contains("restricted your ability to send"), "{bar}");
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        let kept = app.prompt.as_ref().and_then(|p| p.poll.as_ref()).unwrap();
+        assert_eq!(kept.answers, ["Pizza", "Sushi"], "to send once it's lifted");
+        // Pasting in it, like a key, clears what it said.
+        app.status = Some("A poll needs a question".into());
+        app.on_terminal_event(Event::Paste("Lunch?".into()));
+        assert_eq!(app.status, None);
+
+        app.prompt = None;
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_pasted(Pasted {
+            place,
+            content: Ok(Paste::Text("copied".into())),
+        });
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        assert_eq!(app.focus, Focus::Messages);
+
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.confirm.is_none(), "not asked what can't be done");
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        // Muted between Enter and `y`.
+        (app.chats).set_status(peer, &ChatMemberStatus::Member(Default::default()));
+        press(&mut app, KeyCode::Enter, none);
+        app.chats.set_status(peer, &muted(0));
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), none);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.sending_scheduled.is_empty());
+    }
+
+    #[test]
+    fn i_asks_to_join_a_group_whose_members_cant_write_and_says_so() {
+        let mut app = test_app("join-closed");
+        app.screen = Screen::Main;
+        open_group(&mut app, Default::default());
+        app.chats.set_member(9, false);
+        let refused = "This group doesn't let its members send messages";
+        for (members, title, why) in [
+            (Default::default(), "Join this group?", refused),
+            (all_messages(), "Join to write here?", "Join it to write"),
+        ] {
+            app.chats.set_permissions(700, &members);
+            press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+            assert!(app.confirm.take().is_some_and(|c| {
+                assert!(c.lines[1].starts_with(why), "{:?}", c.lines);
+                c.title == title
+            }));
+        }
+    }
+
+    #[test]
+    fn a_group_left_while_restricted_can_be_joined_again() {
+        assert!(is_in(&muted(0)));
+        let ChatMemberStatus::Restricted(mut left) = muted(0) else {
+            unreachable!()
+        };
+        left.is_member = false;
+        let left = ChatMemberStatus::Restricted(left);
+        assert!(!is_in(&left) && !is_in(&ChatMemberStatus::Left));
+        assert!(is_in(&ChatMemberStatus::Member(Default::default())));
+
+        let mut app = test_app("left-restricted");
+        open_group(&mut app, all_messages());
+        app.on_update(group_status(left));
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        let confirm = app.confirm.as_ref().expect("asks to join");
+        assert_eq!(confirm.lines[1], MUTED);
+    }
+
+    #[test]
+    fn a_recording_waits_for_a_mute_to_end_instead_of_being_lost() {
+        let mut app = test_app("record-muted");
+        open_group(&mut app, all_messages());
+        let peer = Peer::Supergroup(9);
+        app.chats.set_status(peer, &muted(0));
+        let path = std::env::temp_dir().join("tuigram-test-record-muted.ogg");
+        std::fs::write(&path, b"x").unwrap();
+        let action = Confirmed::Voice {
+            chat_id: 700,
+            topic: None,
+            take: Take::at(path.clone()),
+        };
+        let mut confirm = Confirm::new("Send the voice message?", Vec::new(), action);
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        app.confirm = Some(confirm);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.confirm.is_some() && path.exists());
+        app.screen = Screen::Main;
+        // Said once, also beside what hides the status.
+        for pasting in [false, true] {
+            app.pasting = pasting;
+            let bar = screen_of(&mut app, 300).pop().unwrap();
+            assert_eq!(bar.matches(MUTED).count(), 1, "{bar}");
+        }
+        app.pasting = false;
+        app.status = None;
+        let rows = screen_of(&mut app, 300);
+        let shown = rows.join("\n");
+        assert!(!shown.contains("y send"), "{shown}");
+        assert_eq!(shown.matches("Esc cancel").count(), 2, "{shown}");
+        // Or cancelling would look like all there is.
+        assert!(rows.last().unwrap().contains(MUTED), "{shown}");
+        (app.chats).set_status(peer, &ChatMemberStatus::Member(Default::default()));
+        let shown = screen_of(&mut app, 300).join("\n");
+        assert_eq!(shown.matches("y send").count(), 2, "{shown}");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status, None);
+        assert!(app.confirm.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enter_isnt_offered_in_a_popup_whose_message_cant_go() {
+        use crate::buttons::Button;
+        let mut app = test_app("muted-popups");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        // An edit left open doesn't bring them back: Enter saves it only
+        // in the message box.
+        app.open.as_mut().unwrap().messages = messages;
+        app.start_edit(id, "fixed".into());
+        app.focus = Focus::Messages;
+        assert!(app.open.as_ref().unwrap().editing.is_some());
+        let check = |app: &mut App, bar: &str, border: &str| {
+            for (status, there) in [
+                (ChatMemberStatus::Member(Default::default()), true),
+                (muted(0), false),
+            ] {
+                app.chats.set_status(Peer::Supergroup(9), &status);
+                let shown = screen_of(app, 300).join("\n");
+                assert_eq!(shown.contains(bar), there, "{bar}: {shown}");
+                assert_eq!(shown.contains(border), there, "{border}: {shown}");
+                assert!(shown.contains("Esc close"), "{shown}");
+            }
+        };
+        check(&mut app, "Enter send it now", "Enter send now");
+        // Without it, the others keep their words in less room.
+        let narrow = screen_of(&mut app, 36).join("\n");
+        assert!(narrow.contains("d cancel · Esc close"), "{narrow}");
+        app.scheduled_menu = None;
+        let yes = Button {
+            label: "Yes".into(),
+            press: Press::Send("Yes".into()),
+        };
+        app.button_menu = Some(ButtonMenu {
+            chat_id: 700,
+            message_id: 1,
+            snippet: "Lunch?".into(),
+            reply: true,
+            rows: vec![vec![yes]],
+            row: 0,
+            col: 0,
+            shown: Instant::now() - CONFIRM_GRACE,
+        });
+        check(&mut app, "Enter send its words", "Enter send · Esc");
+        // Its last line says why; the message box has the edit.
+        let shown = screen_of(&mut app, 300).join("\n");
+        assert!(!shown.contains("Sends as you"), "{shown}");
+        let why = "The admins of this group have";
+        assert_eq!(shown.matches(why).count(), 1, "{shown}");
+        // Pressed anyway, it says why and the other buttons stay.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.button_menu.is_some());
+    }
+
+    #[test]
+    fn a_die_can_be_pasted_where_only_stickers_and_dice_go() {
+        let mut app = test_app("paste-die");
+        let extras = tdlib_rs::types::ChatPermissions {
+            can_send_other_messages: true,
+            ..Default::default()
+        };
+        open_group(&mut app, extras);
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_pasted(Pasted {
+            place,
+            content: Ok(Paste::Text("🎲".into())),
+        });
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["🎲"]);
+        assert_eq!(app.cant_send_written(), None);
+    }
+
+    #[test]
+    fn a_group_that_takes_only_voice_messages_offers_nothing_to_write() {
+        let mut app = test_app("voice-only");
+        app.screen = Screen::Main;
+        let voice = tdlib_rs::types::ChatPermissions {
+            can_send_voice_notes: true,
+            ..Default::default()
+        };
+        plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, voice);
+        app.open.as_mut().unwrap().messages = messages;
+        let shown = screen_of(&mut app, 500).join("\n");
+        for key in ["i write", "r reply", "p paste"] {
+            assert!(!shown.contains(key), "{key}: {shown}");
+        }
+        assert!(shown.contains("V record"), "{shown}");
+        for key in ['i', 'r', 'p'] {
+            app.status = None;
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            assert_eq!(app.focus, Focus::Messages, "{key}");
+            assert_eq!(
+                app.status.as_deref(),
+                Some("This group doesn't let its members send text messages")
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_hint_of_i_only_on_its_own_topic() {
+        let mut app = test_app("muted-topic-edit");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        app.chats.set_forum(9, true);
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        let mut forum = Forum::new(700);
+        for (topic, name) in [(31, "Trails"), (32, "Gear")] {
+            forum.add_local(topics::Topic::local(topic, name, 0, 0, ""));
+        }
+        app.forum = Some(forum);
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected, open.topic) = (messages, Some(id), Some(31));
+        app.start_edit(id, "fixed".into());
+        app.selected = Some(700);
+        for (cursor, there) in [(31, true), (32, false)] {
+            app.forum.as_mut().unwrap().selected = Some(cursor);
+            for focus in [Focus::Topics, Focus::Chats] {
+                app.focus = focus;
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains("i write"), there, "{focus:?}: {shown}");
+            }
+        }
+        // One opened from a link may not be loaded yet.
+        app.forum.as_mut().unwrap().selected = Some(33);
+        app.open.as_mut().unwrap().topic = Some(33);
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("i write"), "{shown}");
+    }
+
+    #[test]
+    fn i_is_hinted_in_the_lists_only_for_a_chat_you_can_write_in() {
+        let mut app = test_app("muted-lists");
+        app.screen = Screen::Main;
+        let (muted_in, other) = two_chats(&app);
+        app.chats.add_local(muted_in, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        app.open = None;
+        app.focus = Focus::Chats;
+        for (chat, there) in [(muted_in, false), (other, true)] {
+            app.selected = Some(chat);
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("i write"), there, "{shown}");
+            assert!(shown.contains("p pin"), "{shown}");
+        }
+        app.forum = Some(Forum::new(muted_in));
+        app.focus = Focus::Topics;
+        for (status, there) in [
+            (muted(0), false),
+            (ChatMemberStatus::Member(Default::default()), true),
+        ] {
+            app.chats.set_status(Peer::Supergroup(9), &status);
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("i write"), there, "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_text_popup_offers_no_reply_where_you_are_muted() {
+        let mut app = test_app("muted-select");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        for (selecting, reply) in [(false, "r reply"), (true, "r quote")] {
+            if selecting {
+                press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+            }
+            for (status, there) in [
+                (muted(0), false),
+                (ChatMemberStatus::Member(Default::default()), true),
+            ] {
+                app.chats.set_status(Peer::Supergroup(9), &status);
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains(reply), there, "{shown}");
+                assert!(shown.contains("Select text"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_die_is_scheduled_in_a_group_that_takes_stickers_but_no_text() {
+        let mut app = test_app("schedule-die");
+        let extras = tdlib_rs::types::ChatPermissions {
+            can_send_other_messages: true,
+            ..Default::default()
+        };
+        open_group(&mut app, extras);
+        app.open.as_mut().unwrap().composer.insert_str("🎲");
+        command(&mut app, "schedule");
+        assert!(app.prompt.is_some(), "{:?}", app.status);
+        app.prompt = None;
+        app.open.as_mut().unwrap().composer.insert_str(" hi");
+        command(&mut app, "schedule");
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send text messages")
+        );
+    }
+
+    #[test]
+    fn a_video_can_be_forwarded_to_a_group_that_takes_only_videos() {
+        let mut app = test_app("forward-video");
+        let from = app.open.as_ref().unwrap().chat_id;
+        let videos = tdlib_rs::types::ChatPermissions {
+            can_send_videos: true,
+            ..Default::default()
+        };
+        for (members, refused) in [(videos, false), (Default::default(), true)] {
+            open_group(&mut app, members);
+            app.status = None;
+            let mut picker = ChatPicker::new(Purpose::Forward {
+                from,
+                message_ids: vec![1],
+                snippet: "a video".into(),
+            });
+            picker.edit_query(|q| q.push_str("Hiking"), Instant::now());
+            assert!(picker.choices(&app.chats)[0] == Choice::Chat(700));
+            app.picker = Some(picker);
+            app.screen = Screen::Main;
+            let shown = screen_of(&mut app, 300).join("\n");
+            let hints = if refused { 0 } else { 2 };
+            assert_eq!(shown.matches("Enter forward").count(), hints, "{shown}");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.status.is_some(), refused, "{:?}", app.status);
+            assert_eq!(app.picker.is_some(), refused, "up to pick another");
+        }
+        // Its search kept, and pasting in it clears the reason.
+        assert_eq!(app.picker.as_ref().unwrap().query, "Hiking");
+        app.on_terminal_event(Event::Paste("Maya".into()));
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn a_video_not_sent_goes_again_where_videos_go_and_isnt_offered_elsewhere() {
+        let mut app = test_app("resend-video");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let mut messages = app.open.take().unwrap().messages;
+        messages.get_mut(&id).unwrap().state = SendState::Failed { can_retry: true };
+        let videos = tdlib_rs::types::ChatPermissions {
+            can_send_videos: true,
+            ..Default::default()
+        };
+        open_group(&mut app, videos);
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        for refused in [false, true] {
+            if refused {
+                app.chats.set_permissions(700, &Default::default());
+            }
+            app.status = None;
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("Enter send again"), !refused, "{shown}");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.status.is_some(), refused, "{:?}", app.status);
+        }
+    }
+
+    #[test]
+    fn full_info_says_whether_your_boosts_lift_a_groups_limits() {
+        use tdlib_rs::types;
+        let mut app = test_app("boosts-update");
+        open_group(&mut app, Default::default());
+        for (mine, needed, held_back) in [(2, 1, false), (1, 2, true)] {
+            app.on_update(Update::SupergroupFullInfo(
+                types::UpdateSupergroupFullInfo {
+                    supergroup_id: 9,
+                    supergroup_full_info: types::SupergroupFullInfo {
+                        photo: None,
+                        description: String::new(),
+                        member_count: 0,
+                        administrator_count: 0,
+                        restricted_count: 0,
+                        banned_count: 0,
+                        linked_chat_id: 0,
+                        direct_messages_chat_id: 0,
+                        slow_mode_delay: 0,
+                        slow_mode_delay_expires_in: 0.0,
+                        can_enable_paid_messages: false,
+                        can_enable_paid_reaction: false,
+                        can_get_members: false,
+                        has_hidden_members: false,
+                        can_hide_members: false,
+                        can_set_sticker_set: false,
+                        can_set_location: false,
+                        can_get_statistics: false,
+                        can_get_revenue_statistics: false,
+                        can_get_star_revenue_statistics: false,
+                        can_send_gift: false,
+                        can_toggle_aggressive_anti_spam: false,
+                        is_all_history_available: false,
+                        can_have_sponsored_messages: false,
+                        has_aggressive_anti_spam_enabled: false,
+                        has_paid_media_allowed: false,
+                        has_pinned_stories: false,
+                        gift_count: 0,
+                        my_boost_count: mine,
+                        unrestrict_boost_count: needed,
+                        outgoing_paid_message_star_count: 0,
+                        sticker_set_id: 0,
+                        custom_emoji_sticker_set_id: 0,
+                        location: None,
+                        invite_link: None,
+                        bot_commands: Vec::new(),
+                        bot_verification: None,
+                        main_profile_tab: None,
+                        upgraded_from_basic_group_id: 0,
+                        upgraded_from_max_message_id: 0,
+                    },
+                },
+            ));
+            assert_eq!(app.cant_send(700, What::ANY).is_some(), held_back);
+        }
+    }
+
+    #[test]
+    fn only_the_keys_that_send_something_a_group_takes_are_hinted() {
+        let mut app = test_app("partial-hints");
+        open_group(&mut app, only_text());
+        app.screen = Screen::Main;
+        let shown = screen_of(&mut app, 500).join("\n");
+        for (hint, there) in [
+            ("i write", true),
+            ("r reply", true),
+            ("p paste", true),
+            ("a attach", false),
+            ("V record", false),
+        ] {
+            assert_eq!(shown.contains(hint), there, "{hint}: {shown}");
+        }
+        app.focus = Focus::Input;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Write a message…"), "{shown}");
+        assert!(!shown.contains("stickers"), "{shown}");
+        assert!(!shown.contains("paste photo or file"), "{shown}");
+        app.chats.set_permissions(700, &all_messages());
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Tab for stickers"), "{shown}");
+        assert!(shown.contains("Tab stickers"), "{shown}");
+        assert!(shown.contains("paste photo or file"), "{shown}");
+        app.focus = Focus::Messages;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("V record"), "{shown}");
+
+        // With a reply waiting, its first hint goes too.
+        let (id, msg) = {
+            let mut other = test_app("partial-hints-reply");
+            let id = plain_message(&mut other);
+            (id, other.open.unwrap().messages.remove(&id).unwrap())
+        };
+        app.open.as_mut().unwrap().reply = Some(Replied::quoting(id, &msg, None));
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("i write reply"), "{shown}");
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(!shown.contains("i write reply"), "{shown}");
+        assert!(shown.contains("NORMAL   Esc cancel reply"), "{shown}");
+    }
+
+    #[test]
+    fn a_mute_drops_the_hints_of_a_caption_but_not_of_an_edit() {
+        let mut app = test_app("muted-hints");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        let file = std::env::temp_dir().join("tuigram-test-muted-hints.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        assert_eq!(app.attach(vec![file.clone()], None), 1);
+        let peer = Peer::Supergroup(9);
+        let check = |app: &mut App, focus, hints: &[&str], stays: &str| {
+            app.focus = focus;
+            for (status, there) in [
+                (ChatMemberStatus::Member(Default::default()), true),
+                (muted(0), false),
+            ] {
+                app.chats.set_status(peer, &status);
+                let shown = screen_of(app, 500).join("\n");
+                for hint in hints {
+                    assert_eq!(shown.contains(hint), there, "{hint}: {shown}");
+                }
+                assert!(shown.contains(stays), "{stays}: {shown}");
+            }
+        };
+        let caption = ["i add caption", "a attach more", "p paste more"];
+        check(&mut app, Focus::Messages, &caption, "Esc remove files");
+        let writing = ["Enter send", "Ctrl-v paste more"];
+        check(&mut app, Focus::Input, &writing, "Esc Esc remove files");
+        app.open.as_mut().unwrap().attachments.clear();
+        app.start_edit(id, "fixed".into());
+        check(&mut app, Focus::Messages, &[], "i edit");
+        check(&mut app, Focus::Input, &[], "Enter save");
+        let search = MessageSearch::new("hi".into(), Default::default());
+        app.open.as_mut().unwrap().search = Some(search);
+        check(&mut app, Focus::Messages, &["r reply"], "i write");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_recording_shows_in_the_box_of_a_group_that_takes_no_text() {
+        let mut app = test_app("record-no-text");
+        let voice = tdlib_rs::types::ChatPermissions {
+            can_send_voice_notes: true,
+            ..Default::default()
+        };
+        open_group(&mut app, voice);
+        app.screen = Screen::Main;
+        let refused = "doesn't let its members send text messages";
+        assert!(screen_of(&mut app, 200).join("\n").contains(refused));
+        app.recording = Some(Recording {
+            recorder: Recorder::idle(),
+            chat_id: 700,
+            topic: None,
+        });
+        let shown = screen_of(&mut app, 200).join("\n");
+        assert!(!shown.contains(refused), "{shown}");
+        // Once in the box, once in the status bar.
+        assert_eq!(shown.matches("● Recording").count(), 2, "{shown}");
+    }
+
+    #[test]
+    fn an_ended_secret_chats_box_says_so_and_hints_no_writing() {
+        use crate::secret::SecretState;
+        let mut app = test_app("secret-box");
+        app.screen = Screen::Main;
+        for (state, ended) in [(SecretState::Ready, false), (SecretState::Closed, true)] {
+            let secret = chat_with_chardy(&mut app, Some(state));
+            app.open = Some(OpenChat::new(secret));
+            app.focus = Focus::Messages;
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("This secret chat has ended"), ended);
+            assert_eq!(shown.contains("Press i to write"), !ended, "{shown}");
+            assert_eq!(shown.contains("a attach"), !ended, "{shown}");
+        }
     }
 
     #[test]
@@ -19835,6 +21686,1045 @@ mod tests {
         );
     }
 
+    /// Message `id` of chat `chat_id`, yours, scheduled for `at`, or for
+    /// when the person comes online with `None`.
+    fn scheduled_message(chat_id: i64, id: i64, text: &str, at: Option<i32>) -> Message {
+        use tdlib_rs::{enums, types};
+        let mut message = tdlib_text(chat_id, id, text);
+        message.is_outgoing = true;
+        message.scheduling_state = Some(match at {
+            Some(send_date) => {
+                enums::MessageSchedulingState::SendAtDate(types::MessageSchedulingStateSendAtDate {
+                    send_date,
+                    repeat_period: 0,
+                })
+            }
+            None => enums::MessageSchedulingState::SendWhenOnline,
+        });
+        message
+    }
+
+    /// TDLib answering the latest question of the `:scheduled` popup up
+    /// with `messages` (id, text, when) of its chat.
+    fn answer_scheduled(app: &mut App, messages: &[(i64, &str, Option<i32>)]) {
+        let menu = app.scheduled_menu.as_ref().expect("the popup");
+        let (chat_id, request) = (menu.chat_id, menu.request);
+        let messages = (messages.iter())
+            .map(|&(id, text, at)| scheduled_message(chat_id, id, text, at))
+            .collect();
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(messages),
+        });
+    }
+
+    /// An hour from now and three days from now, in unix time.
+    fn soon_and_later() -> (i32, i32) {
+        let now = chrono::Local::now().timestamp() as i32;
+        (now + 3600, now + 3 * 86_400)
+    }
+
+    #[test]
+    fn scheduled_lists_the_messages_waiting_soonest_first_with_when_each_goes() {
+        let mut app = test_app("scheduled-list");
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        assert!(
+            screen(&mut app).iter().any(|r| r.contains("Loading…")),
+            "until TDLib answers"
+        );
+        // The status bar hints only keys that do something now.
+        let hints = |app: &mut App| screen_of(app, 160).last().unwrap().clone();
+        assert!(hints(&mut app).contains("Esc close"));
+        assert!(!hints(&mut app).contains("send it now"), "nothing to send");
+        answer_scheduled(
+            &mut app,
+            &[
+                (30, "in three days", Some(later)),
+                (10, "once they're on", None),
+                (20, "in an hour", Some(soon)),
+            ],
+        );
+        let rows = screen(&mut app);
+        let row = |text: &str| {
+            (rows.iter().position(|r| r.contains(text)))
+                .unwrap_or_else(|| panic!("{text} in {rows:#?}"))
+        };
+        assert!(rows.iter().any(|r| r.contains("Scheduled messages (3)")));
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let title = format!("{} · Scheduled", app.chats.title(chat_id).unwrap());
+        assert!(
+            rows.iter().any(|r| r.contains(&title)),
+            "{title}: {rows:#?}"
+        );
+        assert!(row("in an hour") < row("in three days"));
+        assert!(
+            row("in three days") < row("once they're on"),
+            "as Telegram lists them"
+        );
+        let at = |t| schedule::describe(t, &chrono::Local::now());
+        assert!(rows[row("in an hour")].contains(&at(soon)));
+        assert!(rows[row("in three days")].contains(&at(later)));
+        assert!(rows[row("once they're on")].contains("when online"));
+        assert!(rows[row("in an hour")].contains('▌'), "the cursor's first");
+        assert!(hints(&mut app).contains("d cancel it"));
+
+        // Every one went out.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(app.open.as_ref().unwrap().chat_id, 40, "new", None),
+        }));
+        answer_scheduled(&mut app, &[]);
+        let rows = screen(&mut app);
+        assert!(
+            (rows.iter()).any(|r| r.contains("No messages are waiting to be sent here")),
+            "{rows:#?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("in an hour")));
+        assert!(!hints(&mut app).contains("d cancel it"));
+    }
+
+    #[test]
+    fn a_scheduled_list_answering_another_question_is_dropped() {
+        let mut app = test_app("scheduled-stale");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        command(&mut app, "scheduled");
+        let first = app.scheduled_menu.as_ref().unwrap().request;
+        // A message is scheduled elsewhere meanwhile: asked again.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(chat_id, 40, "new", None),
+        }));
+        let second = app.scheduled_menu.as_ref().unwrap().request;
+        assert_ne!(first, second);
+        let answer = |app: &mut App, chat_id: i64, request: u32| {
+            let message = scheduled_message(chat_id, 40, "new", None);
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Ok(vec![message]),
+            });
+            (app.scheduled_menu.as_ref()).is_some_and(|m| m.rows.is_some())
+        };
+        assert!(!answer(&mut app, chat_id, first), "an older question's");
+        assert!(!answer(&mut app, chat_id + 1, second), "another chat's");
+        assert!(answer(&mut app, chat_id, second));
+
+        // Closed and opened again: the first popup's answer is stale.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.scheduled_menu.is_none());
+        command(&mut app, "scheduled");
+        assert!(!answer(&mut app, chat_id, second));
+
+        // A refusal says why only while it's awaited.
+        let refuse = |app: &mut App, request: u32| {
+            app.status = None;
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Err("FLOOD_WAIT_3".into()),
+            });
+        };
+        refuse(&mut app, second);
+        assert_eq!(app.status, None, "an older question's");
+        assert!(app.scheduled_menu.is_some());
+        let latest = app.scheduled_menu.as_ref().unwrap().request;
+        refuse(&mut app, latest);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Couldn't list the scheduled messages: FLOOD_WAIT_3")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        // With a list up, that stays, and its rows wait for a newer one.
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+        app.ask_scheduled();
+        let latest = app.scheduled_menu.as_ref().unwrap().request;
+        refuse(&mut app, latest);
+        assert!(app.status.as_deref().unwrap().ends_with("FLOOD_WAIT_3"));
+        assert!(app.confirm.is_none(), "it may not hold any more");
+        assert!(screen(&mut app).iter().any(|r| r.contains("first")));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        let menu = app.scheduled_menu.as_ref().unwrap();
+        assert!(menu.waiting && menu.request > latest, "asked for again");
+        let loading = Some("The list is loading again: try in a moment");
+        assert_eq!(app.status.as_deref(), loading);
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        assert_eq!(app.status, None, "it's in");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+
+        // Leaving the chat closes it.
+        app.confirm = None;
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        app.close_message_popups();
+        assert!(app.scheduled_menu.is_none());
+    }
+
+    #[test]
+    fn d_asks_before_cancelling_the_scheduled_message_under_the_cursor() {
+        let mut app = test_app("scheduled-cancel");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        // One scheduled sooner comes in above it: the cursor stays on it.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(chat_id, 5, "sooner", Some(soon - 60)),
+        }));
+        answer_scheduled(
+            &mut app,
+            &[
+                (5, "sooner", Some(soon - 60)),
+                (10, "first", Some(soon)),
+                (20, "second", Some(later)),
+            ],
+        );
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        let confirm = app.confirm.as_mut().expect("asks first");
+        assert!(matches!(
+            confirm.action,
+            Confirmed::CancelScheduled { chat_id: c, ref row } if (c, row.id) == (chat_id, 20)
+        ));
+        assert_eq!(confirm.lines[0], "second", "names it");
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, None, "still waiting, so not refused");
+        assert!(app.scheduled_menu.is_some(), "the list stays up");
+
+        // Sent before `y`: there's nothing left to cancel, or to ask about.
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        app.on_update(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![20],
+                is_permanent: true,
+                from_cache: false,
+            },
+        ));
+        answer_scheduled(
+            &mut app,
+            &[(5, "sooner", Some(soon - 60)), (10, "first", Some(soon))],
+        );
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("That scheduled message was sent, cancelled or changed meanwhile")
+        );
+    }
+
+    #[test]
+    fn enter_asks_before_sending_the_scheduled_message_under_the_cursor_now() {
+        let mut app = test_app("scheduled-send");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let confirm = app.confirm.as_mut().expect("asks first");
+        assert!(matches!(
+            confirm.action,
+            Confirmed::SendScheduled { chat_id: c, ref row, .. } if (c, row.id) == (chat_id, 20)
+        ));
+        assert_eq!(confirm.lines[0], "second");
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Sending…"),
+            "still waiting, so sent"
+        );
+        // `n` sends nothing.
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.confirm.as_ref().unwrap().action,
+            Confirmed::SendScheduled { ref row, .. } if row.id == 10
+        ));
+        // Past its grace, or `y` would do nothing here either.
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert!(app.scheduled_menu.is_some());
+        let sending: Vec<i64> = app.sending_scheduled.iter().map(|(_, s)| s.id).collect();
+        assert_eq!(sending, [20], "only the one `y` answered");
+    }
+
+    #[test]
+    fn the_scheduled_list_is_asked_again_when_telegram_changes_one_of_its_messages() {
+        use tdlib_rs::types;
+        let mut app = test_app("scheduled-updates");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        let asked = |app: &mut App, update: Update| {
+            let before = app.scheduled_menu.as_ref().unwrap().request;
+            app.on_update(update);
+            app.scheduled_menu.as_ref().unwrap().request != before
+        };
+        let deleted = |chat_id, id| {
+            Update::DeleteMessages(types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![id],
+                is_permanent: true,
+                from_cache: false,
+            })
+        };
+        let edited = |id| {
+            Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: id,
+                new_content: tdlib_text(chat_id, id, "edited").content,
+            })
+        };
+        let new = |chat_id| {
+            Update::NewMessage(types::UpdateNewMessage {
+                message: scheduled_message(chat_id, 30, "new", Some(later)),
+            })
+        };
+        assert!(!asked(&mut app, deleted(chat_id, 99)), "not one of them");
+        assert!(!asked(&mut app, deleted(chat_id + 1, 10)), "another chat's");
+        assert!(!asked(&mut app, new(chat_id + 1)));
+        assert!(!asked(&mut app, edited(99)));
+        assert!(asked(&mut app, edited(10)));
+        assert!(asked(&mut app, new(chat_id)));
+        // Sent: it's no longer listed, and the cursor is on the next one.
+        assert!(asked(&mut app, deleted(chat_id, 10)));
+        answer_scheduled(&mut app, &[(20, "second", Some(later))]);
+        let menu = app.scheduled_menu.as_ref().unwrap();
+        assert_eq!(menu.current().map(|s| s.id), Some(20));
+        assert_eq!(menu.rows.as_ref().unwrap().len(), 1);
+    }
+
+    /// `:scheduled` up with "first" (10) and "second" (20), asked with
+    /// `key` about the first, its `y` counting already.
+    fn asked_about_the_first(tag: &str, key: KeyCode) -> (App, i64, i32) {
+        let mut app = test_app(tag);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, key, KeyModifiers::NONE);
+        app.confirm.as_mut().expect("asks first").shown = Instant::now() - CONFIRM_GRACE;
+        (app, chat_id, soon)
+    }
+
+    #[test]
+    fn a_confirm_about_a_scheduled_message_closes_once_that_message_changes() {
+        use tdlib_rs::types;
+        let deleted = |chat_id, is_permanent| {
+            Update::DeleteMessages(types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![10],
+                is_permanent,
+                from_cache: false,
+            })
+        };
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            // Edited on the phone: `y` would send words never shown here.
+            let (mut app, chat_id, _) = asked_about_the_first("scheduled-edited", key);
+            app.on_update(Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 10,
+                new_content: tdlib_text(chat_id, 10, "edited").content,
+            }));
+            assert!(app.confirm.is_none(), "before TDLib lists them again");
+            assert!(app.status.as_deref().unwrap().contains("changed meanwhile"));
+            assert!(app.scheduled_menu.is_some());
+
+            // Sent, or moved to another time, which gives it another id.
+            for is_permanent in [true, false] {
+                let (mut app, chat_id, _) = asked_about_the_first("scheduled-gone", key);
+                app.on_update(deleted(chat_id, is_permanent));
+                assert!(app.confirm.is_none(), "permanent: {is_permanent}");
+            }
+
+            // The list says so first.
+            let (mut app, _, soon) = asked_about_the_first("scheduled-listed", key);
+            answer_scheduled(&mut app, &[(10, "other words", Some(soon))]);
+            assert!(app.confirm.is_none());
+
+            // Another message's news, or the same list again, leaves it up.
+            let (mut app, chat_id, soon) = asked_about_the_first("scheduled-same", key);
+            app.on_update(Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 20,
+                new_content: tdlib_text(chat_id, 20, "edited").content,
+            }));
+            answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+            assert!(app.confirm.is_some());
+
+            // A list that can't be had closes it, saying only why.
+            let request = app.scheduled_menu.as_ref().unwrap().request;
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Err("FLOOD_WAIT_3".into()),
+            });
+            assert!(app.confirm.is_none());
+            assert!(app.status.as_deref().unwrap().contains("FLOOD_WAIT_3"));
+        }
+    }
+
+    #[test]
+    fn a_confirm_about_a_scheduled_message_does_nothing_once_its_chat_is_left() {
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            let (mut app, ..) = asked_about_the_first("scheduled-left", key);
+            app.close_message_popups();
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert!(app.status.as_deref().unwrap().contains("changed meanwhile"));
+
+            // Logging out takes it along.
+            let (mut app, ..) = asked_about_the_first("scheduled-logout", key);
+            app.forget_session();
+            assert!(app.confirm.is_none() && app.scheduled_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn a_scheduled_message_delivered_at_once_cant_be_cancelled_from_the_list() {
+        // Its time had come by the time it reached Telegram.
+        let delivered = |chat_id| {
+            Update::MessageSendSucceeded(tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: tdlib_text(chat_id, 11, "first"),
+                old_message_id: 10,
+            })
+        };
+        let (mut app, chat_id, _) =
+            asked_about_the_first("scheduled-delivered", KeyCode::Char('d'));
+        app.on_update(delivered(chat_id));
+        assert!(app.confirm.is_none(), "`y` would delete it for everyone");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "nor asked about before the new list");
+
+        // The same with a list from before, still naming its old id.
+        let mut app = test_app("scheduled-delivered-early");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        app.on_update(delivered(chat_id));
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled(&mut app, &[]);
+        assert!(app.scheduled_menu.as_ref().unwrap().current().is_none());
+    }
+
+    #[test]
+    fn a_scheduled_message_keeps_its_words_in_a_narrow_window() {
+        let mut app = test_app("scheduled-narrow");
+        let (_, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "remember the milk", Some(later))]);
+        let when = schedule::describe(later, &chrono::Local::now());
+        let find = |rows: &[String], text: &str| {
+            (rows.iter().position(|r| r.contains(text)))
+                .unwrap_or_else(|| panic!("{text} in {rows:#?}"))
+        };
+        let wide = screen_of(&mut app, 120);
+        assert_eq!(find(&wide, &when), find(&wide, "remember the milk"));
+        // Narrow enough for the shortest date, as "4 Jan 19:00".
+        let narrow = screen_of(&mut app, 46);
+        assert_eq!(find(&narrow, &when) + 1, find(&narrow, "remember the milk"));
+
+        // A long name is cut, not what the popup is.
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, &"Long name ".repeat(12), None);
+        find(&screen_of(&mut app, 120), "… · Scheduled messages (1)");
+        find(&screen_of(&mut app, 50), "Long name Long … · ");
+    }
+
+    #[test]
+    fn a_scheduled_message_being_sent_now_takes_no_keys_until_tdlib_answers() {
+        let (mut app, chat_id, soon) = asked_about_the_first("scheduled-going", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some("Sending…"));
+        // Even in a list asked for since, or with the popup opened again.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        for key in [KeyCode::Char('d'), KeyCode::Enter] {
+            press(&mut app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "it's going out already");
+            assert_eq!(app.status.as_deref(), Some("Sending…"));
+        }
+        // It couldn't go: once the list is in again, it can be tried again.
+        app.on_tg(TgEvent::Error("no".into()));
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id: 10,
+        });
+        assert_eq!(app.status.as_deref(), Some("no"), "says why");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "the list may be from before");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The list is loading again: try in a moment"),
+            "not that it went"
+        );
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn the_rest_of_a_scheduled_album_being_sent_now_takes_no_keys_either() {
+        let mut app = test_app("scheduled-album-going");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        let photo = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        command(&mut app, "scheduled");
+        let other = scheduled_message(chat_id, 12, "other", Some(soon));
+        answer_scheduled_with(&mut app, vec![photo(10), photo(11), other]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        // One more photo of it came since.
+        app.ask_scheduled();
+        let other = scheduled_message(chat_id, 13, "other", Some(soon));
+        let album = vec![photo(10), photo(11), photo(12), other];
+        answer_scheduled_with(&mut app, album);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "it goes with the first");
+        }
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "the other one stays");
+
+        // TDLib answered, but the list doesn't say yet what's left.
+        app.confirm = None;
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id: 10,
+        });
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled_with(&mut app, vec![photo(11), photo(12)]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().expect("asks").shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+
+        // With the popup opened again meanwhile, a list from before is dropped.
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        let before = app.scheduled_menu.as_ref().unwrap().request;
+        let message_id = app.sending_scheduled[0].1.id;
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id,
+        });
+        assert_ne!(app.scheduled_menu.as_ref().unwrap().request, before);
+    }
+
+    #[test]
+    fn sending_is_said_until_the_last_scheduled_message_went_and_forgotten_on_logout() {
+        let (mut app, chat_id, _) = asked_about_the_first("scheduled-both-go", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let sent = |message_id| TgEvent::ScheduledSent {
+            chat_id,
+            message_id,
+        };
+        app.on_tg(sent(10));
+        assert_eq!(app.status.as_deref(), Some("Sending…"), "the second");
+        app.on_tg(sent(20));
+        assert_eq!(app.status, None);
+
+        // Its answer would never come to the next account.
+        let (mut app, ..) = asked_about_the_first("scheduled-all-went", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(!app.sending_scheduled.is_empty());
+        app.forget_session();
+        assert!(app.sending_scheduled.is_empty());
+    }
+
+    #[test]
+    fn y_waits_for_the_scheduled_list_only_to_send() {
+        let (mut app, ..) = asked_about_the_first("scheduled-cancel-now", KeyCode::Char('d'));
+        app.ask_scheduled();
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "cancelling deletes only the one");
+        assert_eq!(app.status, None);
+
+        let (mut app, _, soon) = asked_about_the_first("scheduled-send-wait", KeyCode::Enter);
+        app.ask_scheduled();
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        assert_eq!(app.status, None, "nothing to wait for now");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "the list is in, and the same");
+        assert_eq!(app.status.as_deref(), Some("Sending…"));
+    }
+
+    #[test]
+    fn a_scheduled_message_getting_its_real_id_stays_the_one_asked_about() {
+        let (mut app, chat_id, soon) =
+            asked_about_the_first("scheduled-renumbered", KeyCode::Char('d'));
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: scheduled_message(chat_id, 11, "first", Some(soon)),
+                old_message_id: 10,
+            },
+        ));
+        let row = app.scheduled_menu.as_ref().unwrap().current().unwrap();
+        assert_eq!(row.id, 11, "before TDLib lists them again");
+        answer_scheduled(&mut app, &[(11, "first", Some(soon))]);
+        assert!(app.confirm.is_some(), "the same message");
+        app.status = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status, None, "still waiting, so not refused");
+    }
+
+    /// The state of a message Telegram refused.
+    fn refused_state() -> tdlib_rs::enums::MessageSendingState {
+        use tdlib_rs::types;
+        tdlib_rs::enums::MessageSendingState::Failed(types::MessageSendingStateFailed {
+            error: types::Error {
+                code: 400,
+                message: "no".into(),
+            },
+            can_retry: false,
+            need_another_sender: false,
+            need_another_reply_quote: false,
+            need_drop_reply: false,
+            required_paid_message_star_count: 0,
+            retry_after: 0.0,
+        })
+    }
+
+    #[test]
+    fn a_scheduled_message_telegram_refused_or_hasnt_yet_cant_be_sent_now() {
+        use tdlib_rs::{enums::MessageSendingState, types};
+        let mut app = test_app("scheduled-unsent");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        let mut refused = scheduled_message(chat_id, 10, "refused", Some(soon));
+        refused.sending_state = Some(refused_state());
+        let mut on_its_way = scheduled_message(chat_id, 20, "on its way", Some(later));
+        on_its_way.sending_state = Some(MessageSendingState::Pending(
+            types::MessageSendingStatePending { sending_id: 0 },
+        ));
+        let request = app.scheduled_menu.as_ref().unwrap().request;
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(vec![refused, on_its_way]),
+        });
+        let rows = screen(&mut app);
+        let row = rows.iter().find(|r| r.contains("refused")).unwrap();
+        assert!(row.contains("not sent"), "it goes at no time: {row}");
+        let row = rows.iter().find(|r| r.contains("on its way")).unwrap();
+        assert!(!row.contains("not sent"), "{row}");
+        for _ in 0..2 {
+            app.status = None;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "TDLib would refuse it");
+            assert!(app.status.is_some(), "says why");
+            // Either can still be taken off the list.
+            press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(app.confirm.take().is_some());
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+    }
+
+    /// The `:scheduled` popup up answered with `messages`, as TDLib does.
+    fn answer_scheduled_with(app: &mut App, messages: Vec<Message>) {
+        let menu = app.scheduled_menu.as_ref().expect("the popup");
+        let (chat_id, request) = (menu.chat_id, menu.request);
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(messages),
+        });
+    }
+
+    /// What `key` on the message under the cursor asks, in one line.
+    fn scheduled_asks(app: &mut App, key: KeyCode) -> String {
+        press(app, key, KeyModifiers::NONE);
+        app.confirm.take().expect("asks").lines.join(" ")
+    }
+
+    #[test]
+    fn sending_a_scheduled_message_now_says_what_else_goes_out_with_it() {
+        use tdlib_rs::{enums::MessageOrigin, types};
+        let mut app = test_app("scheduled-together");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        let in_album = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        let forwarded = |id, at| {
+            let mut message = scheduled_message(chat_id, id, "forwarded", Some(at));
+            message.forward_info = Some(types::MessageForwardInfo {
+                origin: MessageOrigin::HiddenUser(types::MessageOriginHiddenUser {
+                    sender_name: "Bob".into(),
+                }),
+                date: 0,
+                source: None,
+                public_service_announcement_type: String::new(),
+            });
+            message
+        };
+        command(&mut app, "scheduled");
+        let both = vec![in_album(10), in_album(11)];
+        answer_scheduled_with(&mut app, both);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("of its album"));
+        let mut refused = in_album(11);
+        refused.sending_state = Some(refused_state());
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![in_album(10), refused]);
+        assert!(
+            !scheduled_asks(&mut app, KeyCode::Enter).contains("of its album"),
+            "one Telegram refused goes nowhere"
+        );
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![in_album(10), in_album(11)]);
+        assert!(
+            !scheduled_asks(&mut app, KeyCode::Char('d')).contains("of its album"),
+            "only the one is deleted"
+        );
+
+        // One list, then Enter on its first message.
+        let mut asks = |messages| {
+            app.scheduled_menu = None;
+            command(&mut app, "scheduled");
+            answer_scheduled_with(&mut app, messages);
+            let asks = scheduled_asks(&mut app, KeyCode::Enter);
+            (
+                asks.contains("of its album"),
+                asks.contains("forwarded with it"),
+            )
+        };
+        let plain = |id, at| scheduled_message(chat_id, id, "plain", Some(at));
+        assert_eq!(asks(vec![in_album(10)]), (false, false), "the last left");
+        let alone = vec![plain(10, soon), plain(11, soon)];
+        assert_eq!(asks(alone), (false, false));
+
+        // Telegram sends what was forwarded together, too.
+        let together = vec![forwarded(10, soon), forwarded(11, soon)];
+        assert_eq!(asks(together), (false, true));
+        let apart = vec![forwarded(10, soon), forwarded(11, later)];
+        assert_eq!(asks(apart), (false, false));
+        let forwarded_album = |id| {
+            let mut message = forwarded(id, soon);
+            message.media_album_id = 7;
+            message
+        };
+        let album = vec![forwarded_album(10), forwarded_album(11)];
+        assert_eq!(asks(album), (true, false), "nothing but the album");
+        let mixed = vec![
+            forwarded_album(10),
+            forwarded_album(11),
+            forwarded(12, soon),
+        ];
+        assert_eq!(asks(mixed), (true, true));
+    }
+
+    #[test]
+    fn a_confirm_closes_once_more_would_go_out_than_it_said() {
+        let mut app = test_app("scheduled-more");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        let photo = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        // An album scheduled on the phone comes a photo at a time.
+        let lists_both_after = |app: &mut App, key| {
+            app.scheduled_menu = None;
+            command(app, "scheduled");
+            answer_scheduled_with(app, vec![photo(10)]);
+            press(app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_some());
+            app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+                message: photo(11),
+            }));
+            if key == KeyCode::Enter {
+                // Its photos may be more than the list has yet.
+                app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+                app.status = None;
+                press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+                assert!(app.confirm.is_some(), "not sent before the list is in");
+                assert!(app.status.is_some(), "says why");
+            }
+            answer_scheduled_with(app, vec![photo(10), photo(11)]);
+            app.confirm.take().is_some()
+        };
+        assert!(
+            !lists_both_after(&mut app, KeyCode::Enter),
+            "both would go out"
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("More would go out with it now: press Enter again")
+        );
+        assert!(
+            lists_both_after(&mut app, KeyCode::Char('d')),
+            "only one is deleted"
+        );
+
+        // Fewer than it said is no surprise.
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        answer_scheduled_with(&mut app, vec![photo(10), photo(11)]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![photo(10)]);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn a_scheduled_message_that_repeats_says_so_in_the_list_and_when_asked_about() {
+        use tdlib_rs::{enums::MessageSchedulingState, types};
+        let mut app = test_app("scheduled-repeats");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        let mut daily = scheduled_message(chat_id, 10, "daily", Some(soon));
+        daily.scheduling_state = Some(MessageSchedulingState::SendAtDate(
+            types::MessageSchedulingStateSendAtDate {
+                send_date: soon,
+                repeat_period: 86_400,
+            },
+        ));
+        command(&mut app, "scheduled");
+        let once = scheduled_message(chat_id, 20, "once", Some(later));
+        answer_scheduled_with(&mut app, vec![daily, once]);
+        let rows = screen(&mut app);
+        let row = |text: &str| rows.iter().find(|r| r.contains(text)).unwrap();
+        assert!(row("daily").contains("repeating"));
+        assert!(!row("once").contains("repeating"));
+        let asks = scheduled_asks(&mut app, KeyCode::Enter);
+        assert!(asks.contains("repeating") && asks.contains("schedules the next one"));
+        assert!(scheduled_asks(&mut app, KeyCode::Char('d')).contains("every later one"));
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(!scheduled_asks(&mut app, KeyCode::Char('d')).contains("every later one"));
+        assert!(!scheduled_asks(&mut app, KeyCode::Enter).contains("schedules the next one"));
+    }
+
+    #[test]
+    fn a_scheduled_message_that_changed_cant_be_acted_on_until_its_listed_again() {
+        use tdlib_rs::types;
+        let edited = |chat_id| {
+            Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 10,
+                new_content: tdlib_text(chat_id, 10, "edited").content,
+            })
+        };
+        let request = |app: &App| app.scheduled_menu.as_ref().unwrap().request;
+        let mut app = test_app("scheduled-old-rows");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        // The edit overtakes an answer from before it.
+        let first = request(&app);
+        app.on_update(edited(chat_id));
+        assert_eq!(request(&app), first, "it may not be a scheduled one");
+        let rows = [(10, "old words", Some(soon)), (20, "other", Some(later))];
+        answer_scheduled(&mut app, &rows);
+        assert_ne!(request(&app), first, "asked again");
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            app.status = None;
+            press(&mut app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "its words are the old ones");
+            assert!(app.status.is_some(), "says why");
+        }
+        // The rest of the list is as it was.
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("other"));
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+
+        let rows = [(10, "edited", Some(soon)), (20, "other", Some(later))];
+        let second = request(&app);
+        answer_scheduled(&mut app, &rows);
+        assert_eq!(request(&app), second, "nothing more to ask");
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("edited"));
+
+        // Edited again with the list up.
+        app.on_update(edited(chat_id));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled(&mut app, &rows);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("edited"));
+    }
+
+    #[test]
+    fn the_keys_of_a_cancel_confirm_dont_both_say_cancel() {
+        for language in [lang::Lang::En, lang::Lang::Ru, lang::Lang::Vi] {
+            let (app, ..) = asked_about_the_first("scheduled-verb", KeyCode::Char('d'));
+            lang::set(language);
+            let yes = app.confirm.as_ref().unwrap().action.verb();
+            let no = lang::t("cancel");
+            assert!(!yes.starts_with(no), "`y` {yes} · `Esc` {no}");
+        }
+        lang::set(lang::Lang::En);
+    }
+
+    #[test]
+    fn ctrl_d_moves_down_the_scheduled_list_and_cancels_nothing() {
+        let mut app = test_app("scheduled-half-page");
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(app.confirm.is_none());
+        let at = |app: &App| app.scheduled_menu.as_ref().unwrap().current().unwrap().id;
+        assert_eq!(at(&app), 20);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(at(&app), 10);
+    }
+
+    #[test]
+    fn scheduled_in_a_forum_topic_lists_the_whole_forums() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("scheduled-topic");
+        app.open.as_mut().unwrap().topic = Some(5);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.forum = Some(Forum::new(chat_id));
+        app.chats.add_local(chat_id, "Rustaceans", None).peer = Some(Peer::Supergroup(5));
+        app.chats.set_forum(5, true);
+        command(&mut app, "scheduled");
+        // TDLib says General for every one Telegram has, whatever its topic,
+        // and the topic only of one still on its way.
+        let in_topic = |id, forum_topic_id| {
+            let mut message = scheduled_message(chat_id, id, "hi", None);
+            let topic = types::MessageTopicForum { forum_topic_id };
+            message.topic_id = Some(enums::MessageTopic::Forum(topic));
+            message
+        };
+        let listed = |app: &App| -> Vec<i64> {
+            let rows = app.scheduled_menu.as_ref().unwrap().rows.as_ref().unwrap();
+            rows.iter().map(|s| s.id).collect()
+        };
+        let all = || vec![in_topic(1, 1), in_topic(2, 5), in_topic(3, 6)];
+        answer_scheduled_with(&mut app, all());
+        assert_eq!(listed(&app), [1, 2, 3]);
+        let title = format!("{} · Scheduled", app.chats.title(chat_id).unwrap());
+        assert!(screen(&mut app).iter().any(|r| r.contains(&title)));
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            assert!(scheduled_asks(&mut app, key).contains("any topic"));
+        }
+
+        // The same from its topics, with none open.
+        app.scheduled_menu = None;
+        let open = app.open.take();
+        app.focus = Focus::Topics;
+        command(&mut app, "scheduled");
+        answer_scheduled_with(&mut app, all());
+        assert_eq!(listed(&app), [1, 2, 3]);
+        assert!(screen(&mut app).iter().any(|r| r.contains(&title)));
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+
+        // So does a group given topics while it's open, one without doesn't.
+        (app.open, app.forum) = (open, None);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+        app.chats.set_forum(5, false);
+        assert!(!scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+    }
+
+    #[test]
+    fn the_scheduled_popup_names_its_keys_and_says_its_empty_in_a_narrow_window() {
+        let mut app = test_app("scheduled-narrow-keys");
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        let has = |app: &mut App, width, text: &str| {
+            let rows = screen_of(app, width);
+            // Not the status bar, which has hints of its own.
+            rows[..rows.len() - 1].iter().any(|r| r.contains(text))
+        };
+        assert!(has(&mut app, 120, "Enter send now · d cancel · Esc close"));
+        assert!(has(&mut app, 50, "Enter · d · Esc"));
+        app.ask_scheduled();
+        answer_scheduled(&mut app, &[]);
+        assert!(has(
+            &mut app,
+            120,
+            "No messages are waiting to be sent here"
+        ));
+        assert!(has(&mut app, 50, "sent here"), "wrapped, not cut");
+    }
+
+    #[test]
+    fn scheduled_is_refused_in_a_secret_chat_and_in_comments() {
+        let mut app = test_app("scheduled-secret");
+        open_chardy(&mut app, Some(crate::secret::SecretState::Ready));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messages can't be scheduled in secret chats")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        let mut app = test_app("scheduled-comments");
+        app.focus = Focus::Comments;
+        app.comments = Some(crate::comments::Comments::new((-100, 7), true));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some(":scheduled is for the chat, not its comments")
+        );
+        assert!(app.scheduled_menu.is_none());
+    }
+
+    #[test]
+    fn scheduled_is_refused_in_a_channel_you_only_read() {
+        let mut app = test_app("scheduled-channel");
+        app.chats.add_local(-10044, "News", None).peer = Some(Peer::Supergroup(44));
+        app.chats.set_read_only(44, true);
+        app.open = Some(OpenChat::new(-10044));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Only the channel's admins post in it")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        // An admin's is listed.
+        app.chats.set_read_only(44, false);
+        command(&mut app, "scheduled");
+        assert!(app.scheduled_menu.is_some());
+    }
+
     /// Adds a chat with Chardy, user 2: a plain one with id 500, or with
     /// id 600 a secret one in `state`, and selects it in the list.
     fn chat_with_chardy(app: &mut App, secret: Option<crate::secret::SecretState>) -> i64 {
@@ -19893,38 +22783,12 @@ mod tests {
             })
         };
         app.on_update(permissions(false));
+        assert!(!app.rolls_die(group, "🎲"), "your boosts not known yet");
+        app.chats.set_boosts(9, 2, 2);
+        assert!(app.rolls_die(group, "🎲"), "boosted enough");
+        app.chats.set_boosts(9, 0, 0);
         assert!(!app.rolls_die(group, "🎲"));
-        let status = |status| {
-            Update::Supergroup(types::UpdateSupergroup {
-                supergroup: types::Supergroup {
-                    id: 9,
-                    usernames: None,
-                    date: 0,
-                    status,
-                    member_count: 3,
-                    boost_level: 0,
-                    has_automatic_translation: false,
-                    has_linked_chat: false,
-                    has_location: false,
-                    sign_messages: false,
-                    show_message_sender: false,
-                    join_to_send_messages: false,
-                    join_by_request: false,
-                    is_slow_mode_enabled: false,
-                    is_channel: false,
-                    is_broadcast_group: false,
-                    is_forum: false,
-                    is_direct_messages_group: false,
-                    is_administered_direct_messages_group: false,
-                    verification_status: None,
-                    has_direct_messages_group: false,
-                    has_forum_tabs: false,
-                    restriction_info: None,
-                    paid_message_star_count: 0,
-                    active_story_state: None,
-                },
-            })
-        };
+        let status = group_status;
         let admin = ChatMemberStatus::Administrator(Default::default());
         app.on_update(status(admin));
         assert!(app.rolls_die(group, "🎲"), "not from its admins");
@@ -20774,6 +23638,327 @@ mod tests {
         press(&mut app, KeyCode::Esc, none);
         assert!(app.text_select.is_none());
         assert!(app.focus == Focus::Messages, "back where it was");
+    }
+
+    /// Opens `v` on the message under the cursor and selects from where
+    /// `keys` go to where `then` go.
+    fn select_with(app: &mut App, keys: &str, then: &str) -> Option<String> {
+        let none = KeyModifiers::NONE;
+        press(app, KeyCode::Char('v'), none);
+        for c in keys.chars() {
+            press(app, KeyCode::Char(c), none);
+        }
+        press(app, KeyCode::Char('v'), none);
+        for c in then.chars() {
+            press(app, KeyCode::Char(c), none);
+        }
+        app.text_select.as_ref().unwrap().selected()
+    }
+
+    #[test]
+    fn r_in_the_text_popup_replies_quoting_what_is_selected() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        // A zero-width space the popup doesn't show, then letters of
+        // several bytes and an emoji of two UTF-16 units before it.
+        let text = "Chào\u{200B} bạn 👋, gặp ở ga cũ nhé";
+        open.set_content(id, &crate::messages::tests::text_message(text, Vec::new()));
+        assert_eq!(
+            select_with(&mut app, "$bbb", "we").as_deref(),
+            Some("ga cũ")
+        );
+
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none(), "closed");
+        assert!(app.focus == Focus::Input, "writing the reply");
+        assert_eq!(app.status, None);
+        let open = app.open.as_mut().unwrap();
+        let reply = open.reply.as_ref().expect("replying");
+        assert_eq!(reply.id, id);
+        let rows = screen(&mut app);
+        assert!(rows.iter().any(|r| r.contains("▎ ga cũ")), "{rows:#?}");
+        // Sent, it quotes those words where Telegram has them.
+        let sent = app.open.as_mut().unwrap().take_reply().unwrap();
+        let quote = sent.quote.expect("quoted");
+        assert_eq!((sent.id, quote.text.text.as_str()), (id, "ga cũ"));
+        assert_eq!(quote.position, 20);
+
+        // With nothing selected, it answers the whole message.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('v'), none);
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none() && app.focus == Focus::Input);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn a_selection_telegram_has_otherwise_replies_without_a_quote_and_says_so() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-hidden");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        // The popup shows "gacũ"; Telegram's text has a character between.
+        let content = crate::messages::tests::text_message("ga\u{2060}cũ nhé", Vec::new());
+        open.set_content(id, &content);
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("gacũ"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none() && app.focus == Focus::Input);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        let status = app.status.take().expect("says why");
+        assert!(status.contains("without a quote"), "{status}");
+
+        // In a secret chat Telegram takes no quote.
+        app.end_edit();
+        app.open.as_mut().unwrap().reply = None;
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Secret", None).secret_id = Some(9);
+        assert_eq!(select_with(&mut app, "w", "e").as_deref(), Some("nhé"));
+        press(&mut app, KeyCode::Char('r'), none);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        let status = app.status.take().expect("says why");
+        assert!(status.contains("without a quote"), "{status}");
+    }
+
+    #[test]
+    fn a_quote_the_message_no_longer_has_after_an_edit_is_dropped_and_said() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-edited");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let text = crate::messages::tests::text_message("meet at the old station", Vec::new());
+        open.set_content(id, &text);
+        assert_eq!(select_with(&mut app, "www", "e").as_deref(), Some("old"));
+        press(&mut app, KeyCode::Char('r'), none);
+        let edited = |app: &mut App, text: &str| {
+            app.on_update(Update::MessageContent(
+                tdlib_rs::types::UpdateMessageContent {
+                    chat_id,
+                    message_id: id,
+                    new_content: crate::messages::tests::text_message(text, Vec::new()),
+                },
+            ));
+            let open = app.open.as_ref().unwrap();
+            open.reply.as_ref().expect("still replying").quote.clone()
+        };
+        // Still there, where it was: the quote stays.
+        let kept = edited(&mut app, "meet at the old station, 5pm");
+        assert_eq!(
+            kept.map(|q| (q.text.text, q.position)),
+            Some(("old".into(), 12))
+        );
+        assert_eq!(app.status, None);
+        // Moved or gone, it would quote what Telegram no longer has.
+        assert_eq!(edited(&mut app, "meet at the station, 5pm"), None);
+        let status = app.status.clone().expect("says so");
+        assert!(status.contains("without a quote"), "{status}");
+        // Saved as the draft, the reply quotes nothing either.
+        assert_eq!(app.written().unwrap().1, Some(Reply::to(id)));
+        // Typing on clears the status bar, but the reply bar still says it.
+        let says = |app: &mut App| {
+            let rows = screen(app);
+            rows.iter().any(|r| r.contains("▎ quote dropped · "))
+        };
+        press(&mut app, KeyCode::Char('o'), none);
+        assert_eq!(app.status, None);
+        assert!(says(&mut app));
+        // Until part of it is quoted again.
+        app.focus = Focus::Messages;
+        assert_eq!(select_with(&mut app, "ww", "e").as_deref(), Some("the"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(!says(&mut app));
+    }
+
+    #[test]
+    fn a_quote_telegram_refuses_says_enter_sends_the_message_again_without_it() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("quote-refused");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let error = || types::Error {
+            code: 400,
+            message: "QUOTE_TEXT_INVALID".into(),
+        };
+        let fails = |app: &mut App, need_another_reply_quote, album| {
+            let state = types::MessageSendingStateFailed {
+                error: error(),
+                can_retry: true,
+                need_another_sender: false,
+                need_another_reply_quote,
+                need_drop_reply: false,
+                required_paid_message_star_count: 0,
+                retry_after: 0.0,
+            };
+            let message = types::Message {
+                sending_state: Some(enums::MessageSendingState::Failed(state)),
+                media_album_id: album,
+                ..tdlib_text(chat_id, 51, "see you there")
+            };
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message,
+                old_message_id: 50,
+                error: error(),
+            }));
+            app.status.take().unwrap()
+        };
+        assert_eq!(
+            fails(&mut app, true, 0),
+            "Telegram didn't take the quote (QUOTE_TEXT_INVALID): Enter on the message sends it again without it"
+        );
+        // TDLib keeps an album's quote when it's sent again.
+        for (refused, album) in [(false, 0), (true, 7)] {
+            assert_eq!(
+                fails(&mut app, refused, album),
+                "Message not sent: QUOTE_TEXT_INVALID"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scheduled_message_comes_back_without_the_quote_telegram_refused() {
+        use tdlib_rs::{enums, types};
+        crate::tg::quiet();
+        let mut app = test_app("schedule-quote-refused");
+        let answered = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let text = crate::messages::tests::text_message("meet at the old station", Vec::new());
+        open.set_content(answered, &text);
+        let fails = |app: &mut App, need_another_reply_quote| {
+            let mut message = tdlib_text(chat_id, 77, "see you there");
+            message.is_outgoing = true;
+            message.sending_state = Some(enums::MessageSendingState::Failed(
+                types::MessageSendingStateFailed {
+                    can_retry: true,
+                    need_another_reply_quote,
+                    ..Default::default()
+                },
+            ));
+            let quote = types::TextQuote {
+                text: crate::tg::plain("old".into()),
+                position: 12,
+                is_manual: true,
+            };
+            message.reply_to = Some(enums::MessageReplyTo::Message(
+                types::MessageReplyToMessage {
+                    chat_id,
+                    message_id: answered,
+                    quote: Some(quote),
+                    ..Default::default()
+                },
+            ));
+            message.scheduling_state = Some(enums::MessageSchedulingState::SendAtDate(
+                types::MessageSchedulingStateSendAtDate {
+                    send_date: 1_900_000_000,
+                    repeat_period: 0,
+                },
+            ));
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message,
+                old_message_id: 76,
+                error: types::Error {
+                    code: 400,
+                    message: "QUOTE_TEXT_INVALID".into(),
+                },
+            }));
+            let open = app.open.as_mut().unwrap();
+            let status = app.status.take().unwrap();
+            let reply = open.reply.take();
+            if let Some(r) = &reply {
+                assert_eq!(r.unquoted, need_another_reply_quote, "the bar says so");
+            }
+            (reply.map(|r| (r.id, r.quote.is_some())), status)
+        };
+        assert_eq!(fails(&mut app, true).0, Some((answered, false)));
+        // With something else written, nothing's given back, nor is there a
+        // message to press Enter on.
+        let (reply, status) = fails(&mut app, true);
+        assert_eq!(reply, None);
+        assert_eq!(status, "Message not sent: QUOTE_TEXT_INVALID");
+        // Refused for another reason, it keeps its quote.
+        app.open.as_mut().unwrap().composer = new_composer();
+        assert_eq!(fails(&mut app, false).0, Some((answered, true)));
+
+        // Its message fetched, and edited since: why it wasn't sent stays up.
+        let open = app.open.as_mut().unwrap();
+        open.composer = new_composer();
+        open.messages.remove(&answered);
+        let (reply, status) = fails(&mut app, false);
+        assert_eq!(reply, None, "being fetched");
+        assert!(status.contains("Scheduled message not sent"), "{status}");
+        app.status = Some(status.clone());
+        let edited = tdlib_text(chat_id, answered, "meet there");
+        let place = app.open.as_ref().unwrap().place();
+        app.on_draft_reply(place, answered, Some(edited));
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("fetched");
+        assert_eq!((reply.id, reply.quote.as_ref()), (answered, None));
+        assert_eq!(app.status, Some(status));
+    }
+
+    #[test]
+    fn r_in_the_text_popup_on_spaces_answers_the_whole_and_on_a_message_gone_says_so() {
+        let mut app = test_app("select-quote-blank");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let text = crate::messages::tests::text_message("one\n \ntwo", Vec::new());
+        open.set_content(id, &text);
+        assert_eq!(select_with(&mut app, "j", "").as_deref(), Some(" "));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        assert_eq!(app.status, None, "as with nothing selected");
+
+        // One that wasn't sent takes no reply, and stays selected to copy.
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        open.reply = None;
+        let state = &mut open.messages.get_mut(&id).unwrap().state;
+        let was = std::mem::replace(state, SendState::Failed { can_retry: true });
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("one"));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(app.status.take().is_some(), "says why");
+        assert!(app.text_select.take().is_some(), "still open");
+        let open = app.open.as_mut().unwrap();
+        assert!(open.reply.is_none());
+        open.messages.get_mut(&id).unwrap().state = was;
+
+        // Another stretch of history came in under the popup.
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("one"));
+        app.open.as_mut().unwrap().messages.remove(&id);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(app.status.is_some(), "says why");
+        assert!(app.text_select.is_some(), "its text can still be copied");
+        assert!(app.open.as_ref().unwrap().reply.is_none());
+    }
+
+    #[test]
+    fn r_in_the_text_popup_over_the_comments_quotes_the_comment() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-comments");
+        open_comments_of_first(&mut app, vec![comment_to(3, 9, "an answer here")]);
+        app.comments.as_mut().unwrap().open.selected = Some(3);
+        assert!(app.focus == Focus::Comments);
+        assert_eq!(select_with(&mut app, "w", "e").as_deref(), Some("answer"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.focus == Focus::CommentInput, "writing a comment");
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        let sent = comments.take_reply().expect("answering it");
+        let quote = sent.quote.expect("quoted");
+        assert_eq!(
+            (sent.id, quote.text.text.as_str(), quote.position),
+            (3, "answer", 3)
+        );
+        assert!(app.open.as_ref().unwrap().reply.is_none(), "not the chat's");
     }
 
     #[test]
@@ -21728,6 +24913,37 @@ mod tests {
     }
 
     #[test]
+    fn r_in_the_text_popup_on_any_photo_of_an_album_quotes_its_caption() {
+        let mut app = test_app("album-quote");
+        app.focus = Focus::Messages;
+        let first = plain_message(&mut app);
+        let second = {
+            let open = app.open.as_ref().unwrap();
+            *open.messages.range(first + 1..).next().unwrap().0
+        };
+        make_photo(&mut app, first, 50);
+        make_photo(&mut app, second, 60);
+        let open = app.open.as_mut().unwrap();
+        for id in [first, second] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.album, msg.state, msg.poll) = (7, SendState::Sent, None);
+            (msg.source_text, msg.quotable) = (String::new(), None);
+        }
+        // The caption is on the photo sent with it, as Telegram has it.
+        let captioned = open.messages.get_mut(&first).unwrap();
+        captioned.source_text = "sunrise over the bay".into();
+        captioned.quotable = Some(crate::tg::plain("sunrise over the bay".into()));
+        open.selected = Some(second);
+
+        assert_eq!(select_with(&mut app, "ww", "e").as_deref(), Some("the"));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let sent = app.open.as_mut().unwrap().take_reply().expect("replying");
+        let quote = sent.quote.expect("quoted");
+        assert_eq!((sent.id, quote.text.text.as_str()), (first, "the"));
+        assert_eq!(quote.position, 13);
+    }
+
+    #[test]
     fn enter_and_y_on_any_photo_of_an_album_offer_the_links_of_its_caption() {
         let mut app = test_app("album-links");
         app.focus = Focus::Messages;
@@ -22100,6 +25316,220 @@ mod tests {
         reacted_to(&mut app, 2);
         app.mark_seen();
         assert!(reactions_unread(&app, 2));
+    }
+
+    #[test]
+    fn a_scheduled_message_of_yours_that_went_out_unread_is_read_once_seen() {
+        let mut app = test_app("sent-scheduled-read");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let [.., theirs, sent, newest] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let msg = |app: &mut App, id: i64, change: &dyn Fn(&mut Msg)| {
+            change(app.open.as_mut().unwrap().messages.get_mut(&id).unwrap());
+        };
+        for &id in &ids {
+            msg(&mut app, id, &|m| {
+                (m.outgoing, m.state) = (id != theirs, SendState::Sent);
+            });
+        }
+        msg(&mut app, theirs, &|m| m.mention = true);
+        let seen = |app: &App| {
+            let open = app.open.as_ref().unwrap();
+            open.seen.max(open.seen_yours)
+        };
+        app.chats.set_unread(chat_id, 0);
+        app.mark_seen();
+        assert_eq!(seen(&app), theirs, "yours isn't unread");
+
+        // It went out: TDLib counts it.
+        app.open.as_mut().unwrap().seen = 0;
+        msg(&mut app, theirs, &|m| m.mention = true);
+        app.chats.set_unread(chat_id, 1);
+        app.terminal_focused = false;
+        app.mark_seen();
+        assert_eq!(seen(&app), 0, "nobody is there");
+        app.terminal_focused = true;
+        // One on its way has no id of Telegram's to read up to.
+        msg(&mut app, newest, &|m| m.state = SendState::Pending);
+        app.mark_seen();
+        assert_eq!(seen(&app), sent);
+        let mention = app.open.as_ref().unwrap().messages[&theirs].mention;
+        assert!(!mention, "theirs before it is viewed too");
+        msg(&mut app, newest, &|m| m.state = SendState::Sent);
+
+        // Viewing it would read reactions to it, unseen while writing.
+        msg(&mut app, newest, &|m| m.unread_reactions = true);
+        app.focus = Focus::Input;
+        app.mark_seen();
+        assert!(reactions_unread(&app, newest));
+        assert_eq!(seen(&app), sent);
+        msg(&mut app, newest, &|m| m.unread_reactions = false);
+
+        app.focus = Focus::Messages;
+        app.mark_seen();
+        assert_eq!(seen(&app), newest);
+
+        // One of yours before theirs is left alone: theirs reads past it.
+        let open = app.open.as_mut().unwrap();
+        (open.seen, open.seen_yours) = (0, 0);
+        open.messages.get_mut(&newest).unwrap().outgoing = false;
+        open.messages.get_mut(&sent).unwrap().mention = true;
+        app.mark_seen();
+        assert_eq!(seen(&app), newest);
+
+        assert!(app.open.as_ref().unwrap().messages[&sent].mention);
+        msg(&mut app, newest, &|m| m.outgoing = true);
+
+        // In a topic too: only its forum's count takes yours in.
+        let mut forum = Forum::new(chat_id);
+        forum.page_to_ask(1);
+        forum.add_page(1, Some(&topics_page(vec![topic(5, "Rust", 9, 0)], 1)));
+        app.forum = Some(forum);
+        for (unread, read) in [(0, theirs), (1, newest)] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), 0, 0);
+            app.mark_seen();
+            assert_eq!(seen(&app), read, "{unread} unread in the forum");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_comes_after_your_newer_message_was_viewed_is_read_too() {
+        let mut app = test_app("reply-below-yours");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 1);
+        let ids = message_ids(&app);
+        let [.., late, yours] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let open = app.open.as_mut().unwrap();
+        for (&id, msg) in &mut open.messages {
+            (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+        }
+        let mut reply = open.messages.remove(&late).unwrap();
+        reply.mention = true;
+        app.mark_seen();
+
+        app.open.as_mut().unwrap().messages.insert(late, reply);
+        app.mark_seen();
+        let mention = |app: &App, id| app.open.as_ref().unwrap().messages[&id].mention;
+        assert!(!mention(&app, late));
+
+        // Neither is viewed again.
+        app.focus = Focus::Input;
+        for id in [late, yours] {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().mention = true;
+        }
+        app.mark_seen();
+        assert!(mention(&app, late) && mention(&app, yours));
+    }
+
+    #[test]
+    fn a_mention_before_your_newer_message_is_read_though_yours_was_seen_first() {
+        // By its reactions with the cursor on it, or by `R`, also before
+        // the newest messages are loaded.
+        for (by_r, loaded) in [(false, true), (true, true), (true, false)] {
+            let mut app = test_app("mention-below-yours");
+            app.focus = Focus::Messages;
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let ids = message_ids(&app);
+            let [.., theirs, yours] = ids[..] else {
+                panic!("{ids:?}")
+            };
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in &mut open.messages {
+                (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+                msg.mention = id == theirs;
+                msg.unread_reactions = id == yours && !by_r;
+            }
+            open.selected = Some(yours);
+            if by_r {
+                let later = match loaded {
+                    true => BTreeMap::new(),
+                    false => open.messages.split_off(&theirs),
+                };
+                app.read_up_to(chat_id, None, yours);
+                app.open.as_mut().unwrap().messages.extend(later);
+            } else {
+                app.mark_seen();
+                assert!(!reactions_unread(&app, yours));
+            }
+            let mention = |app: &App| app.open.as_ref().unwrap().messages[&theirs].mention;
+            assert!(mention(&app), "not viewed yet");
+
+            app.open.as_mut().unwrap().selected = None;
+            app.mark_seen();
+            assert!(!mention(&app), "by R: {by_r}, loaded: {loaded}");
+        }
+    }
+
+    #[test]
+    fn viewing_an_older_message_doesnt_have_the_newest_viewed_again() {
+        let mut app = test_app("viewed-older");
+        let ids = message_ids(&app);
+        let open = app.open.as_mut().unwrap();
+        for outgoing in [false, true] {
+            open.messages
+                .values_mut()
+                .for_each(|m| m.outgoing = outgoing);
+            open.viewed(ids[2]);
+            open.viewed(ids[1]);
+        }
+        assert_eq!((open.seen, open.seen_yours), (ids[2], ids[2]));
+    }
+
+    #[test]
+    fn a_topic_described_late_goes_to_its_unread_only_if_nothing_was_viewed_in_it() {
+        // By `R` before its messages are loaded, last.
+        for (seen, seen_yours, by_r) in [(0, 0, false), (7, 0, false), (0, 7, false), (0, 0, true)]
+        {
+            let mut app = test_app("topic-known-viewed");
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let mut forum = Forum::new(chat_id);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 3,
+                ..topic(5, "Rust", 9, 2)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), seen, seen_yours);
+            if by_r {
+                app.read_up_to(chat_id, Some(5), 1000);
+            }
+            app.topic_known();
+            let moved = app.open.as_ref().unwrap().unread_line == Some(3);
+            let viewed = by_r || seen + seen_yours > 0;
+            assert_eq!(moved, !viewed, "{seen} {seen_yours} {by_r}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_in_saved_messages_is_read_though_everything_there_is_yours() {
+        let mut app = test_app("reminder-read");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_my_id(chat_id);
+        let newest = message_ids(&app).last().copied();
+        // Notes too, though they count nothing: a reminder after a page of
+        // them would else be out of sight as the chat opens.
+        for unread in [1, 0] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            open.seen_yours = 0;
+            for msg in open.messages.values_mut() {
+                (msg.outgoing, msg.state) = (true, SendState::Sent);
+            }
+            app.mark_seen();
+            assert_eq!(Some(app.open.as_ref().unwrap().seen_yours), newest);
+        }
     }
 
     #[test]

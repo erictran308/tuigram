@@ -152,6 +152,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Left" => "Đã rời",
         "That message isn't in this topic" => "Tin nhắn đó không thuộc chủ đề này",
         "Message not sent: " => "Chưa gửi được tin nhắn: ",
+        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it" => {
+            "Telegram không nhận trích dẫn ({why}): Enter trên tin nhắn để gửi lại mà không kèm trích dẫn"
+        }
+        "The message you're quoting changed: replying without a quote" => {
+            "Tin nhắn bạn trích dẫn đã thay đổi: trả lời không kèm trích dẫn"
+        }
+        "Secret chats take no quotes: replying without a quote" => {
+            "Cuộc trò chuyện bí mật không có trích dẫn: trả lời không kèm trích dẫn"
+        }
+        "Telegram has that part otherwise than shown: replying without a quote" => {
+            "Phần đó trên Telegram khác với phần hiển thị: trả lời không kèm trích dẫn"
+        }
+        "Telegram takes no quotes of that: replying without a quote" => {
+            "Telegram không cho trích dẫn phần này: trả lời không kèm trích dẫn"
+        }
+        "A quote takes at most {max} characters: replying without a quote" => {
+            "Trích dẫn dài tối đa {max} ký tự: trả lời không kèm trích dẫn"
+        }
         "The message was edited: v selects again" => "Tin nhắn đã được chỉnh sửa: v để chọn lại",
         "This number has no Telegram account. Sign up in the official app first." => {
             "Số này chưa có tài khoản Telegram. Hãy đăng ký trong ứng dụng chính thức trước."
@@ -248,6 +266,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "Chỉ quản trị viên của kênh mới đăng bài được",
         "Scheduled for {when}" => "Đã hẹn gửi lúc {when}",
+        "Notifications of Saved Messages can't be changed" => {
+            "Không thể thay đổi thông báo của Tin nhắn đã lưu"
+        }
+        "Muted until {when}: {chat}" => "Đã tắt thông báo đến {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram chỉ hẹn giờ gửi tin nhắn trong vòng một năm"
         }
@@ -257,6 +279,48 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages can't be scheduled in secret chats" => {
             "Không thể hẹn giờ tin nhắn trong cuộc trò chuyện bí mật"
         }
+        "Messages waiting to be sent: cancel one, or send it now" => {
+            "Tin nhắn hẹn giờ đang chờ gửi: hủy hoặc gửi ngay"
+        }
+        "delete it" => "xóa",
+        "send it now" => "gửi ngay",
+        "Open a chat to see its scheduled messages" => {
+            "Hãy mở một cuộc trò chuyện để xem tin nhắn hẹn giờ trong đó"
+        }
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Tin nhắn hẹn giờ đó vừa được gửi, bị hủy hoặc bị thay đổi"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Giờ sẽ có thêm tin khác được gửi cùng: nhấn Enter lại"
+        }
+        "The list is loading again: try in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi thử lại"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi nhấn y"
+        }
+        "It's still on its way to Telegram" => "Tin nhắn này vẫn đang được gửi lên Telegram",
+        "Any others forwarded with it go too." => {
+            "Nếu có tin khác được chuyển tiếp cùng, chúng cũng được gửi."
+        }
+        "It may be for any topic of this forum." => {
+            "Tin này có thể thuộc bất kỳ chủ đề nào của diễn đàn này."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Tin này lặp lại: sau đó Telegram sẽ hẹn giờ cho lần tiếp theo."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Tin này lặp lại: mọi lần gửi sau cũng bị hủy."
+        }
+        "The rest of its album goes with it." => "Cả album chứa tin này cũng được gửi theo.",
+        "Scheduled: {when}" => "Hẹn gửi: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Không lấy được danh sách tin nhắn hẹn giờ: {why}"
+        }
+        "Send this scheduled message now?" => "Gửi ngay tin nhắn hẹn giờ này?",
+        "It goes out now instead." => "Tin sẽ được gửi ngay, không chờ đến giờ hẹn.",
+        "Cancel this scheduled message?" => "Hủy tin nhắn hẹn giờ này?",
+        "It's deleted without being sent." => "Tin sẽ bị xóa mà không được gửi.",
         "Bots can't be in secret chats" => "Bot không thể tham gia cuộc trò chuyện bí mật",
         "Start a secret chat?" => "Bắt đầu cuộc trò chuyện bí mật?",
         "Open a secret chat first (:secret starts one)" => {
@@ -475,6 +539,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Opens {host} in your browser, asking first" => "Mở {host} trong trình duyệt, có hỏi trước",
         "Opens {url} in tuigram" => "Mở {url} trong tuigram",
+        "Opens {url} in tuigram if it can, else in your browser, asking first" => {
+            "Mở {url} trong tuigram nếu được, nếu không thì trong trình duyệt, có hỏi trước"
+        }
         "Opens your chat with {name}" => "Mở cuộc trò chuyện với {name}",
         "Copies" => "Sao chép",
         "Sends as you" => "Gửi dưới tên bạn",
@@ -501,6 +568,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This button's link isn't a web address" => "Liên kết của nút này không phải địa chỉ web",
         "Open link" => "Mở liên kết",
         // chats.rs
+        "For 1 hour" => "Trong 1 giờ",
+        "For 8 hours" => "Trong 8 giờ",
+        "For 2 days" => "Trong 2 ngày",
+        "Forever" => "Vĩnh viễn",
         "typing" => "đang soạn tin",
         "recording a video" => "đang quay video",
         "sending a video" => "đang gửi video",
@@ -684,6 +755,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
         }
         "That time has already passed" => "Thời điểm đó đã qua rồi",
+        "{when}, repeating" => "{when}, lặp lại",
+        "when online" => "khi người đó trực tuyến",
         // record.rs
         "the file can't be made" => "không tạo được tệp",
         "the file can't be written" => "không ghi được vào tệp",
@@ -924,8 +997,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Gõ lệnh: info, poll, secret, key, timer, schedule, leave, proxy hoặc logout"
+        "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout" => {
+            "Gõ lệnh: info, poll, secret, key, timer, schedule, scheduled, leave, proxy hoặc logout"
+        }
+        "Scheduled messages (:scheduled)" => "Tin nhắn hẹn giờ (:scheduled)",
+        "First / last" => "Đầu tiên / cuối cùng",
+        "Send it now (asks first)" => "Gửi ngay (hỏi trước)",
+        "Cancel it: it's deleted unsent (asks first)" => {
+            "Hủy: tin bị xóa mà không được gửi (hỏi trước)"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"
@@ -969,7 +1048,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Pin or unpin the chat (on all your devices)" => {
             "Ghim hoặc bỏ ghim cuộc trò chuyện (trên mọi thiết bị của bạn)"
         }
-        "Mute or unmute the chat" => "Tắt hoặc bật thông báo cho cuộc trò chuyện",
+        "Mute the chat (asks for how long), or unmute it" => {
+            "Tắt thông báo cho cuộc trò chuyện (hỏi tắt trong bao lâu) hoặc bật lại"
+        }
         "Archive the chat, or move it out of the archive" => {
             "Lưu trữ cuộc trò chuyện, hoặc đưa ra khỏi lưu trữ"
         }
@@ -1017,8 +1098,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Trong bình luận của bài đăng ở cửa sổ bật lên: chuyển qua lại giữa bài đăng ở trên, rồi j/k để cuộn nó, và các bình luận"
         }
         "Show the file in the file manager" => "Hiện tệp trong trình quản lý tệp",
-        "Show the text to select part of it and copy that" => {
-            "Hiện văn bản để chọn một phần và sao chép"
+        "Show the text to select part of it, to copy or reply quoting it" => {
+            "Hiện văn bản để chọn một phần, rồi sao chép hoặc trả lời kèm trích dẫn"
         }
         "Reply" => "Trả lời",
         "Forward to another chat (an album goes whole)" => {
@@ -1129,6 +1210,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Bắt đầu chọn từ chỗ con trỏ, hoặc dừng; lấy cả hai đầu, như trong vim"
         }
         "Copy what's selected and close" => "Sao chép phần đã chọn và đóng",
+        "Reply quoting what's selected, or with nothing selected, the message" => {
+            "Trả lời trích dẫn phần đã chọn, hoặc nếu chưa chọn gì thì trả lời cả tin nhắn"
+        }
         "Stop selecting, then close" => "Thôi chọn, rồi đóng",
         "Move" => "Di chuyển",
         "Previous / next tab: Recent, Favorites, your sets" => {
@@ -1160,8 +1244,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Nút của bot",
         "Move, as the buttons are laid out" => "Di chuyển theo cách bố trí các nút",
         "Next / previous button" => "Nút sau / trước",
-        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
-            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước); nút trả lời gửi nội dung của nó"
+        "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words" => {
+            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước nếu mở ngoài tuigram); nút trả lời gửi nội dung của nó"
         }
         "Stop a web app still opening" => "Dừng ứng dụng web đang mở",
         "Secret chats" => "Cuộc trò chuyện bí mật",
@@ -1228,6 +1312,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Played by" => "Đã phát",
         "Played by ({count})" => "Đã phát ({count})",
         "Nobody yet" => "Chưa có ai",
+        // ui/scheduled.rs
+        "Scheduled messages" => "Tin nhắn hẹn giờ",
+        " `Enter` send now · `d` cancel · `Esc` close " => {
+            " `Enter` gửi ngay · `d` hủy · `Esc` đóng "
+        }
+        "No messages are waiting to be sent here" => "Không có tin nhắn nào đang chờ gửi ở đây",
         // ui/info.rs
         "secret chat" => "cuộc trò chuyện bí mật",
         "channel" => "kênh",
@@ -1453,6 +1543,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Self-destruct timer · " => " Hẹn giờ tự hủy · ",
         " `Enter` set · `Esc` cancel " => " `Enter` đặt · `Esc` hủy ",
+        " Mute notifications " => " Tắt thông báo ",
+        " `Enter` mute · `Esc` cancel " => " `Enter` tắt · `Esc` hủy ",
         " Make the window bigger to compare the key." => " Hãy phóng to cửa sổ để so sánh khóa.",
         "Make the window bigger to read all of this." => {
             "Hãy phóng to cửa sổ để đọc hết nội dung này."
@@ -1513,6 +1605,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "no comments yet" => "chưa có bình luận",
         "File, uncompressed" => "Tệp, không nén",
         "↩ Reply to " => "↩ Trả lời ",
+        "quote dropped · " => "đã bỏ trích dẫn · ",
         "✎ Edit message" => "✎ Chỉnh sửa tin nhắn",
         " SEARCH " => " TÌM KIẾM ",
         "  `Enter` done · `Esc` cancel " => "  `Enter` xong · `Esc` hủy ",
@@ -1618,16 +1711,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` set the timer · `Esc` cancel" => {
             "  `j/k` chọn · `Enter` đặt hẹn giờ · `Esc` hủy"
         }
+        "  `j/k` choose · `Enter` mute for that long · `Esc` cancel" => {
+            "  `j/k` chọn · `Enter` tắt thông báo trong khoảng đó · `Esc` hủy"
+        }
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` di chuyển · `Enter` nhắn cho họ · `g/G` đầu/cuối · `Esc` đóng"
         }
         "  `Esc` close" => "  `Esc` đóng",
         " VISUAL " => " CHỌN ",
-        "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
-            "  `y` sao chép · `h/j/k/l` `w/b/e` `0/$` `g/G` dời điểm cuối · `v` hoặc `Esc` thôi chọn"
+        "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
+            "  `y` sao chép · `r` trả lời trích dẫn · `h/j/k/l` `w/b/e` `0/$` `g/G` dời điểm cuối · `v` hoặc `Esc` thôi chọn"
         }
-        "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
-            "  `v` bắt đầu chọn · `h/j/k/l` di chuyển · `w/b/e` theo từ · `0/$` đầu/cuối dòng · `g/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Esc` đóng"
+        "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
+            "  `v` bắt đầu chọn · `r` trả lời · `h/j/k/l` di chuyển · `w/b/e` theo từ · `0/$` đầu/cuối dòng · `g/G` đầu/cuối · `Ctrl-d/u` nửa trang · `Esc` đóng"
         }
         "  `h/l` older/newer photo · `j/k` zoom in/out · `o` open in its app · `y` copy · `Enter` or `Esc` close" => {
             "  `h/l` ảnh cũ hơn/mới hơn · `j/k` phóng to/thu nhỏ · `o` mở bằng ứng dụng · `y` sao chép · `Enter` hoặc `Esc` đóng"
@@ -1637,6 +1733,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `P` bỏ ghim · `Esc` đóng"
+        }
+        "  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close" => {
+            "  `j/k` chọn · `Enter` gửi ngay · `d` hủy · `Esc` đóng"
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
@@ -1727,8 +1826,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Opening the web app… (Esc stops)" => "  Đang mở ứng dụng web… (Esc để dừng)",
         " Language" => " Ngôn ngữ",
         // ui/select.rs
-        " `y` copy · `Esc` cancel " => " `y` sao chép · `Esc` hủy ",
-        " `v` select · `Esc` close " => " `v` chọn · `Esc` đóng ",
+        " `y` copy · `r` quote · `Esc` cancel " => " `y` sao chép · `r` trích dẫn · `Esc` hủy ",
+        " `v` select · `r` reply · `Esc` close " => " `v` chọn · `r` trả lời · `Esc` đóng ",
         " Select text " => " Chọn văn bản ",
         // ui/stickers.rs
         " Stickers " => " Nhãn dán ",

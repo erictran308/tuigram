@@ -101,6 +101,19 @@ pub enum TgEvent {
         request: u32,
         messages: Option<Vec<types::Message>>,
     },
+    /// A chat's messages waiting to be sent, for request number `request`,
+    /// or why TDLib couldn't send them, said only if it's still awaited.
+    Scheduled {
+        chat_id: i64,
+        request: u32,
+        messages: Result<Vec<types::Message>, String>,
+    },
+    /// TDLib is done with sending this scheduled message now, sent or not;
+    /// why not comes before it, as [`TgEvent::Error`].
+    ScheduledSent {
+        chat_id: i64,
+        message_id: i64,
+    },
     /// A page of a forum's topics, for request number `request`; `None`
     /// if TDLib couldn't send it.
     Topics {
@@ -198,6 +211,12 @@ pub enum TgEvent {
         chat_id: i64,
         query: String,
         user_ids: Vec<i64>,
+    },
+    /// Your boosts of a supergroup, and how many lift its members' limits.
+    Boosts {
+        supergroup_id: i64,
+        mine: i32,
+        needed: i32,
     },
     /// The commands of a chat's bots, for `/` completion. Failures find
     /// none.
@@ -1046,6 +1065,44 @@ impl Tg {
         });
     }
 
+    /// Fetches a chat's scheduled messages, as [`TgEvent::Scheduled`]
+    /// numbered `request`.
+    pub fn scheduled_messages(&self, chat_id: i64, request: u32) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let messages = functions::get_chat_scheduled_messages(chat_id, client_id)
+                .await
+                .map(|enums::Messages::Messages(found)| {
+                    found.messages.into_iter().flatten().collect()
+                })
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            });
+        });
+    }
+
+    /// Sends a scheduled message now. TDLib deletes the scheduled one
+    /// (`updateDeleteMessages`) and the chat gets it as a new message.
+    pub fn send_scheduled_now(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let sent =
+                functions::edit_message_scheduling_state(chat_id, message_id, None, client_id);
+            if let Err(e) = sent.await {
+                let _ = tx.send(TgEvent::Error(e.message));
+            }
+            let _ = tx.send(TgEvent::ScheduledSent {
+                chat_id,
+                message_id,
+            });
+        });
+    }
+
     /// Asks for messages that mention you, or answer yours, in a chat or
     /// one of a forum's topics: those you haven't seen, or a page of all of
     /// them from a message on, older or newer; or the same of yours with
@@ -1470,7 +1527,7 @@ impl Tg {
     }
 
     /// Sends a message, its Markdown made formatting (see [`markdown`]), as
-    /// a reply to message `reply_to` if given. TDLib first reports it with a
+    /// a reply to `reply_to` if given, with its quote. TDLib first reports it with a
     /// temporary id (`updateNewMessage`), then `updateMessageSendSucceeded`
     /// or `…Failed`; one it refuses outright comes back as
     /// [`TgEvent::Refused`]. In a `secret` chat, links go without a preview
@@ -1481,12 +1538,12 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         text: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         secret: bool,
         schedule_at: Option<i32>,
     ) {
         let content = text_content(markdown(text.clone()), secret);
-        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let send = self.send_message(chat_id, topic, content, reply_to.clone(), schedule_at);
         let tx = self.tx.clone();
         self.task(async move {
             if let Err(e) = send.await {
@@ -1512,14 +1569,14 @@ impl Tg {
         &self,
         chat_id: i64,
         topic: Option<Topic>,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) {
         let content = enums::InputMessageContent::InputMessageDice(types::InputMessageDice {
             emoji: crate::dice::EMOJI.into(),
             clear_draft: true,
         });
-        let send = self.send_message(chat_id, topic, content, reply_to, schedule_at);
+        let send = self.send_message(chat_id, topic, content, reply_to.clone(), schedule_at);
         let tx = self.tx.clone();
         self.task(async move {
             if let Err(e) = send.await {
@@ -1546,7 +1603,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         text: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
     ) {
         let content = text_content(plain(text), false);
         self.send_content(chat_id, topic, content, reply_to, None);
@@ -1557,7 +1614,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         content: enums::InputMessageContent,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) {
         self.spawn(self.send_message(chat_id, topic, content, reply_to, schedule_at));
@@ -1568,7 +1625,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         content: enums::InputMessageContent,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         schedule_at: Option<i32>,
     ) -> impl Future<Output = Result<enums::Message, types::Error>> + Send + 'static {
         let options = schedule_at.map(|send_date| types::MessageSendOptions {
@@ -1580,7 +1637,7 @@ impl Tg {
             )),
             ..Default::default()
         });
-        let reply_to = reply_to.map(reply_to_message);
+        let reply_to = reply_to.as_ref().map(reply_to_message);
         functions::send_message(
             chat_id,
             message_topic(topic),
@@ -1670,7 +1727,7 @@ impl Tg {
         chat_id: i64,
         topic: Option<Topic>,
         sticker: &Sticker,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
     ) {
         let content = enums::InputMessageContent::InputMessageSticker(types::InputMessageSticker {
             sticker: enums::InputFile::Id(types::InputFileId {
@@ -1813,7 +1870,7 @@ impl Tg {
         topic: Option<Topic>,
         groups: Vec<Vec<Upload>>,
         caption: String,
-        reply_to: Option<i64>,
+        reply_to: Option<Reply>,
         as_files: bool,
     ) {
         let tx = self.tx.clone();
@@ -1835,7 +1892,7 @@ impl Tg {
                     .map(|upload| upload.content(caption.take()))
                     .collect();
                 let answers = reply_id.take();
-                let reply_to = answers.map(reply_to_message);
+                let reply_to = answers.as_ref().map(reply_to_message);
                 let result = if contents.len() == 1 {
                     let content = contents.remove(0);
                     let topic = message_topic(topic);
@@ -2081,6 +2138,24 @@ impl Tg {
                 query,
                 user_ids,
             });
+        });
+    }
+
+    /// Asks how much you boosted a supergroup, as [`TgEvent::Boosts`]. A
+    /// failure says nothing: Telegram then decides what you may send.
+    pub fn boosts(&self, supergroup_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            if let Ok(enums::SupergroupFullInfo::SupergroupFullInfo(info)) =
+                functions::get_supergroup_full_info(supergroup_id, client_id).await
+            {
+                let _ = tx.send(TgEvent::Boosts {
+                    supergroup_id,
+                    mine: info.my_boost_count,
+                    needed: info.unrestrict_boost_count,
+                });
+            }
         });
     }
 
@@ -2590,10 +2665,13 @@ impl Tg {
     /// Sends messages Telegram didn't take again. TDLib deletes the ones
     /// that failed and sends new ones (`updateNewMessage`).
     pub fn resend(&self, chat_id: i64, message_ids: Vec<i64>) {
+        // An empty quote drops one Telegram refused; none at all keeps it.
+        // TDLib reads it only then, and only for a single message.
+        let no_quote = types::InputTextQuote::default();
         self.spawn(functions::resend_messages(
             chat_id,
             message_ids,
-            None,
+            Some(no_quote),
             0,
             self.client_id,
         ));
@@ -2691,8 +2769,8 @@ pub struct Unsent {
     pub files: Vec<String>,
     /// Their photos were to go as files (Ctrl-t).
     pub as_files: bool,
-    /// The message it answered.
-    pub reply_to: Option<i64>,
+    /// The message it answered, and what it quoted.
+    pub reply_to: Option<Reply>,
 }
 
 /// A file to send, and how Telegram shows it.
@@ -3038,10 +3116,116 @@ fn set_draft(keep: draft::Keep, client_id: i32) -> impl Future<Output = Result<(
     )
 }
 
-pub fn reply_to_message(message_id: i64) -> enums::InputMessageReplyTo {
+/// The message a new one answers, and the part of its text it quotes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub id: i64,
+    pub quote: Option<Quote>,
+}
+
+/// Part of a message's text a reply quotes: its words exactly as Telegram
+/// has them, with the formatting a quote keeps, and where they start in
+/// that text, in UTF-16 code units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    pub text: types::FormattedText,
+    pub position: i32,
+}
+
+/// The longest quote Telegram takes, in UTF-16 units: TDLib's
+/// `message_reply_quote_length_max`, which it doesn't check itself.
+pub const MAX_QUOTE: usize = 1024;
+
+impl Quote {
+    /// `words` as a quote of `text`, with the formatting a quote keeps, if
+    /// `text` has them at `position`.
+    pub fn of(text: &types::FormattedText, words: &str, position: i32) -> Option<Self> {
+        let start = usize::try_from(position).ok()?;
+        let units = words.encode_utf16();
+        let length = units.clone().count();
+        if !(text.text.encode_utf16().skip(start).take(length)).eq(units) {
+            return None;
+        }
+        let end = position.checked_add(i32::try_from(length).ok()?)?;
+        let entities = text.entities.iter().filter_map(|e| {
+            use enums::TextEntityType as T;
+            let e_end = e.offset.saturating_add(e.length);
+            let (from, to) = (e.offset.max(position), e_end.min(end));
+            let kept = match e.r#type {
+                T::Bold | T::Italic | T::Underline | T::Strikethrough | T::Spoiler => true,
+                // Half an emoji is no emoji.
+                T::CustomEmoji(_) => (from, to) == (e.offset, e_end),
+                _ => false,
+            };
+            (kept && from < to).then(|| types::TextEntity {
+                offset: from - position,
+                length: to - from,
+                r#type: e.r#type.clone(),
+            })
+        });
+        Some(Self {
+            text: types::FormattedText {
+                text: words.to_string(),
+                entities: entities.collect(),
+            },
+            position,
+        })
+    }
+
+    /// This quote as the message's `text` has it now, formatted as it is
+    /// there; None once its words moved or are gone.
+    pub fn now(&self, text: Option<&types::FormattedText>) -> Option<Self> {
+        let (text, words) = (text?, &self.text.text);
+        Self::of(text, words, self.position).or_else(|| {
+            // TDLib trims the spaces a quote from another device starts
+            // with, but gives the position they were at.
+            let start = usize::try_from(self.position).ok()?;
+            let space = |&unit: &u16| char::from_u32(unit.into()).is_some_and(char::is_whitespace);
+            let spaces = text.text.encode_utf16().skip(start).take_while(space);
+            let words_at = start.checked_add(spaces.count())?;
+            Self::of(text, words, i32::try_from(words_at).ok()?)
+        })
+    }
+}
+
+impl Reply {
+    /// Message `id`, quoting nothing.
+    pub fn to(id: i64) -> Self {
+        Self { id, quote: None }
+    }
+
+    /// Both answer the same message and quote the same words of it. TDLib
+    /// adds the links and mentions it finds to a quote's formatting.
+    pub fn same(&self, other: &Self) -> bool {
+        let words = |r: &Self| {
+            let quote = r.quote.as_ref();
+            quote.map(|q| (q.text.text.clone(), q.position))
+        };
+        self.id == other.id && words(self) == words(other)
+    }
+
+    /// What a draft from TDLib answers, if a message of its own chat.
+    pub fn of(reply_to: &enums::InputMessageReplyTo) -> Option<Self> {
+        let enums::InputMessageReplyTo::Message(r) = reply_to else {
+            return None;
+        };
+        Some(Self {
+            id: r.message_id,
+            quote: r.quote.as_ref().map(|q| Quote {
+                text: q.text.clone(),
+                position: q.position,
+            }),
+        })
+    }
+}
+
+pub fn reply_to_message(reply: &Reply) -> enums::InputMessageReplyTo {
     enums::InputMessageReplyTo::Message(types::InputMessageReplyToMessage {
-        message_id,
-        quote: None,
+        message_id: reply.id,
+        quote: reply.quote.as_ref().map(|q| types::InputTextQuote {
+            text: q.text.clone(),
+            position: q.position,
+        }),
         checklist_task_id: 0,
     })
 }
@@ -3091,6 +3275,44 @@ pub fn quiet() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_tells_telegram_the_part_it_quotes() {
+        let quote = Quote {
+            text: plain("ga cũ".into()),
+            position: 20,
+        };
+        let quoting = Reply {
+            id: 5,
+            quote: Some(quote),
+        };
+        let enums::InputMessageReplyTo::Message(sent) = reply_to_message(&quoting) else {
+            panic!("a message of this chat");
+        };
+        assert_eq!(sent.message_id, 5);
+        let sent = sent.quote.expect("quoted");
+        assert_eq!((sent.text.text.as_str(), sent.position), ("ga cũ", 20));
+
+        let enums::InputMessageReplyTo::Message(sent) = reply_to_message(&Reply::to(5)) else {
+            panic!("a message of this chat");
+        };
+        assert!(sent.quote.is_none());
+    }
+
+    #[test]
+    fn a_quote_is_found_past_the_spaces_tdlib_trimmed_but_no_further() {
+        let text = plain("meet at the \n old station, old friend".into());
+        let quote = |position| Quote {
+            text: plain("old".into()),
+            position,
+        };
+        let now = |position| quote(position).now(Some(&text)).map(|q| q.position);
+        assert_eq!(now(14), Some(14));
+        assert_eq!(now(11), Some(14), "where its spaces started");
+        assert_eq!(now(8), None, "words in between: it moved");
+        assert_eq!(now(15), None, "nor to the next one like it");
+        assert_eq!((now(-1), now(900)), (None, None));
+    }
 
     fn socks(port: i32) -> types::Proxy {
         types::Proxy {

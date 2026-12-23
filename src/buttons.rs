@@ -15,8 +15,9 @@ pub enum Press {
     /// Sends this data to the bot, which may answer with a note, an alert
     /// or a link, and often changes its message.
     Callback(String),
-    /// Opens a web link, asking first: a button's words are cut to fit, so
-    /// even ones that look like the address may not be all of it.
+    /// Opens a web link, asking first unless it's a t.me one that opens in
+    /// tuigram: a button's words are cut to fit, so even ones that look like
+    /// the address may not be all of it.
     Open(Link),
     /// Opens a `tg:` link in tuigram, if it leads to a chat.
     Telegram(String),
@@ -29,7 +30,7 @@ pub enum Press {
     /// The message's file, listed after the buttons.
     File(MediaFile),
     /// Asks the bot for its game, which it answers with the game's page:
-    /// a link, which asks before opening like any other.
+    /// a link, which always asks before opening.
     Game,
     /// Opens the bot's web app in the browser, asking first. The button's
     /// address: TDLib adds who you are to it, signed for the bot.
@@ -57,6 +58,10 @@ impl Button {
             Press::Callback(_) => lang::f(
                 "Presses \"{label}\": the bot decides what happens",
                 &[("label", &self.label)],
+            ),
+            Press::Open(link) if crate::picker::telegram_link(&link.url) => lang::f(
+                "Opens {url} in tuigram if it can, else in your browser, asking first",
+                &[("url", &link.url)],
             ),
             Press::Open(link) => {
                 let host = link_host(&link.url).unwrap_or_else(|| link.url.clone());
@@ -168,8 +173,9 @@ fn reply_button(label: String, kind: &KeyboardButtonType) -> Button {
     Button { label, press }
 }
 
-/// A button's link: a web link, which always asks first, or a `tg:` link.
-/// Anything else (a local file, an app's scheme) can't be pressed.
+/// A button's link: a web link, which asks first unless it's a t.me one that
+/// opens in tuigram, or a `tg:` link. Anything else (a local file, an app's
+/// scheme) can't be pressed.
 fn link(label: &str, url: &str) -> Press {
     let url = text::clean(url);
     let url = url.trim();
@@ -354,6 +360,7 @@ mod tests {
                 url("Chat", "tg://resolve?domain=x"),
             ],
             vec![inline("Play", InlineKeyboardButtonType::CallbackGame)],
+            vec![url("Channel", "https://t.me/durov")],
         ]);
         assert!(!keyboard.reply);
         let row = |i: usize| &keyboard.rows[i];
@@ -373,6 +380,10 @@ mod tests {
         assert_eq!(
             row(2)[0].describe(),
             "Opens example.com in your browser, asking first"
+        );
+        assert_eq!(
+            row(5)[0].describe(),
+            "Opens https://t.me/durov in tuigram if it can, else in your browser, asking first"
         );
         assert!(!row(3)[0].works(), "only web links");
         assert_eq!(

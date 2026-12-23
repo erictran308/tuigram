@@ -2363,6 +2363,7 @@ mod tests {
             date,
             text: text.into(),
             source_text: text.into(),
+            quotable: None,
             preview: None,
             file: None,
             photo: None,

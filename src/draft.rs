@@ -2,7 +2,7 @@
 //! forum topic, as its draft: the composer has it again when you come back,
 //! here or on your other devices, and the chat list shows it.
 
-use tdlib_rs::enums::{InputMessageContent, InputMessageReplyTo};
+use tdlib_rs::enums::InputMessageContent;
 use tdlib_rs::types::{DraftMessage, FormattedText, InputMessageText};
 
 use crate::messages::one_line;
@@ -13,8 +13,8 @@ use crate::tg;
 pub struct Draft {
     /// What the composer shows: Markdown, as it was typed.
     pub text: String,
-    /// The message it answers.
-    pub reply_to: Option<i64>,
+    /// The message it answers, and what it quotes.
+    pub reply_to: Option<tg::Reply>,
     /// What Telegram was given for `text`, to tell TDLib's echo of a draft
     /// saved here from one written elsewhere.
     formatted: FormattedText,
@@ -30,7 +30,7 @@ pub struct Keep {
 impl Draft {
     /// A draft written here, its Markdown made formatting as when it's
     /// sent; `None` for nothing written, which clears it.
-    pub fn new(text: &str, reply_to: Option<i64>) -> Option<Self> {
+    pub fn new(text: &str, reply_to: Option<tg::Reply>) -> Option<Self> {
         if text.trim().is_empty() {
             return None;
         }
@@ -49,11 +49,12 @@ impl Draft {
         let InputMessageContent::InputMessageText(input) = &draft.input_message_text else {
             return None;
         };
-        let reply_to = match &draft.reply_to {
-            Some(InputMessageReplyTo::Message(r)) => Some(r.message_id),
-            _ => None,
+        let reply_to = draft.reply_to.as_ref().and_then(tg::Reply::of);
+        let same_reply = |k: &Draft| match (&k.reply_to, &reply_to) {
+            (Some(kept), Some(echoed)) => kept.same(echoed),
+            (kept, echoed) => kept.is_none() && echoed.is_none(),
         };
-        if let Some(kept) = kept.filter(|k| k.formatted == input.text && k.reply_to == reply_to) {
+        if let Some(kept) = kept.filter(|k| k.formatted == input.text && same_reply(k)) {
             return Some(kept.clone());
         }
         let text = tg::to_markdown(&input.text)
@@ -68,7 +69,7 @@ impl Draft {
     /// What `setChatDraftMessage` takes.
     pub fn message(&self) -> DraftMessage {
         DraftMessage {
-            reply_to: self.reply_to.map(tg::reply_to_message),
+            reply_to: self.reply_to.as_ref().map(tg::reply_to_message),
             date: 0,
             input_message_text: InputMessageContent::InputMessageText(InputMessageText {
                 text: self.formatted.clone(),
@@ -88,7 +89,7 @@ impl Draft {
 
 #[cfg(test)]
 mod tests {
-    use tdlib_rs::enums::TextEntityType;
+    use tdlib_rs::enums::{InputMessageReplyTo, TextEntityType};
     use tdlib_rs::types::TextEntity;
 
     use super::*;
@@ -96,10 +97,10 @@ mod tests {
     #[test]
     fn nothing_written_is_no_draft() {
         tg::quiet();
-        assert_eq!(Draft::new(" \n ", Some(4)), None);
-        let draft = Draft::new("see you **at 5**", Some(4)).unwrap();
+        assert_eq!(Draft::new(" \n ", Some(tg::Reply::to(4))), None);
+        let draft = Draft::new("see you **at 5**", Some(tg::Reply::to(4))).unwrap();
         assert_eq!(draft.text, "see you **at 5**");
-        assert_eq!(draft.reply_to, Some(4));
+        assert_eq!(draft.reply_to, Some(tg::Reply::to(4)));
         assert_eq!(draft.snippet(), "see you **at 5**");
     }
 
@@ -108,14 +109,55 @@ mod tests {
         tg::quiet();
         // Markdown that isn't closed stays as typed, which TDLib could
         // write back otherwise.
-        let kept = Draft::new("2 * 3 = __6", Some(9)).unwrap();
+        let kept = Draft::new("2 * 3 = __6", Some(tg::Reply::to(9))).unwrap();
         let echo = kept.message();
         assert_eq!(Draft::of(Some(&echo), Some(&kept)), Some(kept.clone()));
         // Told it answers another message, it's a new draft.
         let mut moved = kept.message();
-        moved.reply_to = Some(tg::reply_to_message(10));
+        moved.reply_to = Some(tg::reply_to_message(&tg::Reply::to(10)));
         let other = Draft::of(Some(&moved), Some(&kept)).unwrap();
-        assert_eq!(other.reply_to, Some(10));
+        assert_eq!(other.reply_to, Some(tg::Reply::to(10)));
+    }
+
+    #[test]
+    fn a_draft_keeps_the_quote_of_its_reply() {
+        tg::quiet();
+        let quote = tg::Quote {
+            text: tg::plain("old station".into()),
+            position: 12,
+        };
+        let reply = tg::Reply {
+            id: 9,
+            quote: Some(quote.clone()),
+        };
+        let kept = Draft::new("see you there", Some(reply.clone())).unwrap();
+        let saved = kept.message();
+        let Some(InputMessageReplyTo::Message(sent)) = &saved.reply_to else {
+            panic!("no reply saved");
+        };
+        let sent = sent.quote.as_ref().expect("the quote is saved");
+        assert_eq!(
+            (sent.text.text.as_str(), sent.position),
+            ("old station", 12)
+        );
+        assert_eq!(Draft::of(Some(&saved), Some(&kept)), Some(kept.clone()));
+        // TDLib marks the links and mentions it finds in a quote.
+        let mut marked = kept.message();
+        let Some(InputMessageReplyTo::Message(r)) = &mut marked.reply_to else {
+            panic!("no reply saved");
+        };
+        r.quote.as_mut().unwrap().text.entities = vec![TextEntity {
+            offset: 0,
+            length: 3,
+            r#type: TextEntityType::Url,
+        }];
+        assert_eq!(Draft::of(Some(&marked), Some(&kept)), Some(kept.clone()));
+        let elsewhere = Draft::of(Some(&saved), None).unwrap();
+        assert_eq!(
+            elsewhere.reply_to,
+            Some(reply),
+            "one from another device too"
+        );
     }
 
     #[test]

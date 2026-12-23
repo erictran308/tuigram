@@ -27,6 +27,41 @@ use crate::secret::Secret;
 use crate::service::Service;
 use crate::text;
 
+/// Muted for good: TDLib takes anything past a year as forever.
+pub const MUTE_FOREVER: i32 = i32::MAX;
+
+/// What `m` offers, as Telegram's apps do: seconds, and their words.
+pub const MUTE_FOR: [(i32, &str); 4] = [
+    (3600, lang::key("For 1 hour")),
+    (8 * 3600, lang::key("For 8 hours")),
+    (2 * 24 * 3600, lang::key("For 2 days")),
+    (MUTE_FOREVER, lang::key("Forever")),
+];
+
+/// `m` on a chat that isn't muted: how long to mute it for.
+pub struct MuteMenu {
+    /// The chat it mutes, whatever the list's cursor is on by then.
+    pub chat_id: i64,
+    /// Index into [`MUTE_FOR`].
+    pub selected: usize,
+}
+
+impl MuteMenu {
+    /// On "Forever", what one tap on mute does in Telegram's apps, so `m`
+    /// and Enter out of habit mute as `m` alone used to.
+    pub fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            selected: MUTE_FOR.len() - 1,
+        }
+    }
+
+    /// The chat to mute, and for how many seconds.
+    pub fn choice(&self) -> (i64, i32) {
+        (self.chat_id, MUTE_FOR[self.selected].0)
+    }
+}
+
 pub struct Chat {
     pub title: String,
     /// Channel posts all come from the channel, so they show no sender name.
@@ -69,7 +104,7 @@ pub struct Chat {
     /// The person or group the chat is with, for its [`Badge`].
     pub peer: Option<Peer>,
     /// How the chat notifies, which `m` changes the mute of.
-    notifications: ChatNotificationSettings,
+    pub notifications: ChatNotificationSettings,
     /// TDLib's id for the secret chat this is; see [`Chats::secret`].
     pub secret_id: Option<i32>,
     /// Seconds messages last: once seen in a secret chat, once sent in
@@ -300,6 +335,9 @@ pub struct Chats {
     /// Groups where your status changes what you may send: anything as the
     /// owner or an admin, less than other members when restricted.
     own_rights: HashMap<Peer, Own>,
+    /// Whether you boosted a supergroup enough that what it lets its
+    /// members do doesn't hold you back, once TDLib said.
+    boosted: HashMap<i64, bool>,
     /// Groups you're an anonymous admin of: what you send there goes out as
     /// the group.
     anonymous: HashSet<Peer>,
@@ -847,14 +885,14 @@ impl Chats {
         mute_for > 0
     }
 
-    /// The chat's notification settings with it muted for good, or not at
-    /// all, everything else as it was.
-    pub fn with_mute(&self, chat_id: i64, mute: bool) -> Option<ChatNotificationSettings> {
+    /// The chat's notification settings with it muted for `mute_for`
+    /// seconds (0 unmutes it, [`MUTE_FOREVER`] mutes it for good),
+    /// everything else as it was.
+    pub fn with_mute(&self, chat_id: i64, mute_for: i32) -> Option<ChatNotificationSettings> {
         let chat = self.by_id.get(&chat_id)?;
         Some(ChatNotificationSettings {
             use_default_mute_for: false,
-            // TDLib takes anything past a year as forever.
-            mute_for: if mute { i32::MAX } else { 0 },
+            mute_for,
             ..chat.notifications.clone()
         })
     }
@@ -939,6 +977,18 @@ impl Chats {
         }
     }
 
+    /// Your boosts of a supergroup and how many lift its members' limits, 0
+    /// for never, from its full info.
+    pub fn set_boosts(&mut self, supergroup_id: i64, mine: i32, needed: i32) {
+        self.boosted
+            .insert(supergroup_id, needed > 0 && mine >= needed);
+    }
+
+    /// Whether [`Chats::set_boosts`] was told of the supergroup.
+    pub fn boosts_known(&self, supergroup_id: i64) -> bool {
+        self.boosted.contains_key(&supergroup_id)
+    }
+
     /// Who what you send in chat `chat_id` goes out as: TDLib's pick, from
     /// `updateChatMessageSender`. `None` where it's for TDLib to decide.
     pub fn set_send_as(&mut self, chat_id: i64, sender: Option<Sender>) {
@@ -997,14 +1047,32 @@ impl Chats {
     /// a channel you only read, or a group whose admins keep them from its
     /// members or from you.
     pub fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+        // Until your boosts are known, Telegram decides, as TDLib lets it.
+        self.barred(chat_id, kinds, false)
+    }
+
+    /// Whether a sticker or a die is sure to be taken in the chat. Until
+    /// your boosts of a group are known, what its members may send decides.
+    pub fn takes_extras(&self, chat_id: i64) -> bool {
+        self.barred(chat_id, &[What::Extra], true).is_none()
+    }
+
+    /// `unknown`: whether its members' limits hold you back in a supergroup
+    /// whose boosts aren't known.
+    fn barred(&self, chat_id: i64, kinds: &[What], unknown: bool) -> Option<String> {
         if self.read_only(chat_id) {
             return Some(lang::t("Only the channel's admins post in it").into());
         }
         let chat = self.by_id.get(&chat_id).filter(|c| !c.is_channel)?;
         let group =
             (chat.peer).filter(|peer| matches!(peer, Peer::BasicGroup(_) | Peer::Supergroup(_)))?;
+        let held_back = match group {
+            Peer::Supergroup(id) => self.boosted.get(&id).map_or(unknown, |boosted| !boosted),
+            _ => true,
+        };
+        let members = held_back.then_some(&chat.members_may);
         let now = chrono::Utc::now().timestamp();
-        rights::barred(&chat.members_may, self.own_rights.get(&group), kinds, now)
+        rights::barred(members, self.own_rights.get(&group), kinds, now)
     }
 
     /// Telegram makes links to messages only in supergroups and channels.
@@ -1014,7 +1082,7 @@ impl Chats {
     }
 
     /// The chat is a channel you only read; posting is refused.
-    fn read_only(&self, chat_id: i64) -> bool {
+    pub fn read_only(&self, chat_id: i64) -> bool {
         match self.by_id.get(&chat_id).and_then(|c| c.peer) {
             Some(Peer::Supergroup(id)) => self.read_only.contains(&id),
             _ => false,
@@ -1801,9 +1869,11 @@ mod tests {
         list.set_default_mute(&NotificationSettingsScope::GroupChats, i32::MAX);
         assert!(list.muted(2), "groups are muted by default now");
 
-        let unmute = list.with_mute(1, false).unwrap();
+        let unmute = list.with_mute(1, 0).unwrap();
         assert!(!unmute.use_default_mute_for && unmute.mute_for == 0);
-        assert_eq!(list.with_mute(2, true).unwrap().mute_for, i32::MAX);
+        let for_good = list.with_mute(2, MUTE_FOREVER).unwrap();
+        assert!(!for_good.use_default_mute_for && for_good.mute_for == i32::MAX);
+        assert_eq!(list.with_mute(2, 28800).unwrap().mute_for, 28800);
     }
 
     #[test]

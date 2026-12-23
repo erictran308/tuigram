@@ -9,3 +9,6 @@ src/credentials.rs
 /.agents/
 /.claude/
 /skills-lock.json
+# The maintainer's own release process.
+/docs/internals/releasing.md
+/CLAUDE.local.md
