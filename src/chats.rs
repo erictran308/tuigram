@@ -26,6 +26,41 @@ use crate::secret::Secret;
 use crate::service::Service;
 use crate::text;
 
+/// Muted for good: TDLib takes anything past a year as forever.
+pub const MUTE_FOREVER: i32 = i32::MAX;
+
+/// What `m` offers, as Telegram's apps do: seconds, and their words.
+pub const MUTE_FOR: [(i32, &str); 4] = [
+    (3600, lang::key("For 1 hour")),
+    (8 * 3600, lang::key("For 8 hours")),
+    (2 * 24 * 3600, lang::key("For 2 days")),
+    (MUTE_FOREVER, lang::key("Forever")),
+];
+
+/// `m` on a chat that isn't muted: how long to mute it for.
+pub struct MuteMenu {
+    /// The chat it mutes, whatever the list's cursor is on by then.
+    pub chat_id: i64,
+    /// Index into [`MUTE_FOR`].
+    pub selected: usize,
+}
+
+impl MuteMenu {
+    /// On "Forever", what one tap on mute does in Telegram's apps, so `m`
+    /// and Enter out of habit mute as `m` alone used to.
+    pub fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            selected: MUTE_FOR.len() - 1,
+        }
+    }
+
+    /// The chat to mute, and for how many seconds.
+    pub fn choice(&self) -> (i64, i32) {
+        (self.chat_id, MUTE_FOR[self.selected].0)
+    }
+}
+
 pub struct Chat {
     pub title: String,
     /// Channel posts all come from the channel, so they show no sender name.
@@ -68,7 +103,7 @@ pub struct Chat {
     /// The person or group the chat is with, for its [`Badge`].
     pub peer: Option<Peer>,
     /// How the chat notifies, which `m` changes the mute of.
-    notifications: ChatNotificationSettings,
+    pub notifications: ChatNotificationSettings,
     /// TDLib's id for the secret chat this is; see [`Chats::secret`].
     pub secret_id: Option<i32>,
     /// Seconds messages last: once seen in a secret chat, once sent in
@@ -848,14 +883,14 @@ impl Chats {
         mute_for > 0
     }
 
-    /// The chat's notification settings with it muted for good, or not at
-    /// all, everything else as it was.
-    pub fn with_mute(&self, chat_id: i64, mute: bool) -> Option<ChatNotificationSettings> {
+    /// The chat's notification settings with it muted for `mute_for`
+    /// seconds (0 unmutes it, [`MUTE_FOREVER`] mutes it for good),
+    /// everything else as it was.
+    pub fn with_mute(&self, chat_id: i64, mute_for: i32) -> Option<ChatNotificationSettings> {
         let chat = self.by_id.get(&chat_id)?;
         Some(ChatNotificationSettings {
             use_default_mute_for: false,
-            // TDLib takes anything past a year as forever.
-            mute_for: if mute { i32::MAX } else { 0 },
+            mute_for,
             ..chat.notifications.clone()
         })
     }
@@ -1784,9 +1819,11 @@ mod tests {
         list.set_default_mute(&NotificationSettingsScope::GroupChats, i32::MAX);
         assert!(list.muted(2), "groups are muted by default now");
 
-        let unmute = list.with_mute(1, false).unwrap();
+        let unmute = list.with_mute(1, 0).unwrap();
         assert!(!unmute.use_default_mute_for && unmute.mute_for == 0);
-        assert_eq!(list.with_mute(2, true).unwrap().mute_for, i32::MAX);
+        let for_good = list.with_mute(2, MUTE_FOREVER).unwrap();
+        assert!(!for_good.use_default_mute_for && for_good.mute_for == i32::MAX);
+        assert_eq!(list.with_mute(2, 28800).unwrap().mute_for, 28800);
     }
 
     #[test]

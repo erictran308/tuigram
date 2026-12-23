@@ -17,7 +17,7 @@ use crate::app::{
 };
 use crate::attach::{self, Attachment, Kind};
 use crate::buttons::ButtonMenu;
-use crate::chats::{Badge, Chat, SendsAs};
+use crate::chats::{Badge, Chat, Chats, MUTE_FOR, MuteMenu, SendsAs};
 use crate::chime::Sounds;
 use crate::complete::Completion;
 use crate::config;
@@ -889,6 +889,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         let current = app.chats.auto_delete(menu.chat_id);
         let with = app.chats.title(menu.chat_id).unwrap_or_default();
         draw_timer(frame, chat_area, menu, with, current, colors);
+    }
+    if let Some(menu) = &app.mute_menu {
+        draw_mute(frame, chat_area, menu, &app.chats, colors);
     }
     if let Some(key) = &app.key_view {
         draw_key(frame, chat_area, key, colors);
@@ -2043,6 +2046,18 @@ fn confirm_verdict(badge: Badge) -> &'static str {
     }
 }
 
+/// [`confirm_verdict`] on rows of its own, a warning in the error color.
+fn verdict_lines(badge: Badge, room: usize, colors: &Colors) -> Vec<Line<'static>> {
+    let style = match badge {
+        Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
+        Badge::Official => Style::new().fg(colors.accent),
+    };
+    confirm_rows(confirm_verdict(badge), room, usize::MAX)
+        .into_iter()
+        .map(|row| Line::styled(format!(" {row}"), style))
+        .collect()
+}
+
 /// Columns a [`Confirm`] takes in `area`.
 fn confirm_width(area: Rect, confirm: &Confirm) -> u16 {
     let site = confirm.site.as_ref();
@@ -2076,13 +2091,7 @@ fn confirm_lines(area: Rect, confirm: &Confirm, colors: &Colors) -> Option<Vec<L
     // What Telegram says about the chat goes first, on a line of its own,
     // so a long name can't push it out of sight or pose as it.
     if let Some(badge) = confirm.badge {
-        let style = match badge {
-            Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
-            Badge::Official => Style::new().fg(colors.accent),
-        };
-        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
-            lines.push(Line::styled(format!(" {row}"), style));
-        }
+        lines.extend(verdict_lines(badge, room, colors));
     }
     let mut site = site_lines(confirm, room).into_iter();
     for (i, line) in confirm.lines.iter().enumerate() {
@@ -2373,6 +2382,62 @@ fn draw_timer(
                 Span::from(mark).fg(colors.accent),
                 Span::from(secret::timer_words(seconds)),
             ]))
+        })
+        .collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(colors.selection)),
+        list,
+        &mut ListState::default().with_selected(Some(menu.selected)),
+    );
+}
+
+/// The `m` popup: the chat, under what Telegram says about it as a
+/// [`Confirm`] has it, then how long to mute it for.
+fn draw_mute(frame: &mut Frame, area: Rect, menu: &MuteMenu, chats: &Chats, colors: &Colors) {
+    let title = lang::t(" Mute notifications ");
+    let keys = lang::t(" `Enter` mute · `Esc` cancel ");
+    let badge = chats.badge(menu.chat_id);
+    let name = crate::messages::one_line(chats.title(menu.chat_id).unwrap_or_default());
+    // Wide enough for the whole name: two chats' may differ only at the end.
+    let longest = [
+        title.width(),
+        hint_width(keys),
+        name.width(),
+        badge.map_or(0, |b| confirm_verdict(b).width()),
+    ];
+    let wanted = longest.into_iter().max().unwrap_or(0) + 4;
+    let width = wanted.max(36).min(usize::from(area.width)) as u16;
+    let room = confirm_room(width);
+    // Rows left by the borders and one choice. The name takes the last of
+    // them: Enter mutes that chat, wherever the list's cursor went since.
+    let about_rows = usize::from(area.height).saturating_sub(3);
+    let mut lines = Vec::new();
+    if let Some(badge) = badge {
+        lines.extend(verdict_lines(badge, room, colors));
+        lines.truncate(about_rows.saturating_sub(1));
+    }
+    lines.push(Line::from(format!(" {}", truncate(&name, room))).bold());
+    lines.push(Line::default());
+    let rows = MUTE_FOR.len() as u16;
+    let popup = center(area, width, lines.len() as u16 + rows + 2);
+    let block = popup_block(title, keys, colors);
+    let inner = block.inner(popup);
+    frame.render_widget(Cover, popup);
+    frame.render_widget(block, popup);
+    // The choice under the cursor always shows: Enter would mute by it.
+    let [about, list] =
+        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Min(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(lines), about);
+    let items: Vec<ListItem> = MUTE_FOR
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, words))| {
+            let bar = if i == menu.selected {
+                Span::from("▌").fg(colors.accent)
+            } else {
+                Span::from(" ")
+            };
+            ListItem::new(Line::from(vec![bar, Span::from(lang::t(words))]))
         })
         .collect();
     frame.render_stateful_widget(
@@ -3508,6 +3573,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
         _ if app.timer_menu.is_some() => (
             normal,
             lang::t("  `j/k` choose · `Enter` set the timer · `Esc` cancel"),
+        ),
+        _ if app.mute_menu.is_some() => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` mute for that long · `Esc` cancel"),
         ),
         _ if app.key_view.is_some() => (normal, lang::t("  `Enter` or `Esc` close")),
         _ if app

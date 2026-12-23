@@ -74,8 +74,8 @@ pub fn moment<Tz: TimeZone>(zone: &Tz, at: NaiveDateTime) -> Option<DateTime<Tz>
     }
 }
 
-/// How the status bar names the moment `at` a message was scheduled for:
-/// its time of day, after its date unless that's today.
+/// How the status bar names the moment `at`, when a scheduled message goes
+/// or a mute ends: its time of day, after its date unless that's today.
 pub fn describe<Tz: TimeZone>(at: i32, now: &DateTime<Tz>) -> String {
     let Some(at) = now.timezone().timestamp_opt(at.into(), 0).single() else {
         return String::new();

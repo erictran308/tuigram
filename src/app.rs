@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
-use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
+use crate::chats::{Badge, Chat, Chats, List, MUTE_FOR, MuteMenu, Peer, Presence};
 use crate::chime::{Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
@@ -157,6 +157,7 @@ enum Layer {
     Pinned,
     Scheduled,
     Timer,
+    Mute,
     Info,
     Seen,
     WhoReacted,
@@ -168,6 +169,48 @@ enum Layer {
     Stickers,
     Insert,
     Normal,
+}
+
+impl Layer {
+    /// A key that isn't the one it looks like, where taking it for that one
+    /// would act: a letter with Ctrl or Alt, or Alt-Enter, which is also what
+    /// Esc and Enter that arrive together read as. Only the composer has an
+    /// Alt-Enter of its own.
+    fn ignores(self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char(_) => with_ctrl_or_alt(key) && self.takes_letters_alone(),
+            KeyCode::Enter => {
+                key.modifiers.contains(KeyModifiers::ALT)
+                    && !matches!(self, Layer::Login | Layer::Insert | Layer::Normal)
+            }
+            _ => false,
+        }
+    }
+
+    /// Popups where a letter alone acts, on Telegram or outside tuigram, and
+    /// none goes with Ctrl or Alt: one pressed with either
+    /// ([`with_ctrl_or_alt`]) must do nothing.
+    fn takes_letters_alone(self) -> bool {
+        matches!(
+            self,
+            Layer::Confirm
+                | Layer::Delete
+                | Layer::Vote
+                | Layer::Pin
+                | Layer::Pinned
+                | Layer::Timer
+                | Layer::Mute
+                | Layer::Menu
+        )
+    }
+}
+
+/// Ctrl-l (redraw) or Ctrl-y (scroll) pressed out of habit, or Esc and a
+/// letter that arrived together, which terminals without the kitty keyboard
+/// protocol can't tell from Alt with that letter: not the letter alone.
+fn with_ctrl_or_alt(key: KeyEvent) -> bool {
+    key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 pub enum LoginStep {
@@ -1171,6 +1214,8 @@ pub struct App {
     pub media_columns: usize,
     /// `:timer`: how long messages in a secret chat last.
     pub timer_menu: Option<TimerMenu>,
+    /// `m` on a chat that isn't muted: how long to mute it for.
+    pub mute_menu: Option<MuteMenu>,
     /// `:key`: a secret chat's key, to compare.
     pub key_view: Option<KeyView>,
     /// Enter on a photo: it, as big as the window allows.
@@ -1406,6 +1451,7 @@ impl App {
             media_menu: None,
             media_columns: search::GRID_DEFAULT_COLUMNS,
             timer_menu: None,
+            mute_menu: None,
             key_view: None,
             photo_view: None,
             video_view: None,
@@ -1560,13 +1606,7 @@ impl App {
             {
                 self.toast = None;
             }
-            self.chats.refresh();
-            if self
-                .selected
-                .is_none_or(|id| !self.chats.ids().contains(&id))
-            {
-                self.selected = self.chats.ids().first().copied();
-            }
+            self.follow_the_list();
             self.cover_unseen();
             // Sixel and iTerm2 pictures stay on screen until every cell of
             // them is drawn over, which tmux may skip for blank ones: the
@@ -3143,7 +3183,11 @@ impl App {
             }
             _ => key,
         };
-        match self.layer() {
+        let layer = self.layer();
+        if layer.ignores(key) {
+            return;
+        }
+        match layer {
             Layer::Login => self.on_login_key(key),
             Layer::Confirm => self.on_confirm_key(key),
             Layer::Notice => {
@@ -3172,6 +3216,7 @@ impl App {
             Layer::Pinned => self.on_pinned_key(key),
             Layer::Scheduled => self.on_scheduled_key(key, ctrl),
             Layer::Timer => self.on_timer_key(key),
+            Layer::Mute => self.on_mute_key(key),
             Layer::Info => self.on_info_key(key, ctrl),
             Layer::Seen => self.on_seen_key(key, ctrl),
             Layer::WhoReacted => self.on_reacted_key(key),
@@ -3392,6 +3437,7 @@ impl App {
             (self.pinned_menu.is_some(), Layer::Pinned),
             (self.scheduled_menu.is_some(), Layer::Scheduled),
             (self.timer_menu.is_some(), Layer::Timer),
+            (self.mute_menu.is_some(), Layer::Mute),
             (self.chat_info.is_some(), Layer::Info),
             (self.seen.is_some(), Layer::Seen),
             (self.who_reacted.is_some(), Layer::WhoReacted),
@@ -6175,6 +6221,7 @@ impl App {
         self.notice = None;
         self.settings_menu = None;
         self.picker = None;
+        self.mute_menu = None;
     }
 
     /// Closes the popups about the open chat and its messages, and the
@@ -6471,7 +6518,9 @@ impl App {
         };
         // Enter goes to the message; `l` does too in the list, where it
         // has no cell to the right to move to.
-        if matches!(key.code, KeyCode::Enter) || (matches!(key.code, KeyCode::Char('l')) && !grid) {
+        if key.code == KeyCode::Enter
+            || (key.code == KeyCode::Char('l') && !grid && !with_ctrl_or_alt(key))
+        {
             let id = menu.current().map(|r| r.id);
             self.media_menu = None;
             if let Some(id) = id {
@@ -6511,7 +6560,7 @@ impl App {
             KeyCode::Char('h') if !grid => self.media_menu = None,
             // As `O` on its message: downloaded first if need be, then
             // shown in the file manager.
-            KeyCode::Char('O') => {
+            KeyCode::Char('O') if !with_ctrl_or_alt(key) => {
                 let file_id = menu.current().and_then(|r| r.file_id);
                 match file_id {
                     Some(id) if self.revealing.insert(id) => {
@@ -6712,6 +6761,7 @@ impl App {
             KeyCode::Char('G') => menu.move_by(isize::MAX),
             KeyCode::Char('d') if ctrl => menu.move_by(HALF_PAGE),
             KeyCode::Char('u') if ctrl => menu.move_by(-HALF_PAGE),
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Enter | KeyCode::Char('d') => {
                 let Some(row) = menu.current().cloned() else {
                     return;
@@ -7308,9 +7358,9 @@ impl App {
     }
 
     /// The reaction popup takes all keys while it's up. In the grid, `h/j/k/l`
-    /// move; after `/`, keys type the search and the arrows move, Ctrl-c or
-    /// Esc ends it, and other letters with Ctrl than Ctrl-n/p and Ctrl-u/w
-    /// do nothing.
+    /// move; after `/`, keys type the search and the arrows move, and Ctrl-c
+    /// or Esc ends it. Letters with Ctrl do nothing, except Ctrl-n/p and, in
+    /// the search, Ctrl-u/w; in the grid, nor do letters with Alt.
     fn on_react_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.react_menu.as_mut() else {
             return;
@@ -7343,6 +7393,8 @@ impl App {
                     menu.edit_query(|q| q.push(c));
                 }
             }
+            // `X` takes your reactions back.
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('h') => menu.move_by(-1),
             KeyCode::Char('l') => menu.move_by(1),
             KeyCode::Char('k') => menu.move_by(-row),
@@ -8735,10 +8787,7 @@ impl App {
         };
         // Ctrl-o, out of habit for going back, isn't `o`, which hands the
         // photo to another app.
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -9043,10 +9092,7 @@ impl App {
         let Some(view) = self.video_view.as_mut() else {
             return;
         };
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -9351,6 +9397,7 @@ impl App {
             || self.scheduled_menu.is_some()
             || self.media_menu.is_some()
             || self.timer_menu.is_some()
+            || self.mute_menu.is_some()
             || self.key_view.is_some()
             || self.photo_view.is_some()
             || self.video_view.is_some()
@@ -9862,7 +9909,7 @@ impl App {
             return;
         }
         match key.code {
-            _ if ctrl => {}
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('v') => select.toggle(),
             KeyCode::Esc if select.selecting() => select.cancel(),
             KeyCode::Esc | KeyCode::Char('q') => self.text_select = None,
@@ -10651,15 +10698,72 @@ impl App {
         self.tg.pin_chat(self.chats.shown(), chat_id, !pinned);
     }
 
-    /// `m` in the list: mutes the selected chat for good, or unmutes it, on
-    /// Telegram.
+    /// Before each frame: the list as it is now, the cursor on a chat in it.
+    fn follow_the_list(&mut self) {
+        self.chats.refresh();
+        if self
+            .selected
+            .is_none_or(|id| !self.chats.ids().contains(&id))
+        {
+            self.selected = self.chats.ids().first().copied();
+        }
+    }
+
+    /// `m` in the list: unmutes the selected chat, or asks how long to
+    /// mute it for, on Telegram.
     fn toggle_mute(&mut self) {
         let Some(chat_id) = self.selected else {
             return;
         };
-        let mute = !self.chats.muted(chat_id);
-        if let Some(settings) = self.chats.with_mute(chat_id, mute) {
-            self.tg.set_notifications(chat_id, settings);
+        // TDLib refuses it.
+        if self.chats.is_saved(chat_id) {
+            self.status = Some(lang::t("Notifications of Saved Messages can't be changed").into());
+        } else if self.chats.muted(chat_id) {
+            self.mute(chat_id, 0);
+        } else {
+            self.mute_menu = Some(MuteMenu::new(chat_id));
+        }
+    }
+
+    /// Mutes a chat for `mute_for` seconds; 0 unmutes it. TDLib then sends
+    /// `updateChatNotificationSettings`, and again once the mute runs out.
+    fn mute(&mut self, chat_id: i64, mute_for: i32) {
+        let Some(settings) = self.chats.with_mute(chat_id, mute_for) else {
+            return;
+        };
+        self.tg.set_notifications(chat_id, settings.clone());
+        // Kept at once, so `m` again before TDLib answers undoes this one.
+        self.chats.set_notifications(chat_id, settings);
+        if mute_for > 0 && mute_for != crate::chats::MUTE_FOREVER {
+            let now = chrono::Local::now();
+            let when = schedule::describe(now.timestamp() as i32 + mute_for, &now);
+            let chat = one_line(self.chats.title(chat_id).unwrap_or_default());
+            let words = lang::f(
+                "Muted until {when}: {chat}",
+                &[("when", &when), ("chat", &chat)],
+            );
+            self.status = Some(words);
+        }
+    }
+
+    /// The `m` popup takes all keys while it's up.
+    fn on_mute_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.mute_menu.as_mut() else {
+            return;
+        };
+        let last = MUTE_FOR.len() - 1;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.selected = (menu.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Char('g') => menu.selected = 0,
+            KeyCode::Char('G') => menu.selected = last,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let (chat_id, mute_for) = menu.choice();
+                self.mute_menu = None;
+                self.mute(chat_id, mute_for);
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'h') => self.mute_menu = None,
+            _ => {}
         }
     }
 
@@ -11822,8 +11926,13 @@ mod tests {
         let menu = app.react_menu.as_ref().expect("still up");
         assert_eq!(menu.query.as_deref(), Some("e"));
         assert_eq!(menu.selected, 0, "not moved");
-        // Out of the search, its keys work as before.
+        // Out of the search too; there its keys work as before without Ctrl.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('X'), ctrl_shift);
+        press(&mut app, KeyCode::Char('X'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.selected, 0, "not moved");
         press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.react_menu.is_none());
     }
@@ -18496,6 +18605,368 @@ mod tests {
         assert!(app.confirm.is_none(), "read");
         // The open chat's view follows it: its timers went on time.
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
+    }
+
+    /// TDLib's word on how a chat notifies: muted for `mute_for` seconds
+    /// more, as TDLib counts them when it sends the update.
+    fn notifies(app: &mut App, chat_id: i64, mute_for: i32) {
+        app.on_update(Update::ChatNotificationSettings(
+            tdlib_rs::types::UpdateChatNotificationSettings {
+                chat_id,
+                notification_settings: tdlib_rs::types::ChatNotificationSettings {
+                    mute_for,
+                    ..Default::default()
+                },
+            },
+        ));
+    }
+
+    /// TDLib moves a chat in the main list; order 0 takes it out.
+    fn move_in_list(app: &mut App, chat_id: i64, order: i64) {
+        let position = tdlib_rs::types::ChatPosition {
+            list: tdlib_rs::enums::ChatList::Main,
+            order,
+            is_pinned: false,
+            source: None,
+        };
+        app.on_update(Update::ChatPosition(tdlib_rs::types::UpdateChatPosition {
+            chat_id,
+            position,
+        }));
+        app.chats.refresh();
+    }
+
+    /// The list's cursor on a new chat called `title`, at the top.
+    fn chat_on_top(app: &mut App, chat_id: i64, title: &str, order: i64) {
+        app.chats.add_local(chat_id, title, None);
+        move_in_list(app, chat_id, order);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+    }
+
+    #[test]
+    fn m_on_a_chat_that_isnt_muted_asks_how_long_naming_the_chat() {
+        let mut app = test_app("mute-asks");
+        let chat_id = 9201;
+        app.chats.add_local(chat_id, "Quiet Corner", None).peer = Some(Peer::User(9201));
+        app.chats.set_badge(Peer::User(9201), Some(Badge::Scam));
+        move_in_list(&mut app, chat_id, 9_000_000);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let menu = app.mute_menu.as_ref().expect("asks how long");
+        // On Forever, what one tap on mute does in Telegram's apps.
+        assert_eq!(menu.choice(), (chat_id, i32::MAX));
+        let rows = screen(&mut app);
+        let verdict = rows
+            .iter()
+            .position(|r| r.contains("Telegram marks it as a SCAM"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[verdict + 1].contains("Quiet Corner"),
+            "the name under its verdict: {rows:#?}"
+        );
+        let choices = ["For 1 hour", "For 8 hours", "For 2 days", "Forever"];
+        let at: Vec<usize> = choices
+            .iter()
+            .map(|c| rows.iter().position(|r| r.contains(c)).unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{rows:#?}");
+        assert!(rows[at[3]].contains("▌Forever"), "the cursor: {rows:#?}");
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(app.status.is_none(), "nothing muted");
+    }
+
+    #[test]
+    fn enter_mutes_the_chat_the_popup_names_for_as_long_as_picked_whatever_the_list_did() {
+        let mut app = test_app("mute-8-hours");
+        let (named, other) = (9211, 9212);
+        chat_on_top(&mut app, other, "Other Room", 9_000_000);
+        chat_on_top(&mut app, named, "Named Room", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+
+        // A message in the other chat puts it on top, and the list's cursor
+        // ends up on it.
+        move_in_list(&mut app, other, 9_000_002);
+        assert_eq!(app.chats.ids().first(), Some(&other));
+        app.selected = Some(other);
+
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.mute_menu.as_ref().unwrap().choice(), (named, 28800));
+        let rows = screen(&mut app);
+        let first = rows.iter().position(|r| r.contains("For 1 hour")).unwrap();
+        assert!(rows[first - 2].contains("Named Room"), "{rows:#?}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.starts_with("Muted until "), "{status}");
+        assert!(status.ends_with(": Named Room"), "{status}");
+        let kept = &app.chats.get(named).unwrap().notifications;
+        assert_eq!(kept.mute_for, 28800);
+        assert!(!app.chats.muted(other));
+    }
+
+    #[test]
+    fn m_on_a_muted_chat_unmutes_it_without_asking() {
+        let mut app = test_app("mute-unmute");
+        let chat_id = 9221;
+        chat_on_top(&mut app, chat_id, "Loud Room", 9_000_000);
+        notifies(&mut app, chat_id, 3600);
+        assert!(app.chats.muted(chat_id));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(!app.chats.muted(chat_id));
+    }
+
+    #[test]
+    fn m_on_saved_messages_says_its_notifications_cant_be_changed() {
+        let mut app = test_app("mute-saved");
+        let chat_id = 9251;
+        chat_on_top(&mut app, chat_id, "Me", 9_000_000);
+        app.chats.set_my_id(chat_id);
+        // Drawn as muted or not: private chats may be, by default.
+        for mute_for in [0, 3600] {
+            notifies(&mut app, chat_id, mute_for);
+            press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(app.mute_menu.is_none());
+            assert_eq!(app.chats.muted(chat_id), mute_for > 0, "left as it was");
+            assert_eq!(
+                app.status.take().as_deref(),
+                Some("Notifications of Saved Messages can't be changed")
+            );
+        }
+    }
+
+    #[test]
+    fn alt_enter_starts_a_new_line_in_the_composer_and_is_no_enter_in_what_esc_closes() {
+        let mut app = test_app("alt-enter");
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Picker);
+
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Prompt);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Prompt);
+
+        app.focus = Focus::Input;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        let written = app.open.as_ref().unwrap().composer.lines().join("\n");
+        assert_eq!(written, "a\nb");
+    }
+
+    #[test]
+    fn alt_with_a_letter_neither_cancels_a_scheduled_message_nor_copies_a_selection() {
+        let mut app = test_app("alt-letters");
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.confirm.is_none());
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.take().is_some());
+        app.scheduled_menu = None;
+
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.text_select = Some(TextSelect::new(chat_id, 1, "some words".into()));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert!(!app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        assert!(app.text_select.is_some(), "not copied");
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_l_or_o_does_nothing_in_the_media_list() {
+        let mut app = test_app("media-ctrl-l");
+        let ask = crate::search::parse("has:link").unwrap();
+        app.media_menu = Some(crate::search::MediaMenu::new("has:link".into(), ask));
+        for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            press(&mut app, KeyCode::Char('l'), with);
+            assert!(app.media_menu.is_some());
+            press(&mut app, KeyCode::Char('O'), with | KeyModifiers::SHIFT);
+            assert_eq!(app.status, None);
+        }
+        press(&mut app, KeyCode::Char('O'), KeyModifiers::SHIFT);
+        assert_eq!(app.status.as_deref(), Some("No file in this message"));
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.media_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_does_nothing_in_a_popup_where_the_letter_acts() {
+        let mut app = test_app("popup-ctrl");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (&id, msg) = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .last_key_value()
+            .unwrap();
+        let pinned = Pinned::new(id, msg);
+        app.open.as_mut().unwrap().pinned = vec![pinned];
+
+        // Each popup, and the key that acts in it without Ctrl.
+        type Opens = fn(&mut App, i64, i64);
+        let popups: [(Layer, char, Opens); 8] = [
+            (Layer::Confirm, 'y', |app, chat_id, _| {
+                let mut confirm = Confirm::new("Leave?", vec![], Confirmed::Leave(chat_id));
+                confirm.shown = Instant::now() - CONFIRM_GRACE;
+                app.confirm = Some(confirm);
+            }),
+            (Layer::Delete, 'l', |app, chat_id, message_id| {
+                app.delete_menu = Some(DeleteMenu {
+                    chat_id,
+                    message_id,
+                    snippet: "hi".into(),
+                    choices: vec![DeleteChoice::Everyone],
+                    selected: 0,
+                });
+            }),
+            (Layer::Vote, 'l', |app, chat_id, message_id| {
+                app.vote_menu = Some(VoteMenu {
+                    chat_id,
+                    message_id,
+                    question: "?".into(),
+                    answers: vec!["a".into()],
+                    ticked: vec![false],
+                    several: false,
+                    can_retract: false,
+                    selected: 0,
+                });
+            }),
+            (Layer::Pin, 'l', |app, _, id| {
+                let mut menu = PinMenu::new(id, "hi".into(), Place::Group, String::new());
+                menu.choices = vec![crate::pins::PinChoice::Quietly];
+                app.pin_menu = Some(menu);
+            }),
+            (Layer::Pinned, 'l', |app, _, _| {
+                app.pinned_menu = PinnedMenu::new(&app.open.as_ref().unwrap().pinned);
+            }),
+            (Layer::Timer, 'l', |app, chat_id, _| {
+                app.timer_menu = Some(TimerMenu::new(chat_id, 0));
+            }),
+            (Layer::Mute, 'l', |app, chat_id, _| {
+                app.mute_menu = Some(MuteMenu::new(chat_id));
+            }),
+            (Layer::Menu, 'h', |app, _, _| {
+                app.menu = Some(PickMenu {
+                    action: MenuAction::Copy,
+                    targets: vec![Target::Text("hi".into())],
+                    selected: 0,
+                });
+            }),
+        ];
+        for (layer, acts, open) in popups {
+            open(&mut app, chat_id, id);
+            assert_eq!(app.layer(), layer);
+            // Esc and a letter that arrive together are read as Alt-letter.
+            for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                for c in ['l', 'h', 'y', 'q'] {
+                    press(&mut app, KeyCode::Char(c), with);
+                    assert_eq!(app.layer(), layer, "{with}-{c}");
+                }
+            }
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.layer(), layer, "Alt-Enter");
+            press(&mut app, KeyCode::Char(acts), KeyModifiers::NONE);
+            assert_ne!(app.layer(), layer, "{acts} alone");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_is_as_wide_as_its_chats_name_where_there_is_room() {
+        let mut app = test_app("mute-long-name");
+        let name = "Acme Engineering Announcements - Backend";
+        chat_on_top(&mut app, 9281, name, 9_000_000);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        let rows = screen_of(&mut app, 160);
+        assert!(rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        let rows = screen_of(&mut app, 60);
+        assert!(!rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("▌Forever")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_mute_popup_shows_its_chat_and_the_choice_under_the_cursor_in_a_short_window() {
+        let mut app = test_app("mute-short");
+        let chat_id = 9271;
+        chat_on_top(&mut app, chat_id, "Fake Bank", 9_000_000);
+        app.chats.add_local(chat_id, "Fake Bank", None).peer = Some(Peer::User(9271));
+        app.chats.set_badge(Peer::User(9271), Some(Badge::Fake));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        for height in 5..=9 {
+            let rows = screen_sized(&mut app, 100, height);
+            let shows = |what: &str| rows.iter().any(|r| r.contains(what));
+            assert!(shows("▌For 2 days") && shows("Fake Bank"), "{rows:#?}");
+            // Its verdict too, as far as there's room.
+            assert_eq!(shows("marks it as FAKE"), height >= 6, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_stays_when_its_chat_leaves_the_list_and_closes_on_logging_out() {
+        let mut app = test_app("mute-gone");
+        let (gone, kept) = (9231, 9232);
+        chat_on_top(&mut app, kept, "Kept", 9_000_000);
+        chat_on_top(&mut app, gone, "Gone", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // Read on the phone, say, in a folder without read chats: Enter must
+        // not reach the list, where it would open another chat.
+        move_in_list(&mut app, gone, 0);
+        app.follow_the_list();
+        assert_ne!(app.selected, Some(gone));
+        let open = app.open.as_ref().map(|o| o.chat_id);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.chats.muted(gone) && !app.chats.muted(kept));
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), open);
+
+        app.selected = Some(kept);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_some());
+        app.forget_session();
+        assert!(app.mute_menu.is_none());
+    }
+
+    #[test]
+    fn a_chat_comes_back_from_muted_in_the_list_once_tdlib_says_its_mute_ran_out() {
+        let mut app = test_app("mute-ran-out");
+        let chat_id = 9241;
+        chat_on_top(&mut app, chat_id, "Back Soon", 9_000_000);
+        app.chats.set_unread(chat_id, 3);
+        let row = |app: &mut App| {
+            let rows = screen(app);
+            rows.into_iter().find(|r| r.contains("Back Soon")).unwrap()
+        };
+        assert!(!row(&mut app).contains('🔕'));
+        notifies(&mut app, chat_id, 3600);
+        assert!(row(&mut app).contains('🔕'));
+        // TDLib's own update when the hour is up.
+        notifies(&mut app, chat_id, 0);
+        assert!(!row(&mut app).contains('🔕'));
     }
 
     /// An app with these chats last in its list, by id and unread count,
