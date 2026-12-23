@@ -75,6 +75,7 @@ mod info;
 mod messages;
 mod motion;
 mod qr;
+mod scheduled;
 mod seen;
 mod select;
 mod stickers;
@@ -925,6 +926,10 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
             chats: &app.chats,
         };
         draw_pinned(frame, chat_area, menu, open, &names, colors);
+    }
+    if let Some(menu) = &app.scheduled_menu {
+        let whose = app.chats.title(menu.chat_id).unwrap_or_default();
+        scheduled::draw(frame, chat_area, menu, whose, colors);
     }
     if app.media_menu.is_some() {
         draw_media(frame, chat_area, app, colors);
@@ -2041,6 +2046,18 @@ fn confirm_verdict(badge: Badge) -> &'static str {
     }
 }
 
+/// [`confirm_verdict`] on rows of its own, a warning in the error color.
+fn verdict_lines(badge: Badge, room: usize, colors: &Colors) -> Vec<Line<'static>> {
+    let style = match badge {
+        Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
+        Badge::Official => Style::new().fg(colors.accent),
+    };
+    confirm_rows(confirm_verdict(badge), room, usize::MAX)
+        .into_iter()
+        .map(|row| Line::styled(format!(" {row}"), style))
+        .collect()
+}
+
 /// Columns a [`Confirm`] takes in `area`.
 fn confirm_width(area: Rect, confirm: &Confirm) -> u16 {
     let site = confirm.site.as_ref();
@@ -2074,13 +2091,7 @@ fn confirm_lines(area: Rect, confirm: &Confirm, colors: &Colors) -> Option<Vec<L
     // What Telegram says about the chat goes first, on a line of its own,
     // so a long name can't push it out of sight or pose as it.
     if let Some(badge) = confirm.badge {
-        let style = match badge {
-            Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
-            Badge::Official => Style::new().fg(colors.accent),
-        };
-        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
-            lines.push(Line::styled(format!(" {row}"), style));
-        }
+        lines.extend(verdict_lines(badge, room, colors));
     }
     let mut site = site_lines(confirm, room).into_iter();
     for (i, line) in confirm.lines.iter().enumerate() {
@@ -2385,20 +2396,26 @@ fn draw_timer(
 fn draw_mute(frame: &mut Frame, area: Rect, menu: &MuteMenu, chats: &Chats, colors: &Colors) {
     let title = lang::t(" Mute notifications ");
     let keys = lang::t(" `Enter` mute · `Esc` cancel ");
-    let width = (title.width().max(hint_width(keys)) + 4).max(36);
-    let width = width.min(usize::from(area.width)) as u16;
-    let room = confirm_room(width);
-    let mut lines = Vec::new();
-    if let Some(badge) = chats.badge(menu.chat_id) {
-        let style = match badge {
-            Badge::Scam | Badge::Fake => Style::new().fg(colors.error).bold(),
-            Badge::Official => Style::new().fg(colors.accent),
-        };
-        for row in confirm_rows(confirm_verdict(badge), room, usize::MAX) {
-            lines.push(Line::styled(format!(" {row}"), style));
-        }
-    }
+    let badge = chats.badge(menu.chat_id);
     let name = crate::messages::one_line(chats.title(menu.chat_id).unwrap_or_default());
+    // Wide enough for the whole name: two chats' may differ only at the end.
+    let longest = [
+        title.width(),
+        hint_width(keys),
+        name.width(),
+        badge.map_or(0, |b| confirm_verdict(b).width()),
+    ];
+    let wanted = longest.into_iter().max().unwrap_or(0) + 4;
+    let width = wanted.max(36).min(usize::from(area.width)) as u16;
+    let room = confirm_room(width);
+    // Rows left by the borders and one choice. The name takes the last of
+    // them: Enter mutes that chat, wherever the list's cursor went since.
+    let about_rows = usize::from(area.height).saturating_sub(3);
+    let mut lines = Vec::new();
+    if let Some(badge) = badge {
+        lines.extend(verdict_lines(badge, room, colors));
+        lines.truncate(about_rows.saturating_sub(1));
+    }
     lines.push(Line::from(format!(" {}", truncate(&name, room))).bold());
     lines.push(Line::default());
     let rows = MUTE_FOR.len() as u16;
@@ -2407,9 +2424,9 @@ fn draw_mute(frame: &mut Frame, area: Rect, menu: &MuteMenu, chats: &Chats, colo
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);
+    // The choice under the cursor always shows: Enter would mute by it.
     let [about, list] =
-        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Fill(1)])
-            .areas(inner);
+        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Min(1)]).areas(inner);
     frame.render_widget(Paragraph::new(lines), about);
     let items: Vec<ListItem> = MUTE_FOR
         .iter()
@@ -3610,6 +3627,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, colors: &Colors) {
             normal,
             lang::t("  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close"),
         ),
+        _ if (app.scheduled_menu.as_ref()).is_some_and(|m| m.current().is_some()) => (
+            normal,
+            lang::t("  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close"),
+        ),
+        _ if app.scheduled_menu.is_some() => (normal, lang::t("  `Esc` close")),
         _ if app.media_menu.is_some() => {
             let grid = app.media_menu.as_ref().is_some_and(|m| m.wants_grid())
                 && app.images.draws_photos();
@@ -5286,7 +5308,7 @@ mod tests {
     #[test]
     fn the_command_list_shows_every_command_and_marks_what_is_typed() {
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 11)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal
             .draw(|f| draw_commands(f, f.area(), "lo", None, &colors))
             .unwrap();

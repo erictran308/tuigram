@@ -103,7 +103,7 @@ pub struct Chat {
     /// The person or group the chat is with, for its [`Badge`].
     pub peer: Option<Peer>,
     /// How the chat notifies, which `m` changes the mute of.
-    notifications: ChatNotificationSettings,
+    pub notifications: ChatNotificationSettings,
     /// TDLib's id for the secret chat this is; see [`Chats::secret`].
     pub secret_id: Option<i32>,
     /// Seconds messages last: once seen in a secret chat, once sent in

@@ -101,6 +101,19 @@ pub enum TgEvent {
         request: u32,
         messages: Option<Vec<types::Message>>,
     },
+    /// A chat's messages waiting to be sent, for request number `request`,
+    /// or why TDLib couldn't send them, said only if it's still awaited.
+    Scheduled {
+        chat_id: i64,
+        request: u32,
+        messages: Result<Vec<types::Message>, String>,
+    },
+    /// TDLib is done with sending this scheduled message now, sent or not;
+    /// why not comes before it, as [`TgEvent::Error`].
+    ScheduledSent {
+        chat_id: i64,
+        message_id: i64,
+    },
     /// A page of a forum's topics, for request number `request`; `None`
     /// if TDLib couldn't send it.
     Topics {
@@ -1042,6 +1055,44 @@ impl Tg {
                 topic,
                 request,
                 messages: Some(messages),
+            });
+        });
+    }
+
+    /// Fetches a chat's scheduled messages, as [`TgEvent::Scheduled`]
+    /// numbered `request`.
+    pub fn scheduled_messages(&self, chat_id: i64, request: u32) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let messages = functions::get_chat_scheduled_messages(chat_id, client_id)
+                .await
+                .map(|enums::Messages::Messages(found)| {
+                    found.messages.into_iter().flatten().collect()
+                })
+                .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            });
+        });
+    }
+
+    /// Sends a scheduled message now. TDLib deletes the scheduled one
+    /// (`updateDeleteMessages`) and the chat gets it as a new message.
+    pub fn send_scheduled_now(&self, chat_id: i64, message_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let sent =
+                functions::edit_message_scheduling_state(chat_id, message_id, None, client_id);
+            if let Err(e) = sent.await {
+                let _ = tx.send(TgEvent::Error(e.message));
+            }
+            let _ = tx.send(TgEvent::ScheduledSent {
+                chat_id,
+                message_id,
             });
         });
     }

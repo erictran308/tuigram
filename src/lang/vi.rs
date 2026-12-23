@@ -248,6 +248,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "Chỉ quản trị viên của kênh mới đăng bài được",
         "Scheduled for {when}" => "Đã hẹn gửi lúc {when}",
+        "Notifications of Saved Messages can't be changed" => {
+            "Không thể thay đổi thông báo của Tin nhắn đã lưu"
+        }
         "Muted until {when}: {chat}" => "Đã tắt thông báo đến {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram chỉ hẹn giờ gửi tin nhắn trong vòng một năm"
@@ -258,6 +261,48 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages can't be scheduled in secret chats" => {
             "Không thể hẹn giờ tin nhắn trong cuộc trò chuyện bí mật"
         }
+        "Messages waiting to be sent: cancel one, or send it now" => {
+            "Tin nhắn hẹn giờ đang chờ gửi: hủy hoặc gửi ngay"
+        }
+        "delete it" => "xóa",
+        "send it now" => "gửi ngay",
+        "Open a chat to see its scheduled messages" => {
+            "Hãy mở một cuộc trò chuyện để xem tin nhắn hẹn giờ trong đó"
+        }
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Tin nhắn hẹn giờ đó vừa được gửi, bị hủy hoặc bị thay đổi"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Giờ sẽ có thêm tin khác được gửi cùng: nhấn Enter lại"
+        }
+        "The list is loading again: try in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi thử lại"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Danh sách đang được tải lại: chờ một chút rồi nhấn y"
+        }
+        "It's still on its way to Telegram" => "Tin nhắn này vẫn đang được gửi lên Telegram",
+        "Any others forwarded with it go too." => {
+            "Nếu có tin khác được chuyển tiếp cùng, chúng cũng được gửi."
+        }
+        "It may be for any topic of this forum." => {
+            "Tin này có thể thuộc bất kỳ chủ đề nào của diễn đàn này."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Tin này lặp lại: sau đó Telegram sẽ hẹn giờ cho lần tiếp theo."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Tin này lặp lại: mọi lần gửi sau cũng bị hủy."
+        }
+        "The rest of its album goes with it." => "Cả album chứa tin này cũng được gửi theo.",
+        "Scheduled: {when}" => "Hẹn gửi: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Không lấy được danh sách tin nhắn hẹn giờ: {why}"
+        }
+        "Send this scheduled message now?" => "Gửi ngay tin nhắn hẹn giờ này?",
+        "It goes out now instead." => "Tin sẽ được gửi ngay, không chờ đến giờ hẹn.",
+        "Cancel this scheduled message?" => "Hủy tin nhắn hẹn giờ này?",
+        "It's deleted without being sent." => "Tin sẽ bị xóa mà không được gửi.",
         "Bots can't be in secret chats" => "Bot không thể tham gia cuộc trò chuyện bí mật",
         "Start a secret chat?" => "Bắt đầu cuộc trò chuyện bí mật?",
         "Open a secret chat first (:secret starts one)" => {
@@ -476,6 +521,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Opens {host} in your browser, asking first" => "Mở {host} trong trình duyệt, có hỏi trước",
         "Opens {url} in tuigram" => "Mở {url} trong tuigram",
+        "Opens {url} in tuigram if it can, else in your browser, asking first" => {
+            "Mở {url} trong tuigram nếu được, nếu không thì trong trình duyệt, có hỏi trước"
+        }
         "Opens your chat with {name}" => "Mở cuộc trò chuyện với {name}",
         "Copies" => "Sao chép",
         "Sends as you" => "Gửi dưới tên bạn",
@@ -689,6 +737,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Giờ gửi viết như 18:30, 2026-12-31 09:00 hoặc +45 phút, không phải \"{input}\""
         }
         "That time has already passed" => "Thời điểm đó đã qua rồi",
+        "{when}, repeating" => "{when}, lặp lại",
+        "when online" => "khi người đó trực tuyến",
         // record.rs
         "the file can't be made" => "không tạo được tệp",
         "the file can't be written" => "không ghi được vào tệp",
@@ -912,8 +962,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Mọi nơi",
         "This help, and settings" => "Trợ giúp này và cài đặt",
-        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Gõ lệnh: info, poll, secret, key, timer, schedule, leave, proxy hoặc logout"
+        "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout" => {
+            "Gõ lệnh: info, poll, secret, key, timer, schedule, scheduled, leave, proxy hoặc logout"
+        }
+        "Scheduled messages (:scheduled)" => "Tin nhắn hẹn giờ (:scheduled)",
+        "First / last" => "Đầu tiên / cuối cùng",
+        "Send it now (asks first)" => "Gửi ngay (hỏi trước)",
+        "Cancel it: it's deleted unsent (asks first)" => {
+            "Hủy: tin bị xóa mà không được gửi (hỏi trước)"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Gửi nội dung đã viết muộn hơn: HH:MM, YYYY-MM-DD HH:MM hoặc +N phút"
@@ -1150,8 +1206,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Nút của bot",
         "Move, as the buttons are laid out" => "Di chuyển theo cách bố trí các nút",
         "Next / previous button" => "Nút sau / trước",
-        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
-            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước); nút trả lời gửi nội dung của nó"
+        "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words" => {
+            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước nếu mở ngoài tuigram); nút trả lời gửi nội dung của nó"
         }
         "Stop a web app still opening" => "Dừng ứng dụng web đang mở",
         "Secret chats" => "Cuộc trò chuyện bí mật",
@@ -1218,6 +1274,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Played by" => "Đã phát",
         "Played by ({count})" => "Đã phát ({count})",
         "Nobody yet" => "Chưa có ai",
+        // ui/scheduled.rs
+        "Scheduled messages" => "Tin nhắn hẹn giờ",
+        " `Enter` send now · `d` cancel · `Esc` close " => {
+            " `Enter` gửi ngay · `d` hủy · `Esc` đóng "
+        }
+        "No messages are waiting to be sent here" => "Không có tin nhắn nào đang chờ gửi ở đây",
         // ui/info.rs
         "secret chat" => "cuộc trò chuyện bí mật",
         "channel" => "kênh",
@@ -1632,6 +1694,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `P` bỏ ghim · `Esc` đóng"
+        }
+        "  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close" => {
+            "  `j/k` chọn · `Enter` gửi ngay · `d` hủy · `Esc` đóng"
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` chọn · `Enter` đi đến · `O` hiện tệp · `Esc` đóng"
