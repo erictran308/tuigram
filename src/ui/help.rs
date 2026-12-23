@@ -423,7 +423,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "Enter",
                 lang::key(
-                    "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words",
+                    "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words",
                 ),
             ),
             ("Esc / q", lang::key("Close")),

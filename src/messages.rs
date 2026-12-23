@@ -760,8 +760,8 @@ const SNIPPET_CHARS: usize = 300;
 pub struct Link {
     pub url: String,
     /// The words the link hides behind, when they aren't the URL itself.
-    /// Opening it asks first and shows where it really goes, since
-    /// `https://bank.com` can lead anywhere.
+    /// Opening it outside tuigram asks first and shows where it really goes,
+    /// since `https://bank.com` can lead anywhere.
     pub disguise: Option<String>,
 }
 
@@ -1169,17 +1169,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
             }
         }
     }
-    // A sender can attach a preview of another page than the links in the
-    // text, and Enter opens those links, not the preview's: a preview of
-    // paypal.com under a link to a look-alike would vouch for it. So it
-    // shows only when it's of one of the text's own links.
-    let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_string();
-    if let Some(card) = &body.card
-        && !body
-            .links
-            .iter()
-            .filter_map(|l| link_host(&l.url))
-            .any(|host| bare(&text::clean(&host)) == bare(&card.host))
+    // Enter opens the text's links, not the preview's, so a preview of
+    // another page would vouch for a look-alike.
+    if let C::MessageText(m) = content
+        && let Some(preview) = &m.link_preview
+        && !body.links.iter().any(|l| same_page(&l.url, &preview.url))
     {
         body.card = None;
     }
@@ -1331,6 +1325,38 @@ pub fn link_host(url: &str) -> Option<String> {
         _ => host.rsplit_once(':').map_or(host, |(host, _)| host),
     };
     (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Whether two web links open the same page, however each is written: `http`
+/// or `https`, with or without `www.`, a last `/`, a `#part` or `%` escapes.
+fn same_page(a: &str, b: &str) -> bool {
+    let page = |url: &str| {
+        let url = text::clean(url);
+        let host = link_host(&url)?;
+        let (_, rest) = url.split_once(':')?;
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let path = &rest[rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())..];
+        let path = path.split('#').next().unwrap_or_default();
+        let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+        Some((host, unescaped(path.trim_end_matches('/'))))
+    };
+    page(a).is_some_and(|a| Some(a) == page(b))
+}
+
+/// A link's path with its `%` escapes read, as bytes: they can spell anything.
+fn unescaped(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escape = (*first == b'%')
+            .then(|| std::str::from_utf8(after.get(..2)?).ok())
+            .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escape.unwrap_or(*first));
+        rest = if escape.is_some() { &after[2..] } else { after };
+    }
+    out
 }
 
 /// `1:05`, or `1:02:05` past an hour.
@@ -3597,6 +3623,33 @@ pub(crate) mod tests {
                 .card
                 .is_none()
         );
+        for (link, preview) in [
+            (
+                "https://github.com/evil/tool",
+                "https://github.com/microsoft/vscode",
+            ),
+            (
+                "https://video.example/watch?v=1",
+                "https://video.example/watch?v=2",
+            ),
+            ("https://github.com/evil/tool", "https://github.com/"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_none(),
+                "{preview} would vouch for {link}"
+            );
+        }
+        for (link, preview) in [
+            ("https://example.com", "http://www.example.com/"),
+            ("https://example.com/a/#part", "https://example.com/a"),
+            ("https://example.com/caf%c3%a9", "https://example.com/café"),
+            ("https://EXAMPLE.com/A?b=1", "https://example.com/A?b=1"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_some(),
+                "{preview} is {link}'s own page"
+            );
+        }
     }
 
     /// A page of plain messages with these ids.

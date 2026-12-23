@@ -31,29 +31,29 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 - W1 Something another user sends runs code, opens something without asking, or garbles the terminal. Where: S1, S2, S3. Why: SECURITY.md, "What counts".
 - W2 Messages marked read, the user shown online or typing, or media reported opened while the user is away or hasn't seen it. Where: S4. Why: SECURITY.md, "What counts".
 - W3 The session or API key read, replaced or left where another account can reach it. Where: S7, S8. Why: SECURITY.md, "What counts".
-- W4 Files, messages, voice recordings or joins sent that the user didn't pick, or sent to another chat or topic than the one they meant. Where: S5, S6. Why: SECURITY.md, "What counts"; CLAUDE.md, Security.
-- W5 Untrusted text that passes for tuigram's own words, a link's real host, a Telegram verdict, a date, an event or "you". Where: S1, S2, S6. Why: CLAUDE.md, Security.
-- W6 Secret chat content that reaches Telegram's servers or another app (link previews, copies, files opened elsewhere), or a timer started unseen. Where: S4, S5. Why: CLAUDE.md, Security.
-- W7 A connection to Telegram without the configured proxy, or a proxy taken from a message without a `Confirm`. Where: S7. Why: CLAUDE.md, Security.
-- W8 A TDLib answer, download, decode or paste that acts on a chat, topic, popup or session it no longer belongs to. Where: S1-S7. Why: CLAUDE.md, How to work, step 2.
+- W4 Files, messages, voice recordings or joins sent that the user didn't pick, or sent to another chat or topic than the one they meant. Where: S2, S5. Why: SECURITY.md, "What counts"; AGENTS.md, Rules that hold everywhere, and the doc its table names for each part that sends, docs/internals/composer.md first.
+- W5 Untrusted text that passes for tuigram's own words, a link's real host, a Telegram verdict, a date, an event or "you". Where: S1, S2, S6. Why: docs/internals/security.md, and the doc AGENTS.md's table names for each part that shows the text.
+- W6 Secret chat content that reaches Telegram's servers or another app (link previews, copies, files opened elsewhere), or a timer started unseen. Where: S1, S2, S3, S4, S5. Why: docs/internals/secret-chats.md, and the doc AGENTS.md's table names for each part it reaches (notifications, images, voice, video, read receipts).
+- W7 A connection to Telegram without the configured proxy, or a proxy taken from a message without a `Confirm`. Where: S6. Why: docs/internals/proxy.md, Rules.
+- W8 A TDLib answer, download, decode or paste that acts on a chat, topic, popup or session it no longer belongs to. Where: S1-S7. Why: AGENTS.md, How to work, step 2.
 
 ## Not wanted
 - N1 Defects in TDLib itself. Reason: handled upstream. Source: SECURITY.md ("Bugs in TDLib itself belong at https://github.com/tdlib/td").
-- N2 A web app's launch address being readable on the browser's command line by other accounts while that program runs. Reason: accepted risk; every link reaches the browser through `open_externally`. Source: CLAUDE.md, Security (bot buttons, "a known limit").
-- N3 A file swapped on disk after Enter sends it. Reason: accepted risk; TDLib opens the file later, so only a swap between listing and Enter is caught (`Attachment::swapped`). Source: CLAUDE.md, Security.
-- N4 The folders above the data folder. Reason: they're the user's to pick; only the data folder itself is made 0700 (`config::prepare`), as in Telegram Desktop. Source: CLAUDE.md, Config.
-- N5 Advisories against `zip` 8.x. Reason: it's reached only through tdlib-rs's `download-tdlib` build step, which release binaries don't use (`local-tdlib`). Source: CLAUDE.md, Releasing, step 1.
+- N2 A web app's launch address being readable on the browser's command line by other accounts while that program runs. Reason: accepted risk; every link reaches the browser through `open_externally`. Source: docs/internals/bots.md ("a known limit").
+- N3 A file swapped on disk after Enter sends it. Reason: accepted risk; TDLib opens the file later, so only a swap between listing and Enter is caught (`Attachment::swapped`). Source: docs/internals/composer.md, Rules.
+- N4 The folders above the data folder. Reason: they're the user's to pick; only the data folder itself is made 0700 (`config::prepare`), as in Telegram Desktop. Source: docs/internals/config.md.
+- N5 Advisories against `zip` 8.x. Reason: it's reached only through tdlib-rs's `download-tdlib` build step, which release binaries don't use (`local-tdlib`). Source: `cargo tree --no-default-features --features local-tdlib -i zip` (finds none), `.github/workflows/release.yml`.
 
 ## Validation
 - V1 A finding names what another user (P1-P5) sends or does, the TDLib update or answer it arrives as, and the path to the effect with `file:line`. Source: SECURITY.md ("Say what someone has to send or do, what happens").
 - V2 A presence finding (W2) names the request that goes out (`viewMessages`, `openMessageContent`, the `online` option, `sendChatAction`), its caller, and the state it goes out in: focus, idle time, popup, page loading. (assumed)
 - V3 A spoofing finding (W5) shows the cells: what the untrusted text draws, and which of tuigram's own words or marks it passes for. (assumed)
-- V4 Check with `cargo test <name>`, using tests that render into ratatui's `TestBackend` or feed events to an `App` with a `Tg::detached` client. Never run the app against a real session: it sends read receipts to real people. `cargo run -- --demo` never starts TDLib. Source: CLAUDE.md.
+- V4 Check with `cargo test <name>`, using tests that render into ratatui's `TestBackend` or feed events to an `App` with a `Tg::detached` client. Never run the app against a real session: it sends read receipts to real people. `cargo run -- --demo` never starts TDLib. Source: AGENTS.md.
 - V5 A claim about how TDLib behaves cites its source for the version tdlib-rs 1.4.0 ships (1.8.61). Without that citation, confidence is at most `medium`. (assumed)
 
 ## Surfaces
 ### S1 Untrusted content on the screen and in notifications
-- paths: `src/messages.rs`, `src/text.rs`, `src/service.rs`, `src/poll.rs`, `src/reactions.rs`, `src/chats.rs`, `src/info.rs`, `src/topics.rs`, `src/pins.rs`, `src/search.rs`, `src/select.rs`, `src/stickers.rs`, `src/complete.rs`, `src/notify.rs`, `src/term.rs`, `src/ui/**`, `src/big_emoji.rs`, `src/dice.rs`
+- paths: `src/messages.rs`, `src/text.rs`, `src/service.rs`, `src/poll.rs`, `src/reactions.rs`, `src/chats.rs`, `src/info.rs`, `src/topics.rs`, `src/pins.rs`, `src/search.rs`, `src/select.rs`, `src/stickers.rs`, `src/complete.rs`, `src/notify.rs`, `src/term.rs`, `src/ui/**`, `src/big_emoji.rs`, `src/dice.rs`, `src/main.rs`, `src/buttons.rs`, `src/app.rs`, `src/lang.rs`, `src/lang/**`, `src/who_reacted.rs`, `src/seen.rs`, `src/motion.rs`
 - reached by: P1, P2, P3
 - input: message text and entities, names, titles, bios, admin titles, file names, link previews, poll answers, reactions, service messages, notification text.
 - invariants:
@@ -67,31 +67,31 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 - sinks: the terminal (escape sequences), OSC notifications, freedesktop markup.
 
 ### S2 Links, files and buttons that open something
-- paths: `src/app.rs`, `src/buttons.rs`, `src/picker.rs`, `src/viewer.rs`, `src/messages.rs`
+- paths: `src/app.rs`, `src/buttons.rs`, `src/picker.rs`, `src/viewer.rs`, `src/messages.rs`, `src/tg.rs`
 - reached by: P1, P2
 - input: URLs and their link text, file names and types, t.me and `tg:` links, invite links, bot buttons and answers, web app launch addresses.
 - invariants:
   - I6 Links and files open through `open_externally` (the `open` crate, ShellExecute on Windows), never a shell. Enforced: `src/app.rs` `open_externally`.
   - I7 A downloaded file gets the OS "from the internet" mark, and only `SAFE_TO_OPEN` types open without a `Confirm`. Enforced: `src/app.rs` `mark_downloaded`, `SAFE_TO_OPEN`.
-  - I8 A link whose text differs from its URL asks first, naming its real host, cut from the left; a `Confirm` ignores `y` for `CONFIRM_GRACE`. Enforced: `src/messages.rs` `link_host`, `Link.disguise`, `src/app.rs` `CONFIRM_GRACE`.
+  - I8 A link leaving tuigram whose text differs from its URL asks first, naming its real host, cut from the left (a t.me link that opens inside goes by its real address); a `Confirm` ignores `y` for `CONFIRM_GRACE`. Enforced: `src/messages.rs` `link_host`, `Link.disguise`, `src/app.rs` `CONFIRM_GRACE`.
   - I9 A t.me link opens in tuigram only if its real host is Telegram's, and nothing it leads to happens without a key; joining always asks. Enforced: `src/picker.rs` `telegram_link`, `src/app.rs` `Confirmed::Join`, `Confirmed::JoinLink`.
   - I10 A web app opens only after a `Confirm`, only over https, only to the host confirmed, only from the bot whose chat it is. Enforced: `src/app.rs` `web_app_url`, `web_app_bot`, `src/messages.rs` `https_url`.
 - sinks: the browser, the OS file opener, the file manager (`reveal_in_file_manager`).
 
 ### S3 Decoding a sender's bytes
-- paths: `src/images.rs`, `src/voice.rs`, `src/opus/**`, `src/video.rs`, `src/pepper.rs`, `src/sound.rs`, `src/chime.rs`, `src/big_emoji.rs`, `src/dice.rs`
+- paths: `src/images.rs`, `src/voice.rs`, `src/opus/**`, `src/video.rs`, `src/pepper.rs`, `src/sound.rs`, `src/chime.rs`, `src/big_emoji.rs`, `src/dice.rs`, `src/config.rs`
 - reached by: P1, P2
 - input: photos, stickers, thumbnails, images sent as files, voice messages (Ogg Opus), video messages and WebM stickers, die values, lone emoji.
 - invariants:
   - I11 Images decode within `images::limits`, unless the file is from this computer, and inside `contained`, with at most `MAX_BUILDING` at once. Enforced: `src/images.rs` `limits`, `from_this_computer`, `contained`, `MAX_BUILDING`.
   - I12 Voice messages are read packet by packet, within `MAX_FILE` and `MAX_PACKET`, by a decoder with no `unsafe`, files or printing. Enforced: `src/voice.rs` `OggPackets`, `src/opus/mod.rs` `#![forbid(unsafe_code)]`.
-  - I13 ffmpeg and mpv read a sender's file only as a local MP4, never a playlist or URL, with the side kept within `MAX_SIDE`. Enforced: `src/video.rs` `ffmpeg_args`, `mpv_args`, `MAX_SIDE`.
+  - I13 ffmpeg, mpv and pepper-play read a sender's file only as a local MP4, or for a video sticker a local WebM, never a playlist or URL, with the side capped: a video message's by `MAX_SIDE`, a sticker's by `sticker_side`, its still's by `STILL_SIDE`. Enforced: `src/video.rs` `ffmpeg_args`, `ffmpeg_loop_args`, `ffmpeg_still_args`, `mpv_args`, `pepper_args`, `STRICT`, `MAX_SIDE`, `sticker_side`, `STILL_SIDE`.
   - I14 Each video run writes frames to a new 0700 folder of its own. Enforced: `src/config.rs` `new_private_dir`.
   - I15 Pictures made locally (font glyphs, die faces) are numbered below TDLib's and attachments' ids, and never downloaded or read as a path. Only a whole known emoji reaches the shaper. Enforced: `src/big_emoji.rs` `Made`, `preview`, `src/images.rs` `fetch`.
 - sinks: decoders, ffmpeg, mpv, pepper-play, the kitty protocol (frame file paths).
 
 ### S4 Presence, read receipts and opened media
-- paths: `src/app.rs`, `src/messages.rs`, `src/topics.rs`, `src/secret.rs`, `src/viewer.rs`, `src/voice.rs`, `src/video.rs`, `src/mouse.rs`
+- paths: `src/app.rs`, `src/messages.rs`, `src/topics.rs`, `src/secret.rs`, `src/viewer.rs`, `src/voice.rs`, `src/video.rs`, `src/mouse.rs`, `src/tg.rs`, `src/main.rs`
 - reached by: P1 (by sending messages and media), P6
 - input: new messages, mentions, view-once media, self-destruct timers, focus and key events.
 - invariants:
@@ -103,19 +103,20 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 - sinks: `Tg::view_messages`, `Tg::open_content`, `Tg::set_online`, `sendChatAction`.
 
 ### S5 What goes out under the user's name
-- paths: `src/app.rs`, `src/tg.rs`, `src/attach.rs`, `src/clipboard.rs`, `src/record.rs`, `src/draft.rs`, `src/schedule.rs`, `src/picker.rs`, `src/secret.rs`
-- reached by: P5 (pastes, drops, the clipboard), P1 (by racing the user's Enter), P6
-- input: the composer, pastes, dropped paths, the clipboard, the microphone, the chat or topic open at Enter.
+- paths: `src/app.rs`, `src/tg.rs`, `src/attach.rs`, `src/clipboard.rs`, `src/record.rs`, `src/messages.rs`, `src/comments.rs`, `src/topics.rs`, `src/draft.rs`, `src/schedule.rs`, `src/picker.rs`, `src/secret.rs`, `src/buttons.rs`, `src/poll.rs`, `src/reactions.rs`, `src/stickers.rs`, `src/chats.rs`, `src/dice.rs`, `src/pins.rs`, `src/complete.rs`
+- reached by: P5 (pastes, drops, the clipboard), P1 (by racing the user's Enter), P2 (its buttons), P6
+- input: the composer, pastes, dropped paths, the clipboard, the microphone, a bot's buttons, the chat or topic open at Enter.
 - invariants:
-  - I21 Files go out only from `OpenChat.attachments`, listed by name and size, only on Enter, and not if one was swapped. Enforced: `src/attach.rs` `swapped`, `src/tg.rs` `send_files`.
+  - I21 Files the user attaches go out only from `OpenChat.attachments`, listed by name and size, only on Enter, and not if one was swapped. Besides a recording (I23), the only other way one from this computer goes out is Enter on a message Telegram didn't take, or a click that opens it as Enter would, which sends it again without asking. Enforced: `src/attach.rs` `swapped`, `src/tg.rs` `send_files`, `src/app.rs` `resend_selected`, `click_message`.
   - I22 A paste attaches only absolute paths of existing files, and `\\server\share` paths are never looked at. Enforced: `src/attach.rs` `pasted_paths`, `on_another_machine`.
-  - I23 A voice recording goes only to the chat or topic it was recorded in, after a `Confirm`. Enforced: `src/app.rs` `stop_recording`, `send_voice`, `cant_send`.
-  - I24 Nothing is sent in a pending or closed secret chat, nor forwarded out of one. Secret chat text has link previews off. Enforced: `src/app.rs` `cant_send`, `src/secret.rs` `cant_send`, `src/tg.rs` `send_text`.
+  - I23 A voice recording goes only to the chat or topic it was recorded in, after a `Confirm`; one Telegram didn't take is sent again there without asking (I21). Enforced: `src/app.rs` `stop_recording`, `send_voice`, `cant_send`.
+  - I24 Nothing is sent in a pending or closed secret chat, and nothing is forwarded out of any secret chat. Secret chat text has link previews off. Enforced: `src/app.rs` `cant_send`, `forward_selected`, `src/secret.rs` `cant_send`, `src/chats.rs` `is_secret`, `src/tg.rs` `send_text`.
   - I25 A bot's reply button sends its words as plain text. A lone 🎲 is sent as a die (`inputMessageDice`) only where dice may be sent, never in a secret chat. Enforced: `src/tg.rs` `send_plain`, `send_dice`, `src/app.rs` `rolls_die`, `src/chats.rs` `sends_other`.
-- sinks: `sendMessage`, `sendMessageAlbum`, `forwardMessages`, `setChatDraftMessage`, the system clipboard, OSC 52.
+  - I38 What's written goes to the chat, forum topic or comments thread it was written in, and a recording to its chat or forum topic (I23), not what's open when a `Confirm` is answered; a message sent again goes where it was. Enforced: `src/messages.rs` `OpenChat::destination`, `src/app.rs` `toggle_recording`, `Confirmed::Voice`, `send_voice`, `src/tg.rs` `resend`.
+- sinks: every request in `src/tg.rs` that others see or that changes something of the user's, such as `sendMessage`, `sendMessageAlbum`, `resendMessages`, `forwardMessages`, the `editMessage…` ones (`editMessageSchedulingState` sends a scheduled message now), `addMessageReaction`, `setPollAnswer`, `getCallbackQueryAnswer`, `openWebApp`, `joinChat`, `joinChatByInviteLink`, `deleteMessages`, `setChatDraftMessage`, the system clipboard, OSC 52.
 
 ### S6 Proxy and connection
-- paths: `src/proxy.rs`, `src/tg.rs`, `src/app.rs`
+- paths: `src/proxy.rs`, `src/tg.rs`, `src/app.rs`, `src/config.rs`, `src/settings.rs`
 - reached by: P1 (proxy links in messages), P3, P6
 - input: proxy links, `:proxy`, `settings.toml`, `TG_PROXY`.
 - invariants:
@@ -125,7 +126,7 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 - sinks: TDLib's `addProxy`, `disableProxy`, `setNetworkType`.
 
 ### S7 Local files, settings and the environment
-- paths: `src/config.rs`, `src/settings.rs`, `src/theme.rs`, `src/chime.rs`, `src/clipboard.rs`, `src/record.rs`, `src/tmux.rs`, `src/main.rs`, `src/demo.rs`, `src/tg.rs`
+- paths: `src/config.rs`, `src/settings.rs`, `src/theme.rs`, `src/chime.rs`, `src/clipboard.rs`, `src/record.rs`, `src/tmux.rs`, `src/main.rs`, `src/demo.rs`, `src/tg.rs`, `src/big_emoji.rs`, `src/app.rs`
 - reached by: P4, P5
 - input: `.env` in the working folder, theme and sound files, `fc-match`'s answer, tmux's answers, shared temporary folders.
 - invariants:
@@ -148,5 +149,5 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 ## Global invariants
 - G1 Every TDLib answer carries what was asked (client id, `Page`, query, generation, `App.finding`), and one that went stale is dropped. Enforced: `src/tg.rs` `Tagged`, `src/app.rs` `on_tagged`.
 - G2 Nothing that takes the keys pops up while the user is busy, and every popup counts as one for receipts. Enforced: `src/app.rs` `busy`, `popup_open`, `close_popups`.
-- G3 No program is started through a shell. Each gets fixed arguments, and message data never reaches its command line except as a file path. Enforced: `src/app.rs` `open_externally`, `src/video.rs` `ffmpeg_args`, `mpv_args`.
+- G3 No program is started through a shell. Each gets fixed arguments, and message data reaches its command line only as a file path, a link given to the opener, or capped sizes in a filter tuigram writes. Enforced: wherever a `Command` is built, for message data `src/app.rs` `open_externally`, `reveal_in_file_manager`, `show_in_explorer` (quotes the path itself), `show_over_dbus`, `mark_downloaded`, `src/video.rs` `ffmpeg_args`, `ffmpeg_loop_args`, `ffmpeg_still_args`, `mpv_args`, `pepper_args`.
 - G4 A panic restores the terminal, sends offline, and prints its message through `text::clean`. Enforced: `src/main.rs` (panic hook), `src/tg.rs` `offline_now`.

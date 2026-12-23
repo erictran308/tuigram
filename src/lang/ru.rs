@@ -544,6 +544,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открывает {host} в браузере, сначала спросив"
         }
         "Opens {url} in tuigram" => "Открывает {url} в tuigram",
+        "Opens {url} in tuigram if it can, else in your browser, asking first" => {
+            "Открывает {url} в tuigram, если может, иначе в браузере, сначала спросив"
+        }
         "Opens your chat with {name}" => "Открывает ваш чат с пользователем: {name}",
         "Copies" => "Копирует",
         "Sends as you" => "Отправляет от вашего имени",
@@ -1240,8 +1243,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Кнопки ботов",
         "Move, as the buttons are laid out" => "Движение по кнопкам, как они разложены",
         "Next / previous button" => "Следующая / предыдущая кнопка",
-        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
-            "Нажать: бот ответит; ссылка, игра или мини-приложение откроется (сначала спросит); кнопка-ответ пошлёт свои слова"
+        "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words" => {
+            "Нажать: бот ответит; ссылка, игра или мини-приложение откроется (вне tuigram сначала спросит); кнопка-ответ пошлёт свои слова"
         }
         "Stop a web app still opening" => "Остановить мини-приложение, которое ещё открывается",
         "Secret chats" => "Секретные чаты",

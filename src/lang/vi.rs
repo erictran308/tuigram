@@ -517,6 +517,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Opens {host} in your browser, asking first" => "Mở {host} trong trình duyệt, có hỏi trước",
         "Opens {url} in tuigram" => "Mở {url} trong tuigram",
+        "Opens {url} in tuigram if it can, else in your browser, asking first" => {
+            "Mở {url} trong tuigram nếu được, nếu không thì trong trình duyệt, có hỏi trước"
+        }
         "Opens your chat with {name}" => "Mở cuộc trò chuyện với {name}",
         "Copies" => "Sao chép",
         "Sends as you" => "Gửi dưới tên bạn",
@@ -1193,8 +1196,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Nút của bot",
         "Move, as the buttons are laid out" => "Di chuyển theo cách bố trí các nút",
         "Next / previous button" => "Nút sau / trước",
-        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
-            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước); nút trả lời gửi nội dung của nó"
+        "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words" => {
+            "Bấm nút: bot trả lời; liên kết, trò chơi hay ứng dụng web được mở (hỏi trước nếu mở ngoài tuigram); nút trả lời gửi nội dung của nó"
         }
         "Stop a web app still opening" => "Dừng ứng dụng web đang mở",
         "Secret chats" => "Cuộc trò chuyện bí mật",

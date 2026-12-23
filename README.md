@@ -40,7 +40,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Not sent? Send again.** A message that didn't go out says "not sent", and `Enter` sends it again.
 - **Folders.** Your Telegram folders, and the archive, are tabs over the chat list, each with its unread chats; `Tab` and `Shift-Tab` go round them.
 - **Forum topics.** A group split into topics shows them in a pane of their own beside the chat list, with their unread counts and newest message; `Enter` opens one, and what you write goes there.
-- **Bot buttons.** A bot's buttons show under its message. `Enter` lists them to press: the bot answers, a link opens (asking first), a reply button sends its words, and a game or a web app opens in your browser (asking first: a web app opens signed in as you, so the bot learns your name, username, photo and language, and parts of it that need Telegram's own apps, such as its main button, don't work).
+- **Bot buttons.** A bot's buttons show under its message. `Enter` lists them to press: the bot answers, a link opens (asking first, unless it's a Telegram link that opens in tuigram), a reply button sends its words, and a game or a web app opens in your browser (asking first: a web app opens signed in as you, so the bot learns your name, username, photo and language, and parts of it that need Telegram's own apps, such as its main button, don't work).
 - **Pinned messages.** `P` pins a message (for both of you or just you, with or without notifying a group) or unpins it. A bar over the chat shows the newest pinned message, and `gp` lists them all to jump to.
 - **Jump back.** `Ctrl-o` goes back to the chat you were in before, as in vim, and `Ctrl-i` forward again.
 - **Catch up.** Chats open at the first message you haven't read, under a line that says so, as in Telegram, and nothing is marked read until you get to the newest. `gu` jumps back to that line. Chats where someone mentioned you or answered you show an `@`, and `gm` goes to each of those messages in turn, then back through the ones you'd already seen (`gM` goes forward). Chats where someone reacted to your messages show a `❤`, and `ge` and `gE` go through those the same way.
@@ -52,7 +52,7 @@ With Rust: `cargo binstall tuigram-cli` gets the same ready-made app.
 - **Notifications.** New messages pop up as system notifications while you're in another window, and the window title counts your unread chats. Telegram's mute settings apply.
 - **Make it yours.** Catppuccin, Tokyo Night, Dracula, Gruvbox, Nord and Rosé Pine themes or [your own](#themes), and highlights that make your important chats stand out.
 - **Private by design.** tuigram talks only to Telegram. No telemetry, no accounts and no servers in between. Your session stays on your machine, and read receipts go out only for messages you've actually had in front of you.
-- **Careful with what others send.** A file that could run a program, or a link whose text hides where it really goes, asks before opening.
+- **Careful with what others send.** A file that could run a program, or a link whose text hides where it really goes, asks before opening. A Telegram link to a chat, message or invite opens right in tuigram, by its real address.
 
 <table>
   <tr>
@@ -173,7 +173,7 @@ The status bar always shows the keys for where you are. The essentials:
 | `j` / `k` | Move down / up |
 | `gg` / `G` | Jump to top / bottom |
 | `Ctrl-d` / `Ctrl-u` | Half a page down / up |
-| `Enter` / `l` | Open a chat, at its first unread message if it has some, with what you left written there in the composer (a forum shows its topics: `Enter` opens one); show a photo as big as the window allows (over SSH at half that at first, since every pixel crosses the connection; `h` / `l` the one before / after it, `j` / `k` zoom in / out, up to filling the window, `o` opens it in your default app and `y` copies it, unless the chat doesn't allow saving, `Esc` closes it); or open the file or link in a message (files that could run code, and links that hide their address, ask first: `y` opens). On a message that wasn't sent, `Enter` sends it again; on one with spoilers, it shows them first; on a voice message, it plays it in tuigram, and pauses it; on a poll, it votes; on a bot's message, it lists its buttons, then the message's file and links (`h/j/k/l` choose, `Enter` presses); a `t.me` link opens in tuigram |
+| `Enter` / `l` | Open a chat, at its first unread message if it has some, with what you left written there in the composer (a forum shows its topics: `Enter` opens one); show a photo as big as the window allows (over SSH at half that at first, since every pixel crosses the connection; `h` / `l` the one before / after it, `j` / `k` zoom in / out, up to filling the window, `o` opens it in your default app and `y` copies it, unless the chat doesn't allow saving, `Esc` closes it); or open the file or link in a message (files that could run code, and links that leave tuigram and hide their address, ask first: `y` opens). On a message that wasn't sent, `Enter` sends it again; on one with spoilers, it shows them first; on a voice message, it plays it in tuigram, and pauses it; on a poll, it votes; on a bot's message, it lists its buttons, then the message's file and links (`h/j/k/l` choose, `Enter` presses); a `t.me` link opens in tuigram |
 | `Tab` / `Shift-Tab` | In the chat list: your next / previous folder, in Telegram's order, then the archive. With folders, they're tabs over the list, each with its count of unread chats |
 | `h` / `Esc` | Back to the chat list, or from a topic to its forum's topics. To have the list on the right, tick **On the right side of the window** in `?` > **Settings**; `h` and `l` then swap, to follow the screen |
 | `i` | Write a message: `Enter` sends, `Alt-Enter` or `Ctrl-j` starts a new line, `Esc` stops, leaving what you wrote as the chat's draft, on your other devices too. `@name` or `:emoji` shows suggestions, and so does `/` starting a message (the bots' commands); `Tab` puts one in. You stay in Insert mode to write the next one, unless you tick **Back to Normal mode after sending** in `?` > **Settings**. Long lines wrap onto the next row; untick **Wrap long lines onto the next row** there to keep each on one row, scrolled sideways |
@@ -267,7 +267,7 @@ A secret chat is end-to-end encrypted: only you and the other person can read it
 - Photos with a short timer, and view-once photos in other chats, show as `[Photo · Enter to view]`. `Enter` shows it; once it's downloaded, its timer starts and the sender is told it was opened. It's covered again once you move off it, switch windows or stop pressing keys for a while. Voice messages like that play in tuigram itself, and their timer starts once they do. Videos and GIFs like that only play in another app, which would keep them, so they say to watch them in Telegram on your phone. `y` doesn't copy any of these.
 - `:key` shows the picture both apps draw from the chat's encryption key, and the key in numbers. If the other person sees the same in their app, nobody is in between. In a window too small for all of it, it asks for a bigger one rather than show part.
 - `:leave` ends the chat for both of you and deletes it from this computer (it asks first).
-- Links you send go without a preview, which Telegram's servers would make, seeing the link. Notifications say only "Secret chat: New message". Searching finds words and `has:`, but not `from:`, and messages can't be forwarded out.
+- Links you send go without a preview, which Telegram's servers would make, seeing the link. New messages' notifications say at most "Secret chat" and that there are new ones, or how many: never who wrote or what. Searching finds words and `has:`, but not `from:`, and messages can't be forwarded out.
 
 When someone else starts a secret chat with you, it goes to whichever of your devices accepts it first. tuigram leaves those to your phone, unless you tick **Take the ones others start here, not on your phone** in `?` > **Settings**. Telegram hears about the setting once you're logged in, so one could still be taken in the moments before; the status bar then says so. Since they live only on this computer, logging out, or deleting [your data folder](#your-data), deletes them for good.
 
@@ -366,7 +366,7 @@ Environment variables:
 
 ## Development
 
-All of tuigram's code is written by [Claude](https://www.anthropic.com/claude), Anthropic's AI, through [Claude Code](https://claude.com/claude-code). [CLAUDE.md](CLAUDE.md) holds the instructions it works from.
+All of tuigram's code is written by [Claude](https://www.anthropic.com/claude), Anthropic's AI, through [Claude Code](https://claude.com/claude-code). [AGENTS.md](AGENTS.md) and [docs/internals/](docs/internals) hold the instructions it works from.
 
 ```sh
 git clone https://github.com/erictran308/tuigram && cd tuigram
