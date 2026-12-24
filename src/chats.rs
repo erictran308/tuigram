@@ -21,6 +21,7 @@ use crate::draft::Draft;
 use crate::images::Thumbnail;
 use crate::lang;
 use crate::messages::{Sender, decode_minithumbnail, one_line, without_spoilers};
+use crate::rights::{self, Own, What};
 use crate::search;
 use crate::secret::Secret;
 use crate::service::Service;
@@ -109,9 +110,8 @@ pub struct Chat {
     /// Seconds messages last: once seen in a secret chat, once sent in
     /// others; 0 for as long as anyone keeps them.
     auto_delete: i32,
-    /// In a group, its members may send stickers, GIFs and dice (TDLib's
-    /// `can_send_other_messages`).
-    members_send_other: bool,
+    /// What a group lets its members do.
+    members_may: ChatPermissions,
     /// Who you send as there, if TDLib picked: you, a channel of yours, or
     /// the group itself.
     send_as: Option<Sender>,
@@ -332,10 +332,12 @@ pub struct Chats {
     /// Channels you only read, by supergroup id: not their owner, nor an
     /// admin who may post.
     read_only: HashSet<i64>,
-    /// Groups where your status, not what members may do, decides whether
-    /// you send stickers, GIFs and dice: yes as the owner or an admin, no
-    /// when restricted from them.
-    own_rights: HashMap<Peer, bool>,
+    /// Groups where your status changes what you may send: anything as the
+    /// owner or an admin, less than other members when restricted.
+    own_rights: HashMap<Peer, Own>,
+    /// Whether you boosted a supergroup enough that what it lets its
+    /// members do doesn't hold you back, once TDLib said.
+    boosted: HashMap<i64, bool>,
     /// Groups you're an anonymous admin of: what you send there goes out as
     /// the group.
     anonymous: HashSet<Peer>,
@@ -424,7 +426,7 @@ impl Chats {
             notifications: chat.notification_settings,
             secret_id,
             auto_delete: chat.message_auto_delete_time,
-            members_send_other: chat.permissions.can_send_other_messages,
+            members_may: chat.permissions,
             send_as: chat.message_sender_id.as_ref().map(Sender::from),
         };
         let entry = self.by_id.entry(chat.id).insert_entry(entry).into_mut();
@@ -971,8 +973,20 @@ impl Chats {
     /// What a group lets its members do, from `updateChatPermissions`.
     pub fn set_permissions(&mut self, chat_id: i64, permissions: &ChatPermissions) {
         if let Some(chat) = self.by_id.get_mut(&chat_id) {
-            chat.members_send_other = permissions.can_send_other_messages;
+            chat.members_may = permissions.clone();
         }
+    }
+
+    /// Your boosts of a supergroup and how many lift its members' limits, 0
+    /// for never, from its full info.
+    pub fn set_boosts(&mut self, supergroup_id: i64, mine: i32, needed: i32) {
+        self.boosted
+            .insert(supergroup_id, needed > 0 && mine >= needed);
+    }
+
+    /// Whether [`Chats::set_boosts`] was told of the supergroup.
+    pub fn boosts_known(&self, supergroup_id: i64) -> bool {
+        self.boosted.contains_key(&supergroup_id)
     }
 
     /// Who what you send in chat `chat_id` goes out as: TDLib's pick, from
@@ -1001,10 +1015,17 @@ impl Chats {
     /// Your status in a group, from `updateSupergroup` or `updateBasicGroup`.
     pub fn set_status(&mut self, group: Peer, status: &ChatMemberStatus) {
         let rights = match status {
-            ChatMemberStatus::Creator(_) | ChatMemberStatus::Administrator(_) => Some(true),
-            ChatMemberStatus::Restricted(r) if !r.permissions.can_send_other_messages => {
-                Some(false)
+            ChatMemberStatus::Creator(_) | ChatMemberStatus::Administrator(_) => {
+                Some(Own::Anything)
             }
+            ChatMemberStatus::Restricted(r) => Some(Own::Only {
+                permissions: r.permissions.clone(),
+                until: r.restricted_until_date,
+            }),
+            ChatMemberStatus::Banned(b) => Some(Own::Only {
+                permissions: ChatPermissions::default(),
+                until: b.banned_until_date,
+            }),
             _ => None,
         };
         match rights {
@@ -1022,19 +1043,36 @@ impl Chats {
         };
     }
 
-    /// Whether you may send stickers, GIFs and dice in the chat: anywhere
-    /// but a group that keeps them from its members, unless you're its
-    /// owner or an admin, or one that keeps them from you.
-    pub fn sends_other(&self, chat_id: i64) -> bool {
-        let Some(chat) = self.by_id.get(&chat_id) else {
-            return true;
-        };
-        match chat.peer {
-            Some(group @ (Peer::BasicGroup(_) | Peer::Supergroup(_))) => {
-                (self.own_rights.get(&group).copied()).unwrap_or(chat.members_send_other)
-            }
-            _ => true,
+    /// Why you can send none of `kinds` in the chat, or `None` if you can:
+    /// a channel you only read, or a group whose admins keep them from its
+    /// members or from you.
+    pub fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+        // Until your boosts are known, Telegram decides, as TDLib lets it.
+        self.barred(chat_id, kinds, false)
+    }
+
+    /// Whether a sticker or a die is sure to be taken in the chat. Until
+    /// your boosts of a group are known, what its members may send decides.
+    pub fn takes_extras(&self, chat_id: i64) -> bool {
+        self.barred(chat_id, &[What::Extra], true).is_none()
+    }
+
+    /// `unknown`: whether its members' limits hold you back in a supergroup
+    /// whose boosts aren't known.
+    fn barred(&self, chat_id: i64, kinds: &[What], unknown: bool) -> Option<String> {
+        if self.read_only(chat_id) {
+            return Some(lang::t("Only the channel's admins post in it").into());
         }
+        let chat = self.by_id.get(&chat_id).filter(|c| !c.is_channel)?;
+        let group =
+            (chat.peer).filter(|peer| matches!(peer, Peer::BasicGroup(_) | Peer::Supergroup(_)))?;
+        let held_back = match group {
+            Peer::Supergroup(id) => self.boosted.get(&id).map_or(unknown, |boosted| !boosted),
+            _ => true,
+        };
+        let members = held_back.then_some(&chat.members_may);
+        let now = chrono::Utc::now().timestamp();
+        rights::barred(members, self.own_rights.get(&group), kinds, now)
     }
 
     /// Telegram makes links to messages only in supergroups and channels.
@@ -1239,7 +1277,19 @@ impl Chat {
             notifications: ChatNotificationSettings::default(),
             secret_id: None,
             auto_delete: 0,
-            members_send_other: true,
+            members_may: ChatPermissions {
+                can_send_basic_messages: true,
+                can_send_audios: true,
+                can_send_documents: true,
+                can_send_photos: true,
+                can_send_videos: true,
+                can_send_video_notes: true,
+                can_send_voice_notes: true,
+                can_send_polls: true,
+                can_send_other_messages: true,
+                can_add_link_previews: true,
+                ..Default::default()
+            },
             send_as: None,
         }
     }

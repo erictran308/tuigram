@@ -73,6 +73,16 @@ pub struct Take {
 }
 
 impl Take {
+    /// One second recorded to `path`.
+    #[cfg(test)]
+    pub fn at(path: PathBuf) -> Take {
+        Take {
+            path,
+            duration: 1,
+            waveform: String::new(),
+        }
+    }
+
     /// The file, to keep: the [`Take`] then leaves it alone. The caller
     /// deletes it once Telegram has the message it was sent as.
     pub fn into_path(mut self) -> PathBuf {

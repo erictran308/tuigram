@@ -39,7 +39,7 @@ Read the docs whose rows cover the behavior you're changing, not the others. Go 
 | [docs/internals/secret-chats.md](docs/internals/secret-chats.md) | secret chats, view-once media, self-destruct timers, what can't be copied | `secret.rs` |
 | [docs/internals/reactions.md](docs/internals/reactions.md) | reactions, `gr`, `gs` | `reactions.rs`, `who_reacted.rs`, `ui/who_reacted.rs`, `seen.rs`, `ui/seen.rs` |
 | [docs/internals/stickers.md](docs/internals/stickers.md) | stickers, lone emoji, dice | `stickers.rs`, `ui/stickers.rs`, `big_emoji.rs`, `dice.rs` |
-| [docs/internals/composer.md](docs/internals/composer.md) | completion, attaching files, sending, refused messages, clipboard | `complete.rs`, `attach.rs`, `clipboard.rs` |
+| [docs/internals/composer.md](docs/internals/composer.md) | completion, attaching files, sending, refused messages, what you may send where, clipboard | `complete.rs`, `attach.rs`, `clipboard.rs`, `rights.rs` |
 | [docs/internals/scheduled.md](docs/internals/scheduled.md) | `:schedule`, `:scheduled` | `schedule.rs`, `ui/scheduled.rs` |
 | [docs/internals/search.md](docs/internals/search.md) | search, `has:` media browser | `search.rs` |
 | [docs/internals/rendering.md](docs/internals/rendering.md) | layout, bubbles, boxes, pills, animations | `ui/mod.rs`, `ui/messages.rs`, `motion.rs`, `ui/motion.rs` |

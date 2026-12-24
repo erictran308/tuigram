@@ -772,6 +772,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "micrô cho mẫu {format} mà tuigram không nhận được"
         }
         "tuigram can't record on this system yet" => "tuigram chưa ghi âm được trên hệ thống này",
+        // rights.rs
+        "messages" => "tin nhắn",
+        "text messages" => "tin nhắn văn bản",
+        "photos" => "ảnh",
+        "files" => "tệp",
+        "voice messages" => "tin nhắn thoại",
+        "polls" => "cuộc bình chọn",
+        "stickers" => "nhãn dán",
+        "This group doesn't let its members send {what}" => {
+            "Nhóm này không cho phép thành viên gửi {what}"
+        }
+        "The admins of this group have restricted your ability to send {what}" => {
+            "Quản trị viên của nhóm này đã hạn chế bạn gửi {what}"
+        }
+        "The admins of this group have restricted your ability to send {what} until {date}" => {
+            "Quản trị viên của nhóm này đã hạn chế bạn gửi {what} đến {date}"
+        }
         // search.rs
         "Only one {key} at a time" => "Chỉ được dùng {key} một lần",
         "Dates are like 2025-10-01, not \"{value}\"" => {

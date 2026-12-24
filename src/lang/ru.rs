@@ -789,6 +789,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "tuigram can't record on this system yet" => {
             "tuigram пока не умеет записывать звук в этой системе"
         }
+        // rights.rs
+        "messages" => "сообщения",
+        "text messages" => "текстовые сообщения",
+        "photos" => "фото",
+        "files" => "файлы",
+        "voice messages" => "голосовые сообщения",
+        "polls" => "опросы",
+        "stickers" => "стикеры",
+        "This group doesn't let its members send {what}" => {
+            "В этой группе участникам нельзя отправлять {what}"
+        }
+        "The admins of this group have restricted your ability to send {what}" => {
+            "Администраторы этой группы запретили вам отправлять {what}"
+        }
+        "The admins of this group have restricted your ability to send {what} until {date}" => {
+            "Администраторы этой группы запретили вам отправлять {what} до {date}"
+        }
         // search.rs
         "Only one {key} at a time" => "{key} можно указать только один раз",
         "Dates are like 2025-10-01, not \"{value}\"" => {

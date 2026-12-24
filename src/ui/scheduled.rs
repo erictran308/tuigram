@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::{Cover, center, confirm_rows, hint_width, popup_block, truncate};
+use super::{Cover, center, confirm_rows, hint_width, popup_block, truncate, without_keys};
 use crate::lang;
 use crate::schedule::ScheduledMenu;
 use crate::theme::Colors;
@@ -26,6 +26,7 @@ pub(super) fn draw(
     area: Rect,
     menu: &ScheduledMenu,
     whose: &str,
+    sends: bool,
     colors: &Colors,
 ) {
     let rows = menu.rows.as_deref().unwrap_or_default();
@@ -64,12 +65,14 @@ pub(super) fn draw(
         true => lang::t(" `Esc` close "),
         false => lang::t(" `Enter` send now · `d` cancel · `Esc` close "),
     };
+    let refused: &[&str] = if sends { &[] } else { &["`Enter`"] };
+    let keys = without_keys(keys, refused);
     // Cut to fit, it would lose its start: the `Enter`.
-    let keys = match hint_width(keys) + 2 <= usize::from(width) {
+    let keys = match hint_width(&keys) + 2 <= usize::from(width) {
         true => keys,
-        false => " `Enter` · `d` · `Esc` ",
+        false => without_keys(" `Enter` · `d` · `Esc` ", refused),
     };
-    let block = popup_block(title, keys, colors);
+    let block = popup_block(title, &keys, colors);
     let inner = block.inner(popup);
     frame.render_widget(Cover, popup);
     frame.render_widget(block, popup);

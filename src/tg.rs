@@ -212,6 +212,12 @@ pub enum TgEvent {
         query: String,
         user_ids: Vec<i64>,
     },
+    /// Your boosts of a supergroup, and how many lift its members' limits.
+    Boosts {
+        supergroup_id: i64,
+        mine: i32,
+        needed: i32,
+    },
     /// The commands of a chat's bots, for `/` completion. Failures find
     /// none.
     Commands {
@@ -2132,6 +2138,24 @@ impl Tg {
                 query,
                 user_ids,
             });
+        });
+    }
+
+    /// Asks how much you boosted a supergroup, as [`TgEvent::Boosts`]. A
+    /// failure says nothing: Telegram then decides what you may send.
+    pub fn boosts(&self, supergroup_id: i64) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            if let Ok(enums::SupergroupFullInfo::SupergroupFullInfo(info)) =
+                functions::get_supergroup_full_info(supergroup_id, client_id).await
+            {
+                let _ = tx.send(TgEvent::Boosts {
+                    supergroup_id,
+                    mine: info.my_boost_count,
+                    needed: info.unrestrict_boost_count,
+                });
+            }
         });
     }
 

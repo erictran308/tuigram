@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::Padding;
 
-use super::{Cover, center, popup_block, text_rows};
+use super::{Cover, center, popup_block, text_rows, without_keys};
 use crate::lang;
 use crate::select::TextSelect;
 use crate::theme::Colors;
@@ -15,8 +15,15 @@ use crate::theme::Colors;
 /// hard to read.
 const WIDTH: u16 = 76;
 
-/// As tall as the text, up to the pane, over which it's centered.
-pub(super) fn draw(frame: &mut Frame, area: Rect, select: &mut TextSelect, colors: &Colors) {
+/// As tall as the text, up to the pane, over which it's centered. `replies`:
+/// whether `r` can answer there, else it isn't offered.
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    select: &mut TextSelect,
+    replies: bool,
+    colors: &Colors,
+) {
     let width = WIDTH.min(area.width);
     // Inside the borders, a column of margin each side.
     let rows = text_rows(&select.text, width.saturating_sub(4)).max(1);
@@ -26,8 +33,10 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, select: &mut TextSelect, color
         true => lang::t(" `y` copy · `r` quote · `Esc` cancel "),
         false => lang::t(" `v` select · `r` reply · `Esc` close "),
     };
+    let refused: &[&str] = if replies { &[] } else { &["`r`"] };
+    let keys = without_keys(keys, refused);
     let title = lang::t(" Select text ");
-    let block = popup_block(title, keys, colors).padding(Padding::horizontal(1));
+    let block = popup_block(title, &keys, colors).padding(Padding::horizontal(1));
     let inner = block.inner(popup);
     select.rows = inner.height;
     frame.render_widget(Cover, popup);
