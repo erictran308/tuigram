@@ -5490,6 +5490,7 @@ mod tests {
             chat_id: 1,
             topic: None,
             message_id: Some(2),
+            opening: false,
         });
         assert_eq!(jump_hints(&open, &jumps), ["`Ctrl-o` back"]);
     }

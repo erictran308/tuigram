@@ -54,6 +54,8 @@ pub enum TgEvent {
         chat_id: i64,
         topic: Option<Topic>,
         page: Page,
+        /// The number the request was made with.
+        asked: u32,
         messages: Option<Vec<types::Message>>,
     },
     /// Where a channel post's comments are: the discussion group's chat and
@@ -939,7 +941,13 @@ impl Tg {
     /// Fetches a page of history, up to `limit` (at most 100) messages:
     /// of the whole chat, one of a forum's topics, or a post's comments.
     /// TDLib may return fewer.
-    pub fn load_history(&self, chat_id: i64, topic: Option<Topic>, page: Page, limit: i32) {
+    pub fn load_history(
+        &self,
+        (chat_id, topic): (i64, Option<Topic>),
+        page: Page,
+        asked: u32,
+        limit: i32,
+    ) {
         let (from, offset) = from_and_offset(page, limit);
         let tx = self.tx.clone();
         let client_id = self.client_id;
@@ -975,6 +983,7 @@ impl Tg {
                 chat_id,
                 topic,
                 page,
+                asked,
                 messages,
             });
         });

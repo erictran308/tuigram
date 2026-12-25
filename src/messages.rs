@@ -1,6 +1,6 @@
 //! History of the open chat, sorted by message id (which is chronological).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
@@ -1648,13 +1648,36 @@ pub struct OpenChat {
     /// with the cursor on it: the frame keeps the view there, where a key's
     /// move onto it shows it from its top. Cleared once the cursor moves.
     pub wheeled: Option<i64>,
+
     /// The `getChatHistory` request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
+    /// The number of the last request, which its answer comes back with.
+    pub asked: u32,
     /// There's nothing older than the oldest loaded message.
     pub all_loaded: bool,
     /// The loaded messages reach the newest one, so new arrivals join them.
     pub at_newest: bool,
+    /// The newest message known that wasn't taken, as they didn't reach the
+    /// newest, or was dropped again; 0 for none. They don't reach the newest
+    /// until it's loaded too.
+    pub missed: i64,
+    /// How far the loaded messages went when it was last looked for.
+    missed_past: Option<i64>,
+    /// Those from someone else that came since TDLib last counted the
+    /// chat's unread messages, but for any deleted: with the chat open, it
+    /// counts them only a moment later.
+    pub came: BTreeSet<i64>,
+    /// The page on its way was asked for as one on the other side of the
+    /// loaded messages was refused: refused too, neither is asked for again.
+    pub other_side: bool,
+    /// You asked for the newest (`G`, sending), and its page is still to
+    /// come: it's followed, whatever came unseen before it.
+    pub to_newest: bool,
+    /// Messages of yours still sending, or that failed, that don't join up
+    /// with the loaded ones yet: TDLib's pages of a forum's General topic
+    /// leave them out, so they're kept to be added once they do.
+    unsent: BTreeMap<i64, Msg>,
     pub search: Option<MessageSearch>,
     /// Set with `r`; the next message sent answers this one.
     pub reply: Option<Replied>,
@@ -1696,7 +1719,7 @@ pub struct OpenChat {
     pub unread_after: Option<i64>,
     /// The last message read when the chat or topic was opened with unread
     /// messages: "Unread messages" shows over the first after it, and `gu`
-    /// goes there, until it's left.
+    /// goes there, until it's left, or opens anew at what came unseen since.
     pub unread_line: Option<i64>,
     /// What `gm`, `gM`, `ge` or `gE` asked TDLib for, while the answer is on
     /// its way and the cursor hasn't been moved since.
@@ -1728,10 +1751,18 @@ impl OpenChat {
             selected: None,
             scroll: None,
             wheeled: None,
+
             layout: None,
             loading: None,
+            asked: 0,
+            to_newest: false,
             all_loaded: false,
             at_newest: true,
+            missed: 0,
+            missed_past: None,
+            came: BTreeSet::new(),
+            other_side: false,
+            unsent: BTreeMap::new(),
             search: None,
             reply: None,
             editing: None,
@@ -1949,7 +1980,7 @@ impl OpenChat {
     /// The messages drawn as one bubble with message `id`: its album of
     /// photos or videos, or just itself. Albums of files show each file as
     /// its own message.
-    fn bubble(&self, id: i64) -> Vec<(i64, &Msg)> {
+    pub fn bubble(&self, id: i64) -> Vec<(i64, &Msg)> {
         let Some(msg) = self.messages.get(&id) else {
             return Vec::new();
         };
@@ -2210,8 +2241,10 @@ impl OpenChat {
         }
         let loaded = self.messages.len();
         if self.selected.is_none() {
-            while self.messages.len() > MAX_FOLLOWED {
-                self.messages.pop_first();
+            while self.messages.len() > MAX_FOLLOWED
+                && let Some((id, msg)) = self.messages.pop_first()
+            {
+                self.set_aside(id, msg);
                 self.all_loaded = false;
             }
         } else if self.messages.len() > MAX_LOADED {
@@ -2220,8 +2253,9 @@ impl OpenChat {
             // down.
             while self.messages.len() > MAX_LOADED
                 && self.messages.last_key_value().map(|(&id, _)| id) != self.selected
+                && let Some((id, msg)) = self.messages.pop_last()
             {
-                self.messages.pop_last();
+                self.set_aside(id, msg);
             }
             self.at_newest = false;
         }
@@ -2243,8 +2277,11 @@ impl OpenChat {
         match page {
             Page::Latest => {
                 // Keep anything that arrived after TDLib put the page together.
-                let page_newest = messages.iter().map(|(id, _)| *id).max();
-                self.messages.retain(|&id, _| Some(id) > page_newest);
+                let after = messages.iter().map(|(id, _)| *id + 1).max();
+                let newer = self.messages.split_off(&after.unwrap_or(0));
+                for (id, msg) in std::mem::replace(&mut self.messages, newer) {
+                    self.set_aside(id, msg);
+                }
                 self.at_newest = true;
                 self.all_loaded = messages.is_empty();
             }
@@ -2252,11 +2289,7 @@ impl OpenChat {
                 if messages.is_empty() {
                     return;
                 }
-                self.messages.clear();
-                self.scroll = None;
-                self.layout = None;
-                self.at_newest = false;
-                self.all_loaded = false;
+                self.unload();
                 self.messages.extend(messages);
                 // The target, or the closest message if it's gone.
                 self.selected = self
@@ -2286,20 +2319,71 @@ impl OpenChat {
     }
 
     /// Swaps a message sent under a temporary id for the server's version.
-    pub fn replace(&mut self, old_id: i64, message: Message) {
-        // Not loaded if an older part of the chat is shown; it loads with the rest.
-        if self.messages.remove(&old_id).is_none() {
-            return;
+    /// Returns false, changing nothing shown, if it isn't known here.
+    pub fn replace(&mut self, old_id: i64, message: &Message) -> bool {
+        // A reply to a message that was still sending goes to its real id,
+        // one put away while you edit too.
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id == old_id {
+                reply.id = message.id;
+            }
         }
-        if self.selected == Some(old_id) {
-            self.selected = Some(message.id);
+        let aside = self.unsent.remove(&old_id).is_some();
+        let loaded = self.messages.remove(&old_id).is_some();
+        if !loaded && !aside {
+            return false;
         }
-        // A reply to a message that was still sending goes to its real id.
-        if let Some(reply) = self.reply.as_mut().filter(|r| r.id == old_id) {
-            reply.id = message.id;
+        // One sent goes to the end. One that failed keeps its place, unless
+        // the id right after its own is taken: then it goes to the end too.
+        let failed = message.sending_state.is_some();
+        let beside = message.id == old_id + 1;
+        // On screen already, one that failed stays though nothing else is.
+        let fits = match loaded {
+            true => failed && beside || self.joins(message.id),
+            false => self.takes(message),
+        };
+        if fits {
+            // First, as what's trimmed around the cursor goes by it.
+            if self.selected == Some(old_id) {
+                self.selected = Some(message.id);
+            }
+            self.insert(message.clone());
+        } else {
+            self.miss(message.clone());
         }
-        self.insert(message);
+        self.keep_cursor_loaded();
         self.forget_replaced_view();
+        true
+    }
+
+    /// Adds a message of yours that was sent, or failed, where it goes: with
+    /// the loaded ones only if it joins up with them. Past their end, those
+    /// between would never load, and be read unseen.
+    pub fn put(&mut self, message: Message) {
+        match self.takes(&message) {
+            true => self.insert(message),
+            false => self.miss(message),
+        }
+    }
+
+    /// Whether `message` of yours, sent or failed, goes with the loaded
+    /// ones. One that failed may be old, so with none loaded yet it waits
+    /// for a page.
+    fn takes(&self, message: &Message) -> bool {
+        let failed = message.sending_state.is_some();
+        let not_yet = self.messages.is_empty() && !self.all_loaded;
+        self.joins(message.id) && !(failed && not_yet)
+    }
+
+    /// Whether message `id` would leave no gap among the loaded ones.
+    fn joins(&self, id: i64) -> bool {
+        match (self.oldest_id(), self.newest_id()) {
+            (Some(oldest), Some(newest)) => {
+                (id >= oldest || self.all_loaded) && (id <= newest || self.at_newest)
+            }
+            _ => self.at_newest,
+        }
     }
 
     /// Message `message_id` now holds `content`, loaded or not: quotes of it
@@ -2332,7 +2416,8 @@ impl OpenChat {
     /// it lost its quote, which Telegram's text no longer has there.
     pub fn set_content(&mut self, message_id: i64, content: &MessageContent) -> bool {
         let unquoted = self.requote(message_id, content);
-        let Some(msg) = self.messages.get_mut(&message_id) else {
+        let loaded = self.messages.get_mut(&message_id);
+        let Some(msg) = loaded.or_else(|| self.unsent.get_mut(&message_id)) else {
             return unquoted;
         };
         let body = body(content, msg.outgoing);
@@ -2355,6 +2440,7 @@ impl OpenChat {
         }
         // New spoilers stay hidden until asked for again.
         msg.revealed = false;
+
         if self.viewing == Some(message_id) {
             self.viewing = None;
             self.opening = None;
@@ -2420,6 +2506,21 @@ impl OpenChat {
         }
     }
 
+    /// A key or the wheel moved in the messages: no page loading later takes
+    /// the cursor away. With none loaded, or older ones on their way to the
+    /// first unread message, the chat still opens there, though: the newest,
+    /// reached before that, would be read with all those not shown yet.
+    pub fn moved_by_hand(&mut self) {
+        if !self.messages.is_empty() && !self.finding_unread() {
+            self.unread_after = None;
+        }
+    }
+
+    /// Older pages are on their way to the first unread message.
+    pub fn finding_unread(&self) -> bool {
+        self.loading.is_some() && self.unread_is_older()
+    }
+
     /// Opens at the first message after `read`, the last one read: nothing
     /// counts as followed, so nothing is read, until a page reaches the
     /// newest message and the cursor gets there.
@@ -2431,12 +2532,20 @@ impl OpenChat {
 
     /// The first page of history to load: around where you read to, for a
     /// chat that opens at its first unread message, else the newest. With
-    /// nothing read yet, the newest too, and older pages until the first.
+    /// nothing read yet, around the lowest id, for its first messages.
     pub fn first_page(&self) -> Page {
         match self.unread_after {
-            Some(read) if read > 0 => Page::Around(read),
-            _ => Page::Latest,
+            Some(read) => Page::Around(read.max(1)),
+            None => Page::Latest,
         }
+    }
+
+    /// On the way to the first unread message, with none or only your own
+    /// loaded after where you read to: it's in a newer page.
+    pub fn unread_is_newer(&self) -> bool {
+        self.unread_after.is_some_and(|read| {
+            !self.at_newest && self.reaches(read) && self.first_unread(read).is_none()
+        })
     }
 
     /// The chat's newest message is `newest` (0 if it isn't known): once
@@ -2448,10 +2557,84 @@ impl OpenChat {
         }
     }
 
+    /// Drops what's loaded for a page that's to replace it. Until one
+    /// reaches the newest message, what arrives isn't taken: with no page
+    /// to join up with, it would be left alone here, and read as if the
+    /// ones before it had been seen.
+    pub fn unload(&mut self) {
+        for (id, msg) in std::mem::take(&mut self.messages) {
+            self.set_aside(id, msg);
+        }
+        self.selected = None;
+        self.scroll = None;
+        self.layout = None;
+        self.at_newest = false;
+        self.all_loaded = false;
+    }
+
+    /// `message` came while the loaded ones don't reach the newest.
+    pub fn miss(&mut self, message: Message) {
+        self.set_aside(message.id, message.into());
+    }
+
+    /// Message `id` from someone else just came. Only the last few are kept
+    /// where TDLib never counts them, as in a group you only look at.
+    pub fn uncounted(&mut self, id: i64) {
+        self.came.insert(id);
+        if self.came.len() > MAX_LOADED {
+            self.came.pop_first();
+        }
+    }
+
+    fn set_aside(&mut self, id: i64, msg: Msg) {
+        match msg.state {
+            SendState::Sent if id > self.missed => {
+                (self.missed, self.missed_past) = (id, None);
+            }
+            SendState::Sent => {}
+            SendState::Pending | SendState::Failed { .. } => {
+                self.unsent.insert(id, msg);
+            }
+        }
+    }
+
+    /// Whether a page that seemed to reach the newest message was put
+    /// together before one that came meanwhile: newer ones are to be loaded
+    /// first, or that one would be read unseen. Not again once `page` was
+    /// asked for those and brought none: it was deleted since. With none,
+    /// yours still sending or failed join the loaded ones, but for any from
+    /// before the oldest of those.
+    pub fn missed_some(&mut self, page: Page) -> bool {
+        if !self.at_newest {
+            return false;
+        }
+        let newest = self.newest_id().unwrap_or(0);
+        let looked = page == Page::Latest || page == Page::Newer(newest);
+        let deleted = looked && self.missed_past == Some(newest);
+        let missed = self.missed > newest && !deleted;
+        self.missed_past = missed.then_some(newest);
+        self.at_newest = !missed;
+        if !missed {
+            self.missed = 0;
+            // One from before the oldest loaded would leave a gap after it.
+            let oldest = self.oldest_id().filter(|_| !self.all_loaded);
+            for (id, msg) in self.unsent.split_off(&oldest.unwrap_or(0)) {
+                self.messages.entry(id).or_insert(msg);
+            }
+        }
+        missed
+    }
+
     /// The loaded messages reach back to message `read`, or to the first
     /// message of the chat.
     fn reaches(&self, read: i64) -> bool {
         self.all_loaded || self.oldest_id().is_some_and(|o| o <= read)
+    }
+
+    /// On the way to the first unread message, with only messages from
+    /// after where you read to loaded: it may be in an older page.
+    pub fn unread_is_older(&self) -> bool {
+        self.unread_after.is_some_and(|read| !self.reaches(read))
     }
 
     /// The loaded messages are where the first unread one after message
@@ -2481,11 +2664,19 @@ impl OpenChat {
             return;
         };
         if self.messages.range(read + 1..).next().is_none() {
+            // Deleted since: the newest is followed, as with none unread.
+            if self.at_newest {
+                (self.selected, self.unread_after) = (None, None);
+            }
             return;
         }
         if !self.reaches(read) {
             // Maybe older still: as far as is loaded, for now.
             self.selected = self.oldest_id();
+            return;
+        }
+        if self.unread_is_newer() {
+            self.selected = self.newest_id();
             return;
         }
         // Only your own after it: the newest, then.
@@ -2581,19 +2772,26 @@ impl OpenChat {
 
     pub fn remove(&mut self, message_ids: &[i64]) {
         for id in message_ids {
+            self.came.remove(id);
             if self.viewing == Some(*id) {
                 self.viewing = None;
                 self.opening = None;
             }
             self.pinned.retain(|p| p.id != *id);
             self.messages.remove(id);
-            if self.reply.as_ref().is_some_and(|r| r.id == *id) {
-                self.reply = None;
+            self.unsent.remove(id);
+            let stashed = self.editing.as_mut().map(|e| &mut e.reply);
+            for reply in std::iter::once(&mut self.reply).chain(stashed) {
+                reply.take_if(|r| r.id == *id);
             }
         }
-        // The cursor goes to the message after the one deleted, else the
-        // one before, not back to following the newest: that would read
-        // what's between, unseen, and start its timers in a secret chat.
+        self.keep_cursor_loaded();
+    }
+
+    /// The cursor goes to the message after one no longer loaded, else the
+    /// one before, not back to following the newest: that would read
+    /// what's between, unseen, and start its timers in a secret chat.
+    fn keep_cursor_loaded(&mut self) {
         if let Some(gone) = self.selected.filter(|id| !self.messages.contains_key(id)) {
             let next = self.messages.range(gone..).next();
             let near = next.or_else(|| self.messages.range(..gone).next_back());
@@ -2653,6 +2851,7 @@ impl OpenChat {
             .unwrap_or(max_top)
             .min(max_top);
         let top = before.saturating_add_signed(delta).min(max_top);
+
         // The anchor keeps the view there while older messages load above.
         let anchor_at = spans.iter().rposition(|(_, start, _)| *start <= top)?;
         let (anchor_id, anchor_start, _) = spans[anchor_at];
@@ -2907,52 +3106,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_song_is_named_as_telegrams_apps_name_it() {
-        let song = |performer: &str, title: &str, file_name: &str, caption: &str| {
-            MessageContent::MessageAudio(types::MessageAudio {
-                audio: types::Audio {
-                    duration: 200,
-                    title: title.into(),
-                    performer: performer.into(),
-                    file_name: file_name.into(),
-                    mime_type: "audio/mpeg".into(),
-                    album_cover_minithumbnail: None,
-                    album_cover_thumbnail: None,
-                    external_album_covers: Vec::new(),
-                    audio: types::File::default(),
-                },
-                caption: types::FormattedText {
-                    text: caption.into(),
-                    entities: Vec::new(),
-                },
-            })
-        };
-        for (content, text) in [
-            (
-                song("Nina", "Feeling [Live] Good", "a.mp3", ""),
-                "Nina – Feeling [Live] Good",
-            ),
-            (song("", "Feeling Good", "a.mp3", ""), "Feeling Good"),
-            (song("Nina", "", "a.mp3", ""), "Nina"),
-            (song("", "", "a.mp3", ""), "a.mp3"),
-        ] {
-            let body = body(&content);
-            assert_eq!(body.text, format!("[Audio: {text}]"));
-            assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
-        }
-        assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");
-        assert_eq!(
-            body(&song("Nina", "Sun", "", "hi")).text,
-            "[Audio: Nina – Sun] hi"
-        );
-    }
-
-    #[test]
     fn videos_with_clip_thumbnails_fall_back_to_a_label() {
         let body = body(&video(ThumbnailFormat::Mpeg4, ""));
         assert!(body.preview.is_none());
         assert_eq!(body.text, "[Video]");
         assert_eq!(body.file.map(|f| f.id), Some(10));
+    }
+
+    #[test]
+    fn what_tdlib_never_counts_does_not_pile_up() {
+        let mut open = OpenChat::new(1);
+        let last = MAX_LOADED as i64 + 1;
+        (1..=last).for_each(|id| open.uncounted(id));
+        assert_eq!(open.came.len(), MAX_LOADED);
+        assert!(open.came.contains(&last) && !open.came.contains(&1));
     }
 
     /// A file named `name` of type `mime`, 3.2 MB, with a 320 × 240
@@ -3583,6 +3750,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         });
+        // The question comes first, with no label before it.
         let poll = MessageContent::MessagePoll(types::MessagePoll {
             poll: types::Poll {
                 id: 1,
@@ -3753,6 +3921,48 @@ pub(crate) mod tests {
         assert_eq!(body.source_text, "see x.dev", "copies only the caption");
         let range = body.link_ranges[0].clone();
         assert_eq!(&body.text[range], "x.dev");
+    }
+
+    #[test]
+    fn a_song_is_named_as_telegrams_apps_name_it() {
+        let song = |performer: &str, title: &str, file_name: &str, caption: &str| {
+            MessageContent::MessageAudio(types::MessageAudio {
+                audio: types::Audio {
+                    duration: 200,
+                    title: title.into(),
+                    performer: performer.into(),
+                    file_name: file_name.into(),
+                    mime_type: "audio/mpeg".into(),
+                    album_cover_minithumbnail: None,
+                    album_cover_thumbnail: None,
+                    external_album_covers: Vec::new(),
+                    audio: types::File::default(),
+                },
+                caption: types::FormattedText {
+                    text: caption.into(),
+                    entities: Vec::new(),
+                },
+            })
+        };
+        for (content, text) in [
+            (
+                song("Nina", "Feeling [Live] Good", "a.mp3", ""),
+                "Nina – Feeling [Live] Good",
+            ),
+            (song("", "Feeling Good", "a.mp3", ""), "Feeling Good"),
+            (song("Nina", "", "a.mp3", ""), "Nina"),
+            (song("", "", "a.mp3", ""), "a.mp3"),
+        ] {
+            let body = body(&content);
+            assert_eq!(body.text, format!("[Audio: {text}]"));
+
+            assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
+        }
+        assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");
+        assert_eq!(
+            body(&song("Nina", "Sun", "", "hi")).text,
+            "[Audio: Nina – Sun] hi"
+        );
     }
 
     pub fn text_message(text: &str, entities: Vec<types::TextEntity>) -> MessageContent {
@@ -4612,7 +4822,7 @@ pub(crate) mod tests {
         let mut open = OpenChat::new(1);
         assert_eq!(open.first_page(), Page::Latest);
         open.unread_after = Some(0);
-        assert_eq!(open.first_page(), Page::Latest, "nothing read yet");
+        assert_eq!(open.first_page(), Page::Around(1), "nothing read yet");
         open.unread_after = Some(5);
         assert_eq!(open.first_page(), Page::Around(5));
 
