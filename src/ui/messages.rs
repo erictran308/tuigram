@@ -967,7 +967,7 @@ fn measure<'a>(
                 (cols, rows)
             }
         });
-        let matches = caption.map_or(Vec::new(), |c| search::find(&c.text, query));
+        let matches = caption.map_or(Vec::new(), |c| in_sight(c, search::find(&c.text, query)));
         // An album's reactions go under it, where its time is, whichever
         // photos they're on.
         let reactions = match album {
@@ -2208,6 +2208,18 @@ impl Paint<'_> {
         }
         style
     }
+}
+
+/// The words found in `msg`'s text that no hidden spoiler has any part of:
+/// lit, or gone to, the others would tell what it hides.
+fn in_sight(msg: &Msg, mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    if !msg.revealed {
+        found.retain(|f| {
+            let over = overlapping(&msg.styles, f.start, f.end, |s| &s.range);
+            !over.iter().any(|s| s.format.spoiler)
+        });
+    }
+    found
 }
 
 /// Splits one wrapped line, which starts at byte `start` of the text, into
@@ -3623,12 +3635,23 @@ mod tests {
         );
         assert_eq!(cell(&buf, "c").fg, Colors::default().code);
 
+        // What a search finds in it isn't lit until it's shown, nor is the
+        // part of it in plain sight.
+        let ask = search::parse("code secret").unwrap();
+        open.search = Some(crate::search::MessageSearch::new("code secret".into(), ask));
+        let lit = |buf: &ratatui::buffer::Buffer| {
+            let found = Colors::default().search;
+            buf.content().iter().filter(|c| c.bg == found).count()
+        };
+        assert_eq!(lit(&render_buffer(&mut open, false, &mut images())), 0);
+
         open.messages.get_mut(&1).unwrap().revealed = true;
         let buf = render_buffer(&mut open, false, &mut images());
         assert!(
             rows(&buf).iter().any(|r| r.contains("bold code secret")),
             "the same width, so nothing moves"
         );
+        assert_eq!(lit(&buf), 11);
     }
 
     #[test]
@@ -3795,6 +3818,17 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert_eq!(lit, "hello", "only the match, in the message's own case");
+    }
+
+    #[test]
+    fn a_letters_marks_are_still_drawn_where_a_match_ends_before_them() {
+        let text = "say tra\u{309} loi";
+        let found = crate::search::find(text, "tra");
+        let line = Line::from(line_spans(text, 0, &paint(&[], &found, &[])));
+        let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 20, 1));
+        ratatui::widgets::Widget::render(Paragraph::new(line), buffer.area, &mut buffer);
+        let row: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(row.trim_end(), text);
     }
 
     #[test]
