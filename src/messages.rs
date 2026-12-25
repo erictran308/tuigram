@@ -27,6 +27,7 @@ use crate::secret::Destruct;
 use crate::service::Service;
 use crate::text;
 use crate::tg::{self, Mentions, Page, Topic};
+use crate::theme::Colors;
 use crate::voice::Voice;
 
 /// Download the smallest size at least this big (TDLib's "x", ~800px), sharp
@@ -507,6 +508,24 @@ impl Msg {
     /// as files are drawn one by one, each named, like other files.
     pub fn joins_album(&self) -> bool {
         self.image_file.is_none() && self.preview.as_ref().is_some_and(|p| !p.is_sticker())
+    }
+
+    /// The picture it's drawn with. A lone emoji's sticker takes the place
+    /// of its text unless the terminal only draws half blocks, too coarse
+    /// for a few cells ([`crate::images::Images::draws_photos`]).
+    pub fn shown_preview(&self, draws_photos: bool) -> Option<&Preview> {
+        (self.preview.as_ref()).filter(|p| p.look != Look::Emoji || draws_photos)
+    }
+
+    /// Its bubble can glow. Service messages and stickers have none, and one
+    /// that is the background can't: nothing should wake the run loop then.
+    pub fn glows(&self, colors: &Colors, draws_photos: bool) -> bool {
+        let sticker = (self.shown_preview(draws_photos)).is_some_and(Preview::is_sticker);
+        let bubble = match self.outgoing {
+            true => colors.own_bubble,
+            false => colors.other_bubble,
+        };
+        self.service.is_none() && !sticker && bubble != colors.bg
     }
 
     /// It has spoilers that Enter hasn't shown yet.
@@ -3464,7 +3483,10 @@ pub(crate) mod tests {
         );
     }
 
-    fn sticker(format: StickerFormat, thumbnail: Option<ThumbnailFormat>) -> MessageContent {
+    pub(crate) fn sticker(
+        format: StickerFormat,
+        thumbnail: Option<ThumbnailFormat>,
+    ) -> MessageContent {
         MessageContent::MessageSticker(types::MessageSticker {
             sticker: types::Sticker {
                 id: 1,

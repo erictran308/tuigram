@@ -1,6 +1,6 @@
 //! Short animations, while `Settings.animations` is on: lights drawing the
 //! border of the pane with the keys when the window gets focus, popups
-//! fading in, new messages from others and those a pin or a reply went to
+//! fading in, new messages from others and those gone to (`Light::Bubble`)
 //! glowing, and the toast sliding in and out. Here is when each started;
 //! `ui::motion` draws them, and the run loop wakes for their frames.
 
@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 /// How often what moves moves on: about 60 times a second.
 pub const FRAME: Duration = Duration::from_millis(16);
-/// How often a new message's glow moves on, when nothing else moves: a
+/// How often a message's glow moves on, when nothing else moves: a
 /// slow change of color needs fewer frames, and a busy group would
 /// otherwise keep the app drawing 60 times a second.
 pub const GLOW_FRAME: Duration = Duration::from_millis(50);
@@ -19,11 +19,11 @@ pub const GLOW_FRAME: Duration = Duration::from_millis(50);
 pub const LIGHTS: Duration = Duration::from_millis(1000);
 /// How long a popup takes to fade in.
 pub const POPUP: Duration = Duration::from_millis(150);
-/// How long a new message, or one a pin or a reply went to, glows.
+/// How long a new message, or one gone to, glows.
 pub const GLOW: Duration = Duration::from_millis(1500);
 /// How long the toast takes to slide in, and out.
 pub const SLIDE: Duration = Duration::from_millis(200);
-/// New messages glowing at most at once, so a busy group can't grow the
+/// Messages glowing at most at once, so a busy group can't grow the
 /// list: the oldest stop first.
 const MAX_GLOWING: usize = 32;
 
@@ -36,7 +36,7 @@ pub struct Motion {
     /// A popup was up in the last frame drawn.
     popup_was_up: bool,
     /// The messages glowing, by chat and message id, and since when: from
-    /// others, just come into the open chat, or gone to as a reply or a pin.
+    /// others, just come into the open chat, or gone to (`Light::Bubble`).
     glowing: VecDeque<(i64, i64, Instant)>,
 }
 
@@ -79,7 +79,7 @@ impl Motion {
     }
 
     /// A message starts glowing, over again if it was: from someone else and
-    /// just come into the open chat, or gone to as a reply or a pin.
+    /// just come into the open chat, or gone to (`Light::Bubble`).
     pub fn glow(&mut self, chat_id: i64, message_id: i64, now: Instant) {
         self.glowing
             .retain(|&(chat, id, _)| (chat, id) != (chat_id, message_id));

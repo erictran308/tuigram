@@ -433,8 +433,8 @@ pub fn history(
     };
     let shown_rows = visible.len();
     frame.render_widget(Paragraph::new(visible), shift(body));
-    // New messages glow, but not where pictures go. Only the pictures in
-    // sight are looked at, since every cell of a glowing bubble asks.
+    // Bubbles glow, but not where pictures go. Only the pictures in sight
+    // are looked at, since every cell of a glowing bubble asks.
     let pane = shift(body);
     let in_sight: Vec<&PhotoSlot> = photos
         .iter()
@@ -447,10 +447,10 @@ pub fn history(
                 && (p.x..p.x + p.cols).contains(&col)
         })
     };
-    // Each photo of an album that came in glows the same bubble: the first
-    // to come, furthest into glowing, is the one drawn.
+    // Each photo of an album glows the same bubble: the last to come, or to
+    // be gone to, is the one drawn.
     let mut glowed = Vec::new();
-    for &(id, elapsed) in glowing {
+    for &(id, elapsed) in glowing.iter().rev() {
         let Some(Range { start, end }) = bubble_rows(open, &placed, id) else {
             continue;
         };
@@ -834,8 +834,8 @@ fn scroll_top(
 
 /// Measures every loaded message and works out where each goes. With
 /// `gaps`, messages in a block have a row of their bubble's background
-/// between them. Link previews get their picture only with `thumbnails`:
-/// half blocks are too coarse for one a few cells big. `playing` is the
+/// between them. Link previews and lone emoji get their picture only with
+/// `thumbnails`: half blocks are too coarse for a few cells. `playing` is the
 /// voice message playing, if it's in this chat.
 #[allow(clippy::too_many_arguments)]
 fn measure<'a>(
@@ -934,9 +934,7 @@ fn measure<'a>(
             }
             _ => (id, Some(msg)),
         };
-        // A lone emoji's sticker takes the place of its text, unless the
-        // terminal only draws half blocks, too coarse for a few cells.
-        let preview = (msg.preview.as_ref()).filter(|p| p.look != Look::Emoji || thumbnails);
+        let preview = msg.shown_preview(thumbnails);
         let caption = caption.filter(|_| preview.is_none_or(|p| p.look != Look::Emoji));
         let edited = msg.edited || caption.is_some_and(|c| c.edited);
         let pinned = msg.pinned || caption.is_some_and(|c| c.pinned);
@@ -4863,35 +4861,44 @@ mod tests {
             chats: &chats,
         };
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
-        terminal
-            .draw(|f| {
-                draw(
-                    f,
-                    f.area(),
-                    &mut open,
-                    None,
-                    &names,
-                    &mut images(),
-                    false,
-                    false,
-                    &colors,
-                    true,
-                    None,
-                    // The first photo came first; the caption is the last's.
-                    &[(1, Duration::ZERO)],
-                    &mut None,
-                    &mut Default::default(),
-                    None,
-                )
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let rows = rows_of(buf);
-        let y = rows.iter().position(|r| r.contains("our trip")).unwrap();
-        let x = rows[y].find("our trip").unwrap() as u16;
-        assert_ne!(buf[(x, y as u16)].bg, colors.other_bubble, "{rows:#?}");
+        let mut behind_caption = |glowing: &[(i64, Duration)]| {
+            let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw(
+                        f,
+                        f.area(),
+                        &mut open,
+                        None,
+                        &names,
+                        &mut images(),
+                        false,
+                        false,
+                        &colors,
+                        true,
+                        None,
+                        glowing,
+                        &mut None,
+                        &mut Default::default(),
+                        None,
+                    )
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let rows = rows_of(buf);
+            let y = rows.iter().position(|r| r.contains("our trip")).unwrap();
+            let x = rows[y].find("our trip").unwrap() as u16;
+            buf[(x, y as u16)].bg
+        };
+        // The first photo came first; the caption is the last's.
+        let starting = behind_caption(&[(1, Duration::ZERO)]);
+        assert_ne!(starting, colors.other_bubble);
+        // Gone to its second photo while the first still glows.
+        let nearly = crate::motion::GLOW * 9 / 10;
+        let again = behind_caption(&[(1, nearly), (2, Duration::ZERO)]);
+        assert_eq!(again, starting, "from the start");
     }
+
     #[test]
     fn a_long_chat_name_is_cut_so_telegrams_verdict_still_shows() {
         use crate::chats::{Badge, Peer};

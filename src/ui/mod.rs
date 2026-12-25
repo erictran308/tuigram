@@ -4153,7 +4153,8 @@ fn draw_pane(
             landed.at = Some(messages::match_in_sight(msg, words));
         }
         let glows = matches!(landed.light, Light::Bubble(_))
-            && (open.messages.get(&landed.id)).is_some_and(|m| app.colors.bubble_glows(m.outgoing));
+            && (open.messages.get(&landed.id))
+                .is_some_and(|m| m.glows(&app.colors, app.images.draws_photos()));
         if glows && !landed.shown && app.settings.animations {
             app.motion.glow(open.chat_id, landed.id, now);
         }

@@ -330,7 +330,7 @@ Panes and popups have round corners. In terminals whose font can't draw them (th
 
 If your terminal uses a [Nerd Font](https://www.nerdfonts.com), turn on **Round pills** there too (`nerd_font = true`): unread counts, reactions, the tab you're on and the mode in the status bar get round ends. Other fonts show a box for them, so it's off at first.
 
-A few short animations catch your eye: when you come back to tuigram's window, four lights draw the border of the pane your keys go to, each a quarter of it, until they meet (this needs a terminal that reports focus; in tmux, `set -g focus-events on`). Popups fade in, the toast slides in and out, and a message from someone else glows for a moment as it comes, as does the one `gd` or a pinned message takes you to. Turn them all off with **Animations** there (`animations = false`).
+A few short animations catch your eye: when you come back to tuigram's window, four lights draw the border of the pane your keys go to, each a quarter of it, until they meet (this needs a terminal that reports focus; in tmux, `set -g focus-events on`). Popups fade in, the toast slides in and out, and a message from someone else glows for a moment as it comes, as does the one `gd`, a pinned message, or a search that lights no word in it (a row of the media browser, `from:` alone) takes you to; what has no bubble, such as a sticker, doesn't. Turn them all off with **Animations** there (`animations = false`).
 
 ## Proxy
 

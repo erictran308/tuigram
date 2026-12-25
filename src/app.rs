@@ -3090,9 +3090,13 @@ impl App {
                     // Someone else's glows as it comes in, if it's in sight:
                     // seen, and the view following the newest messages.
                     let in_sight = seen && open.selected.is_none();
-                    let bubble = self.colors.bubble_glows(false);
-                    let glows = theirs && in_sight && bubble && self.settings.animations;
-                    if glows && open.messages.contains_key(&id) {
+                    let draws_photos = self.images.draws_photos();
+                    if theirs
+                        && in_sight
+                        && self.settings.animations
+                        && (open.messages.get(&id))
+                            .is_some_and(|m| m.glows(&self.colors, draws_photos))
+                    {
                         self.motion.glow(open.chat_id, id, Instant::now());
                     }
                 }
@@ -4543,7 +4547,7 @@ impl App {
             (KeyCode::Char('G'), false) => self.scroll_post(isize::MAX),
             (KeyCode::Char('i'), false) => self.start_writing(),
             // About a recording, the window or the app, not a comment.
-            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'S' | 'I' | 'V'), false)
+            (KeyCode::Char('q' | 'H' | '?' | ':' | 's' | 'I' | 'V'), false)
             | (KeyCode::Char('r'), true) => return false,
             _ => {}
         }
@@ -19744,6 +19748,77 @@ mod tests {
         assert!(!moves(true, |app| app.settings.animations = false));
         let own_flat: fn(&mut App) = |app| app.colors.own_bubble = app.colors.bg;
         assert!(!moves(true, own_flat) && moves(false, own_flat));
+    }
+
+    #[test]
+    fn what_has_no_bubble_does_not_glow() {
+        use ratatui_image::picker::ProtocolType;
+        let lands = |look: Option<crate::messages::Look>, protocol: ProtocolType| {
+            let mut app = answering_far_up("lands-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            let open = app.open.as_mut().unwrap();
+            let msg = open.messages.get_mut(&20).unwrap();
+            match look {
+                Some(look) => {
+                    msg.preview = Some(crate::messages::Preview {
+                        file_id: 1,
+                        width: 512,
+                        height: 512,
+                        thumbnail: None,
+                        look,
+                    })
+                }
+                None => msg.service = Some(crate::service::Service::Did("joined".into())),
+            }
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        use crate::messages::Look;
+        assert!(!lands(None, ProtocolType::Kitty), "a service message");
+        assert!(!lands(Some(Look::Sticker), ProtocolType::Halfblocks));
+        assert!(!lands(Some(Look::Emoji), ProtocolType::Kitty));
+        assert!(lands(Some(Look::Emoji), ProtocolType::Halfblocks), "text");
+        assert!(lands(Some(Look::Photo), ProtocolType::Kitty));
+
+        // Nor as it comes in.
+        use tdlib_rs::{enums::MessageContent, enums::StickerFormat, types};
+        let arrives = |content: MessageContent, protocol: ProtocolType| {
+            let mut app = answering_far_up("comes-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            app.open.as_mut().unwrap().selected = None;
+            screen(&mut app);
+            let mut message = tdlib_text(app.open.as_ref().unwrap().chat_id, 61, "");
+            message.content = content;
+            app.on_update(Update::NewMessage(types::UpdateNewMessage { message }));
+            assert!(app.open.as_ref().unwrap().messages.contains_key(&61));
+            app.next_frame(Instant::now()).is_some()
+        };
+        let title = MessageContent::MessageChatChangeTitle(types::MessageChatChangeTitle {
+            title: "Rust news".into(),
+        });
+        assert!(!arrives(title, ProtocolType::Kitty));
+        let sticker = crate::messages::tests::sticker(StickerFormat::Webp, None);
+        assert!(!arrives(sticker.clone(), ProtocolType::Halfblocks));
+        let MessageContent::MessageSticker(thumbs_up) = sticker else {
+            unreachable!();
+        };
+        let emoji = MessageContent::MessageAnimatedEmoji(types::MessageAnimatedEmoji {
+            animated_emoji: types::AnimatedEmoji {
+                sticker: Some(thumbs_up.sticker),
+                sticker_width: 512,
+                sticker_height: 512,
+                fitzpatrick_type: 0,
+                sound: None,
+            },
+            emoji: "👍".into(),
+        });
+        assert!(!arrives(emoji.clone(), ProtocolType::Kitty));
+        assert!(arrives(emoji, ProtocolType::Halfblocks), "text");
     }
 
     #[test]
