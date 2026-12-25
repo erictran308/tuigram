@@ -639,6 +639,13 @@ fn file_target(chat_id: i64, id: i64, msg: &crate::messages::Msg, file: MediaFil
     }
 }
 
+/// Text pasted into a search, on its one line. Many terminals send a line
+/// break as `\r`, which [`text::clean`] would drop.
+fn pasted_line(pasted: &str) -> String {
+    let lines = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    text::clean(&lines).replace(['\n', '\t'], " ")
+}
+
 /// Whether a file opens in a viewer or player, never as a program; see
 /// [`SAFE_TO_OPEN`].
 fn safe_to_open(path: &str) -> bool {
@@ -1948,8 +1955,7 @@ impl App {
             }
             Event::Paste(text) if self.picker.is_some() => {
                 self.status = None;
-                // A pasted link or name goes into the search, on one line.
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                let text = pasted_line(&text);
                 if let Some(picker) = self.picker.as_mut() {
                     picker.edit_query(|q| q.push_str(text.trim()), Instant::now());
                 }
@@ -1962,7 +1968,7 @@ impl App {
                 self.on_prompt_edit();
             }
             Event::Paste(text) if self.searching_settings() => {
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                let text = pasted_line(&text);
                 if let Some(menu) = self.settings_menu.as_mut() {
                     menu.search_for(&text);
                 }
@@ -18003,6 +18009,16 @@ mod tests {
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.picker.is_none(), "Ctrl-c closes it");
         assert!(app.quit_deadline.is_none(), "without quitting");
+    }
+
+    #[test]
+    fn lines_pasted_into_the_picker_stay_apart_however_the_terminal_ends_them() {
+        for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
+            let mut app = test_app("picker-lines");
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+            app.on_terminal_event(Event::Paste(pasted.into()));
+            assert_eq!(app.picker.as_ref().unwrap().query, "trip plans");
+        }
     }
 
     #[test]
