@@ -71,6 +71,7 @@ fn lock_spans(colors: &Colors) -> [Span<'static>; 2] {
 }
 
 mod chat_list;
+mod global_search;
 mod help;
 mod info;
 mod messages;
@@ -173,9 +174,20 @@ fn match_style(colors: &Colors) -> Style {
 
 /// `text` as spans in `style`, with the parts matching `query` highlighted.
 fn highlight(text: &str, query: &str, style: Style, colors: &Colors) -> Vec<Span<'static>> {
+    highlight_at(text, search::find(text, query), style, colors)
+}
+
+/// `text` as spans in `style`, with byte ranges `found` (in order, not
+/// overlapping) highlighted.
+fn highlight_at(
+    text: &str,
+    found: Vec<std::ops::Range<usize>>,
+    style: Style,
+    colors: &Colors,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut done = 0;
-    for range in search::find(text, query) {
+    for range in found {
         if range.start > done {
             spans.push(Span::styled(text[done..range.start].to_string(), style));
         }
@@ -958,6 +970,13 @@ fn draw_main(frame: &mut Frame, app: &mut App, colors: &Colors) {
         };
         draw_picker(frame, chat_area, picker, &names, !enter_refused, colors);
     }
+    if let Some(search) = &app.global_search {
+        let names = messages::Names {
+            users: &app.users,
+            chats: &app.chats,
+        };
+        global_search::draw(frame, chat_area, search, &names, colors);
+    }
     if let Some(view) = &mut app.photo_view {
         viewer::draw(frame, body, view, &mut app.images, colors);
     }
@@ -1633,7 +1652,7 @@ pub fn setting_labels(sounds: &Sounds, themes: &Themes) -> Vec<(&'static str, St
         (look, lang::t("Round pills (needs a Nerd Font)")),
         (
             look,
-            lang::t("Animations (lights on focus, popups, toasts, new messages)"),
+            lang::t("Animations (lights on focus, popups, toasts, new messages, words found)"),
         ),
         (
             composer,
@@ -3783,6 +3802,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
                 "  type a name, @username or t.me link · `arrows` choose · `Enter` open · `Esc` cancel",
             ),
         ),
+        _ if app.global_search.is_some() => (normal, global_search::hints(app)),
         Focus::Chats if !app.chats.filter().is_empty() => (
             normal,
             lang::t(
@@ -3792,19 +3812,19 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
         Focus::Chats if !app.chats.tabs().is_empty() => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `Tab/Shift-Tab` folders · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `Ctrl-o/i` back/forward · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Chats => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `/` search · `s` find anyone · `S` search messages · `p` pin · `m` mute · `a` archive · `R` read · `I` info · `H` highlight · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Topics => (
             normal,
             lang::t(
-                "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` move · `Enter` open · `i` write · `h` back · `R` read · `s` find anyone · `S` search messages · `I` info · `Ctrl-o/i` back/forward · `gg/G` top/bottom · `Ctrl-d/u` half page · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         Focus::Comments if app.reading_post() => (
@@ -3840,7 +3860,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
         Focus::Messages if joinable => (
             normal,
             lang::t(
-                "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back",
+                "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `S` search messages · `h` back",
             ),
         ),
         Focus::Comments => (
@@ -3852,7 +3872,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `S` search messages · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -4149,16 +4169,23 @@ fn draw_pane(
         if landed.at.is_none()
             && let Some(msg) = open.messages.get(&landed.id)
         {
-            let (Light::Bubble(words) | Light::Match(words)) = &landed.light;
-            landed.at = Some(messages::match_in_sight(msg, words));
+            landed.at = Some(match &landed.light {
+                Light::Words(words) => messages::main_in_sight(msg, words),
+                Light::Bubble(words) | Light::Match(words) => messages::match_in_sight(msg, words),
+            });
         }
-        let glows = matches!(landed.light, Light::Bubble(_))
-            && (open.messages.get(&landed.id))
-                .is_some_and(|m| m.glows(&app.colors, app.images.draws_photos()));
-        if glows && !landed.shown && app.settings.animations {
-            app.motion.glow(open.chat_id, landed.id, now);
+        let bubble = (open.messages.get(&landed.id))
+            .is_some_and(|m| m.glows(&app.colors, app.images.draws_photos()));
+        if !landed.shown && app.settings.animations {
+            match landed.light {
+                Light::Bubble(_) if bubble => app.motion.glow(open.chat_id, landed.id, now),
+                // With no word in sight there's nothing to redraw for.
+                Light::Words(_) if landed.at.flatten().is_some() => app.motion.found(now),
+                _ => {}
+            }
         }
         landed.shown = true;
+        landed.lit = app.motion.found_lit(now);
     }
     // Empty with animations off: nothing is added then, and turning
     // them off clears what was (`Motion::stop`).
@@ -5487,6 +5514,7 @@ mod tests {
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,
+            label: 0,
         };
         let mut open = OpenChat::new(1);
         open.messages.insert(1, msg(None));

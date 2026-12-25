@@ -41,7 +41,7 @@ Read the docs whose rows cover the behavior you're changing, not the others. Go 
 | [docs/internals/stickers.md](docs/internals/stickers.md) | stickers, lone emoji, dice | `stickers.rs`, `ui/stickers.rs`, `big_emoji.rs`, `dice.rs` |
 | [docs/internals/composer.md](docs/internals/composer.md) | completion, attaching files, sending, refused messages, what you may send where, clipboard | `complete.rs`, `attach.rs`, `clipboard.rs`, `rights.rs` |
 | [docs/internals/scheduled.md](docs/internals/scheduled.md) | `:schedule`, `:scheduled` | `schedule.rs`, `ui/scheduled.rs` |
-| [docs/internals/search.md](docs/internals/search.md) | search, `has:` media browser | `search.rs` |
+| [docs/internals/search.md](docs/internals/search.md) | search, `S` (every chat), `has:` media browser | `search.rs`, `global_search.rs`, `ui/global_search.rs` |
 | [docs/internals/rendering.md](docs/internals/rendering.md) | layout, bubbles, boxes, pills, animations | `ui/mod.rs`, `ui/messages.rs`, `motion.rs`, `ui/motion.rs` |
 | [docs/internals/images.md](docs/internals/images.md) | decoding, images sent as files, kitty / sixel, tmux, SSH, photo viewer | `images.rs`, `tmux.rs`, `viewer.rs`, `ui/viewer.rs` |
 | [docs/internals/voice.md](docs/internals/voice.md) | playing and recording voice messages, sound output | `voice.rs`, `sound.rs`, `record.rs`, `opus/` |

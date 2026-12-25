@@ -303,6 +303,9 @@ pub struct Msg {
     pub date: i32,
     /// Message text; with a preview, just the caption (plus a video's length).
     pub text: String,
+    /// How much of `text` is tuigram's own words before the sender's:
+    /// `[GIF] `, `▶ 0:12`, or `[File: ` before a name.
+    pub label: usize,
     /// The text or caption as sent, without labels like "[File]". What `y` copies.
     pub source_text: String,
     /// That text or caption as Telegram has it, before [`text::clean`]: what
@@ -570,6 +573,7 @@ impl Msg {
 
     fn swap_body(&mut self, body: &mut Body) {
         std::mem::swap(&mut self.text, &mut body.text);
+        std::mem::swap(&mut self.label, &mut body.label);
         std::mem::swap(&mut self.source_text, &mut body.source_text);
         std::mem::swap(&mut self.preview, &mut body.preview);
         std::mem::swap(&mut self.file, &mut body.file);
@@ -947,6 +951,7 @@ pub struct ImageFile {
 #[derive(Clone)]
 struct Body {
     text: String,
+    label: usize,
     source_text: String,
     quotable: Option<types::FormattedText>,
     preview: Option<Preview>,
@@ -1047,6 +1052,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     use MessageContent as C;
     let mut body = Body {
         text: content_text_as_sent(content, outgoing),
+        label: 0,
         source_text: String::new(),
         quotable: quotable(content),
         preview: None,
@@ -1316,14 +1322,35 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     {
         body.card = None;
     }
+    let mut label = 0..own_words(content, &body.text);
     let ranges = body
         .link_ranges
         .iter_mut()
-        .chain(body.styles.iter_mut().map(|s| &mut s.range));
+        .chain(body.styles.iter_mut().map(|s| &mut s.range))
+        .chain([&mut label]);
     body.text = normalize(&body.text, ranges);
+    body.label = label.end;
     // Formatting on nothing but hidden characters is gone with them.
     body.styles.retain(|s| !s.range.is_empty());
     body
+}
+
+/// How much of `text`, which a bubble shows `content` as, is tuigram's own
+/// words before the sender's: [`Msg::label`].
+fn own_words(content: &MessageContent, text: &str) -> usize {
+    use MessageContent as C;
+    let labeled = crate::chats::label_len(content, text);
+    let source = crate::chats::caption(content).filter(|s| text.ends_with(&s.text));
+    match (content, source) {
+        // The question comes first.
+        (C::MessagePoll(_), _) => 0,
+        // The file's or the song's name is the sender's.
+        (C::MessageDocument(_) | C::MessageAudio(_), Some(source)) => {
+            labeled.min(text.len() - source.text.len())
+        }
+        (_, Some(source)) => text.len() - source.text.len(),
+        (_, None) => labeled,
+    }
 }
 
 /// Entities Telegram finds in plain text by itself, so an edit sent as
@@ -1552,11 +1579,14 @@ impl From<Message> for Msg {
         };
         let body = body(&message.content, message.is_outgoing);
         let service = Service::of(&message.content);
+        // tuigram's own words, all of a service message.
+        let said = service.as_ref().map(|s| s.label(sender));
         Self {
             sender,
             outgoing: message.is_outgoing,
             date: message.date,
-            text: service.as_ref().map_or(body.text, |s| s.label(sender)),
+            label: said.as_ref().map_or(body.label, |s| s.len()),
+            text: said.unwrap_or(body.text),
             source_text: body.source_text,
             quotable: body.quotable,
             preview: body.preview,
@@ -1638,17 +1668,21 @@ impl LineLayout {
     }
 }
 
-/// The message a pinned one, a reply or a match of `/` went to. It sits in
-/// the middle of the pane until the cursor or the wheel moves the view.
+/// The message a pinned one, a reply, a match of `/` or Enter in `S` went
+/// to. It sits in the middle of the pane until the cursor or the wheel moves
+/// the view.
 pub struct Landed {
     pub id: i64,
     pub light: Light,
     /// It has been on screen, so it doesn't light up again.
     pub shown: bool,
-    /// Where in its text the match in plain sight was when it came on
+    /// Where in its text the main word in plain sight was when it came on
     /// screen, if any was: a spoiler shown later doesn't move the view to
     /// its own. `None` until looked for, and once it's edited.
     pub at: Option<Option<usize>>,
+    /// How lit the words of [`Light::Words`] are, from 1 down to 0; the UI
+    /// sets it each frame.
+    pub lit: f32,
 }
 
 /// What lights up for a moment in the message gone to.
@@ -1658,6 +1692,8 @@ pub enum Light {
     Bubble(String),
     /// Nothing: these words, which `/` found, stay lit anyway.
     Match(String),
+    /// The words `S` searched for, without the filters.
+    Words(String),
 }
 
 impl Landed {
@@ -1667,6 +1703,7 @@ impl Landed {
             light,
             shown: false,
             at: None,
+            lit: 0.0,
         }
     }
 }
@@ -2511,6 +2548,7 @@ impl OpenChat {
         msg.service = Service::of(content);
         if let Some(service) = &msg.service {
             msg.text = service.label(msg.sender);
+            msg.label = msg.text.len();
         }
         // New spoilers stay hidden until asked for again.
         msg.revealed = false;
@@ -3202,6 +3240,47 @@ pub(crate) mod tests {
         assert!(open.came.contains(&last) && !open.came.contains(&1));
     }
 
+    #[test]
+    fn a_label_ends_where_the_senders_words_start() {
+        let after = |content: &MessageContent| {
+            let msg = msg_of(content);
+            msg.text[msg.label..].to_string()
+        };
+        let captioned = |caption: &str| {
+            let mut content = document("a.pdf", "application/pdf", None);
+            if let MessageContent::MessageDocument(m) = &mut content {
+                m.caption.text = caption.into();
+            }
+            content
+        };
+        assert_eq!(after(&captioned("a [b] c")), "a.pdf] a [b] c");
+        assert_eq!(after(&captioned("")), "a.pdf]");
+        // Typed, it's no label; tabs and hidden characters count for nothing.
+        for typed in ["[GIF] a", "car\tkeys\there", "car\u{200e} keys\r"] {
+            let content = text_message(typed, Vec::new());
+            assert_eq!(after(&content), msg_of(&content).text);
+        }
+
+        assert_eq!(after(&MessageContent::MessageExpiredPhoto), "");
+        assert_eq!(after(&voice_note("audio/ogg", "car\tkeys")), "car    keys");
+        // A picture sent as a file shows as one, with its caption alone.
+        let mut picture = document("a.png", "image/png", Some(ThumbnailFormat::Jpeg));
+        if let MessageContent::MessageDocument(m) = &mut picture {
+            m.caption.text = "[File: b] c".into();
+        }
+        assert_eq!(after(&picture), "[File: b] c");
+        // What tuigram says of an event is all its own.
+        let mut open = OpenChat::new(1);
+        open.add_page(Page::Latest, page([1]));
+        let title = MessageContent::MessageChatChangeTitle(types::MessageChatChangeTitle {
+            title: "Rust news".into(),
+        });
+        open.set_content(1, &title);
+        let msg = &open.messages[&1];
+        assert!(msg.text.contains("Rust news"));
+        assert_eq!(msg.label, msg.text.len());
+    }
+
     /// A file named `name` of type `mime`, 3.2 MB, with a 320 × 240
     /// thumbnail in `format` if any.
     fn document(name: &str, mime: &str, format: Option<ThumbnailFormat>) -> MessageContent {
@@ -3848,6 +3927,7 @@ pub(crate) mod tests {
                 is_closed: false,
             },
         });
+        assert_eq!(msg_of(&poll).label, 0);
         for content in [checklist, poll] {
             let msg = msg_of(&content);
             assert!(msg.source_text.contains("Trip packing"), "v shows it");
@@ -4038,6 +4118,7 @@ pub(crate) mod tests {
         ] {
             let body = body(&content);
             assert_eq!(body.text, format!("[Audio: {text}]"));
+            assert_eq!(body.label, "[Audio: ".len(), "the name is the sender's");
             assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
         }
         assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");
@@ -4330,6 +4411,7 @@ pub(crate) mod tests {
                     outgoing: false,
                     date: 0,
                     text: format!("message {id}"),
+                    label: 0,
                     source_text: format!("message {id}"),
                     quotable: Some(tg::plain(format!("message {id}"))),
                     preview: None,

@@ -1,7 +1,8 @@
 //! Short animations, while `Settings.animations` is on: lights drawing the
 //! border of the pane with the keys when the window gets focus, popups
 //! fading in, new messages from others and those gone to (`Light::Bubble`)
-//! glowing, and the toast sliding in and out. Here is when each started;
+//! glowing, the words searched for fading out in the message `S` went to,
+//! and the toast sliding in and out. Here is when each started;
 //! `ui::motion` draws them, and the run loop wakes for their frames.
 
 use std::collections::VecDeque;
@@ -21,6 +22,8 @@ pub const LIGHTS: Duration = Duration::from_millis(1000);
 pub const POPUP: Duration = Duration::from_millis(150);
 /// How long a new message, or one gone to, glows.
 pub const GLOW: Duration = Duration::from_millis(1500);
+/// How long the words `S` found stay lit in their message, fading out.
+pub const FOUND: Duration = Duration::from_millis(1500);
 /// How long the toast takes to slide in, and out.
 pub const SLIDE: Duration = Duration::from_millis(200);
 /// Messages glowing at most at once, so a busy group can't grow the
@@ -38,12 +41,21 @@ pub struct Motion {
     /// The messages glowing, by chat and message id, and since when: from
     /// others, just come into the open chat, or gone to (`Light::Bubble`).
     glowing: VecDeque<(i64, i64, Instant)>,
+    /// When the message `S` went to came on screen, while its words are lit.
+    found: Option<Instant>,
 }
 
 /// How far into `length` something that started `at` is, while it runs.
 fn running(at: Instant, length: Duration, now: Instant) -> Option<Duration> {
     let elapsed = now.saturating_duration_since(at);
     (elapsed < length).then_some(elapsed)
+}
+
+/// What fades away over `length`, `elapsed` into it, from 1 to 0: bright
+/// for a moment, then going smoothly.
+pub fn fading(elapsed: Duration, length: Duration) -> f32 {
+    let time = (elapsed.as_secs_f32() / length.as_secs_f32()).min(1.0);
+    1.0 - time * time * (3.0 - 2.0 * time)
 }
 
 impl Motion {
@@ -76,6 +88,19 @@ impl Motion {
         self.focused = None;
         self.popup = None;
         self.glowing.clear();
+        self.found = None;
+    }
+
+    /// The message `S` went to just came on screen.
+    pub fn found(&mut self, now: Instant) {
+        self.found = Some(now);
+    }
+
+    /// How lit the words found in it still are, from 1 down to 0.
+    pub fn found_lit(&self, now: Instant) -> f32 {
+        self.found
+            .and_then(|at| running(at, FOUND, now))
+            .map_or(0.0, |elapsed| fading(elapsed, FOUND))
     }
 
     /// A message starts glowing, over again if it was: from someone else and
@@ -110,10 +135,11 @@ impl Motion {
         self.popup = self.popup.filter(|&at| moving(at, POPUP, FRAME));
         self.glowing
             .retain(|&(chat, _, at)| open.contains(&chat) && moving(at, GLOW, GLOW_FRAME));
+        self.found = self.found.filter(|&at| moving(at, FOUND, GLOW_FRAME));
         if self.focused.is_some() || self.popup.is_some() {
             Some(now + FRAME)
         } else {
-            (!self.glowing.is_empty()).then_some(now + GLOW_FRAME)
+            (!self.glowing.is_empty() || self.found.is_some()).then_some(now + GLOW_FRAME)
         }
     }
 }

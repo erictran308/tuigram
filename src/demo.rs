@@ -4,8 +4,8 @@
 //! The photos are drawn here and written to a temporary folder, removed on
 //! exit.
 //!
-//! Keys: 1–9, 0 or Tab / Shift-Tab switch scenes (the forum comes after
-//! 0), t / T change the theme, q quits.
+//! Keys: 1–9, 0 or Tab / Shift-Tab switch scenes (the forum and the search
+//! of every chat come after 0), t / T change the theme, q quits.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -23,10 +23,11 @@ use crate::app::{App, Focus, HelpTab, Screen, SettingsMenu};
 use crate::buttons::{Button, ButtonMenu, Keyboard, Press};
 use crate::chats::{Chat, ChatPhoto, Chats, List, Peer, Presence};
 use crate::clipboard::Clipboard;
+use crate::global_search::{GlobalSearch, Hit};
 use crate::images::{self, Images};
 use crate::messages::{
-    Card, Editable, Format, Link, Look, Msg, OpenChat, Origin, Preview, Replied, ReplyTo,
-    SendState, Sender, Styled,
+    Card, Editable, Format, Landed, Light, Link, Look, Msg, OpenChat, Origin, Preview, Replied,
+    ReplyTo, SendState, Sender, Styled,
 };
 use crate::pins::Pinned;
 use crate::poll::{Answer, Poll};
@@ -119,10 +120,14 @@ enum Scene {
     Shortcuts,
     /// A forum: its topics in a pane of their own, one of them open.
     Forum,
+    /// The `S` popup: messages found in every chat.
+    Everywhere,
+    /// The message gone to from there, its words lit until they fade.
+    Found,
 }
 
-/// In order of their keys: 1 to 9, then 0. The forum has no key of its own.
-const SCENES: [Scene; 11] = [
+/// In order of their keys: 1 to 9, then 0. Those after have none.
+const SCENES: [Scene; 13] = [
     Scene::Reading,
     Scene::Replying,
     Scene::Reacting,
@@ -134,6 +139,8 @@ const SCENES: [Scene; 11] = [
     Scene::Settings,
     Scene::Shortcuts,
     Scene::Forum,
+    Scene::Everywhere,
+    Scene::Found,
 ];
 
 /// The scene `0` shows.
@@ -307,6 +314,7 @@ fn show_scene(app: &mut App, scene: Scene) {
     app.react_menu = None;
     app.button_menu = None;
     app.key_view = None;
+    app.global_search = (scene == Scene::Everywhere).then(found_everywhere);
     let chat = match scene {
         Scene::Planning => TOKYO,
         Scene::Bot => TRAIL_BOT,
@@ -382,9 +390,61 @@ fn show_scene(app: &mut App, scene: Scene) {
         // On the photo, whose key the status bar shows first.
         Scene::Secret => open.selected = Some(43),
         Scene::Forum => app.focus = Focus::Topics,
-        Scene::Reading | Scene::Planning | Scene::Settings | Scene::Shortcuts => {}
+        Scene::Found => {
+            open.selected = Some(DRIVE);
+            open.landed = Some(Landed::new(DRIVE, Light::Words("drive".into())));
+        }
+        Scene::Everywhere
+        | Scene::Reading
+        | Scene::Planning
+        | Scene::Settings
+        | Scene::Shortcuts => {}
     }
     app.open = Some(open);
+}
+
+/// `S` with what it found for "drive".
+fn found_everywhere() -> GlobalSearch {
+    let hit = |chat_id, message_id, sender, date, text: &str| Hit {
+        chat_id,
+        message_id,
+        topic: None,
+        sender: Sender::User(sender),
+        outgoing: sender == ME,
+        date,
+        snippet: text.into(),
+        found: crate::global_search::matches(text, "drive"),
+    };
+    let found = vec![
+        hit(
+            HIKE,
+            DRIVE,
+            ME,
+            at(2, 19, 11),
+            "I can drive, the car fits five",
+        ),
+        hit(
+            TOKYO,
+            23,
+            LEO,
+            at(1, 21, 4),
+            "No need to drive, the train is faster",
+        ),
+        hit(
+            MOM,
+            51,
+            MOM,
+            at(1, 18, 30),
+            "Drive safely, and text me when you're there",
+        ),
+    ];
+    let mut search = GlobalSearch::new();
+    let now = tokio::time::Instant::now();
+    search.edit_query(|q| q.push_str("drive"), now);
+    search.search_now(now);
+    search.page_to_ask(1, now);
+    search.add_page(1, "drive", Ok((found, String::new())));
+    search
 }
 
 /// The popup, with the cursor on the theme in use.
@@ -679,6 +739,7 @@ fn msg(sender: i64, date: i32, text: &str) -> Msg {
         outgoing: sender == ME,
         date,
         text: text.into(),
+        label: 0,
         source_text: text.into(),
         quotable: None,
         preview: None,
@@ -1330,6 +1391,18 @@ mod tests {
         assert!(has(&screen, "Show and tell"));
         assert!(has(&screen, "cancel-safe"));
         assert_eq!(app.unread_mentions(), 1, "the open topic's");
+
+        show_scene(&mut app, Scene::Everywhere);
+        let screen = rows(&mut app);
+        assert!(has(&screen, "Search all chats"), "{screen:#?}");
+        assert!(has(&screen, "Drive safely"), "{screen:#?}");
+
+        show_scene(&mut app, Scene::Found);
+        let screen = rows(&mut app);
+        assert!(!has(&screen, "Search all chats"), "{screen:#?}");
+        assert!(has(&screen, "I can drive"), "{screen:#?}");
+        let landed = app.open.as_ref().unwrap().landed.as_ref();
+        assert!(landed.is_some_and(|l| l.lit > 0.0), "its word is lit");
     }
 
     #[test]
@@ -1351,8 +1424,8 @@ mod tests {
         assert!(on_key(&mut app, &mut scene, press(KeyCode::BackTab)));
         assert_eq!(
             SCENES[scene],
-            Scene::Forum,
-            "wraps around to the forum, after 0"
+            Scene::Found,
+            "wraps around to the last, after 0"
         );
 
         let before = app.settings.theme.clone();

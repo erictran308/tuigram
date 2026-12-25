@@ -53,7 +53,7 @@ Code that doesn't ship: tests (`#[cfg(test)]`). `src/demo.rs` (`--demo`) ships, 
 
 ## Surfaces
 ### S1 Untrusted content on the screen and in notifications
-- paths: `src/messages.rs`, `src/text.rs`, `src/service.rs`, `src/poll.rs`, `src/reactions.rs`, `src/chats.rs`, `src/info.rs`, `src/topics.rs`, `src/pins.rs`, `src/search.rs`, `src/select.rs`, `src/stickers.rs`, `src/complete.rs`, `src/notify.rs`, `src/term.rs`, `src/ui/**`, `src/big_emoji.rs`, `src/dice.rs`, `src/main.rs`, `src/buttons.rs`, `src/app.rs`, `src/lang.rs`, `src/lang/**`, `src/who_reacted.rs`, `src/seen.rs`, `src/motion.rs`
+- paths: `src/messages.rs`, `src/text.rs`, `src/service.rs`, `src/poll.rs`, `src/reactions.rs`, `src/chats.rs`, `src/info.rs`, `src/topics.rs`, `src/pins.rs`, `src/search.rs`, `src/global_search.rs`, `src/select.rs`, `src/stickers.rs`, `src/complete.rs`, `src/notify.rs`, `src/term.rs`, `src/ui/**`, `src/big_emoji.rs`, `src/dice.rs`, `src/main.rs`, `src/buttons.rs`, `src/app.rs`, `src/lang.rs`, `src/lang/**`, `src/who_reacted.rs`, `src/seen.rs`, `src/motion.rs`
 - reached by: P1, P2, P3
 - input: message text and entities, names, titles, bios, admin titles, file names, link previews, poll answers, reactions, service messages, notification text.
 - invariants:

@@ -96,12 +96,10 @@ pub fn glow(
     elapsed: Duration,
     colors: &Colors,
 ) {
-    let time = elapsed.as_secs_f32() / motion::GLOW.as_secs_f32();
-    if time >= 1.0 {
+    if elapsed >= motion::GLOW {
         return;
     }
-    // Bright for a moment, then fading smoothly away.
-    let strength = 1.0 - time * time * (3.0 - 2.0 * time);
+    let strength = motion::fading(elapsed, motion::GLOW);
     // A theme whose bubbles are the background has no bubble to glow.
     let bubbles = [colors.other_bubble, colors.own_bubble].map(|bubble| {
         let tint = theme::mix(bubble, colors.accent, GLOW_TINT * strength);
@@ -127,7 +125,7 @@ fn ease_out(time: f32) -> f32 {
 
 /// `from` moved `amount` (0 to 1) of the way to `to`. Terminal colors,
 /// which can't be mixed, switch halfway.
-fn blend(from: Color, to: Color, amount: f32) -> Color {
+pub(super) fn blend(from: Color, to: Color, amount: f32) -> Color {
     match (from, to) {
         (Color::Rgb(..), Color::Rgb(..)) => theme::mix(from, to, amount),
         _ if amount < 0.5 => from,

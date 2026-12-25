@@ -8,6 +8,7 @@ use std::ops::Range;
 use chrono::{Local, NaiveDate};
 use tdlib_rs::enums::SearchMessagesFilter;
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_width::UnicodeWidthChar;
 
 use crate::lang;
 use crate::messages::{Msg, Sender};
@@ -28,6 +29,14 @@ pub struct Query {
     /// `after:`: sent at this unix time or later, the start of the day
     /// typed, so that day counts.
     pub after: Option<i32>,
+}
+
+impl Query {
+    /// Whether a message sent at `date` is between the days asked for.
+    pub fn takes_date(&self, date: i32) -> bool {
+        self.after.is_none_or(|after| date >= after)
+            && self.before.is_none_or(|before| date < before)
+    }
 }
 
 /// Who `from:` means. The app turns `Me` and `Name` into a sender, and a
@@ -94,6 +103,15 @@ pub const FILTERS: [&str; 4] = ["from:", "has:", "before:", "after:"];
 /// Reads a `/` search typed in a chat: filters anywhere among the words,
 /// each at most once. Says what's wrong with one that can't be read.
 pub fn parse(typed: &str) -> Result<Query, String> {
+    let query = read(typed)?;
+    if query.words.is_empty() && query.from.is_none() && query.has.is_none() {
+        return Err(lang::t("Add words, from: or has: to search for").into());
+    }
+    Ok(query)
+}
+
+/// [`parse`], but dates alone, which nothing can search for, are no error.
+pub fn read(typed: &str) -> Result<Query, String> {
     let mut query = Query::default();
     let mut words = Vec::new();
     let mut seen = Vec::new();
@@ -127,9 +145,6 @@ pub fn parse(typed: &str) -> Result<Query, String> {
         }
     }
     query.words = words.join(" ");
-    if query.words.is_empty() && query.from.is_none() && query.has.is_none() {
-        return Err(lang::t("Add words, from: or has: to search for").into());
-    }
     if let (Some(before), Some(after)) = (query.before, query.after)
         && after >= before
     {
@@ -202,6 +217,78 @@ pub fn complete(typed: &str, people: &[String], today: &str) -> Vec<String> {
 /// whole graphemes. In order and non-overlapping. An empty query matches
 /// nothing.
 pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
+    find_by(text, query, |typed, letter| typed == letter)
+}
+
+/// [`find`], but a letter typed without its accents finds those with them:
+/// "tra" finds "trả", "trà" doesn't, and "еще" finds "ещё". Accents typed
+/// apart from their letters, as some keyboards send them, count as not typed.
+pub fn find_plain(text: &str, query: &str) -> Vec<Range<usize>> {
+    let query: String = query.chars().filter(|&c| !combining(c)).collect();
+    find_by(text, &query, |typed, letter| {
+        typed == letter || typed == plain_letter(letter)
+    })
+}
+
+/// Where a word searched for is in `text`, where words start ("a" isn't in
+/// "Dear"), else with accents it was typed without ([`find_plain`]) there,
+/// else inside words. Quotes round it and a comma or the like after it don't
+/// count, nor does any other sign if it's nowhere with them: "c++" finds
+/// "C++" first, and ".net" ".NET".
+pub fn find_word(text: &str, word: &str) -> Vec<Range<usize>> {
+    let quote = |c| "\"'()“”‘’«»".contains(c);
+    let said = word
+        .trim_start_matches(quote)
+        .trim_end_matches(|c| quote(c) || ",.;:!?…".contains(c));
+    let word = if said.contains(char::is_alphanumeric) {
+        said
+    } else {
+        word
+    };
+    // An accent apart from its letter, or a Thai tone mark, is no sign, as
+    // the joiner and the color of an emoji are.
+    let mark = |c: char| c.width() == Some(0) && !matches!(c, '\u{200d}' | '\u{fe0f}');
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && !mark(c));
+    for word in [word].into_iter().chain((bare != word).then_some(bare)) {
+        let typed = find(text, word);
+        let at_starts = starts(text, &typed);
+        if !at_starts.is_empty() {
+            return at_starts;
+        }
+        let plain = find_plain(text, word);
+        let at_starts = starts(text, &plain);
+        for found in [at_starts, typed, plain] {
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Those of `found` where a word starts in `text`: anywhere, by a letter of
+/// a script written without spaces.
+fn starts(text: &str, found: &[Range<usize>]) -> Vec<Range<usize>> {
+    let start = |f: &&Range<usize>| {
+        let before = text[..f.start].chars().next_back();
+        let first = text[f.start..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || combining(c))
+            || before.into_iter().chain(first).any(unspaced)
+    };
+    found.iter().filter(start).cloned().collect()
+}
+
+/// A letter of a script that puts no spaces between words: Thai, Lao,
+/// Burmese, Khmer, Japanese or Chinese.
+fn unspaced(c: char) -> bool {
+    matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}'
+        | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Where `query` is in `text`, by whether a letter typed, a small one, is
+/// one in the text, made small.
+fn find_by(text: &str, query: &str, same: fn(char, char) -> bool) -> Vec<Range<usize>> {
     let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let mut out = Vec::new();
     if query.is_empty() {
@@ -213,7 +300,7 @@ pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
         if start < next_free {
             continue;
         }
-        if let Some(end) = match_at(text, start, &query) {
+        if let Some(end) = match_at(text, start, &query, same) {
             let found = whole_graphemes(&mut graphemes, start..end);
             next_free = found.end;
             out.push(found);
@@ -240,17 +327,18 @@ fn whole_graphemes(graphemes: &mut Peekable<GraphemeIndices>, range: Range<usize
 }
 
 /// Whether every word of `query` is somewhere in `text`, in any case and
-/// any order. An empty query is in everything. A word typed without accents
-/// finds Vietnamese with them: "tra loi" is in "trả lời", "trà" isn't; and
-/// "еще" finds Russian "ещё", as Russians often write it. Accents typed
-/// apart from their letters, as some keyboards send them, count as not typed.
+/// any order. An empty query is in everything. A letter typed without
+/// accents finds Vietnamese with them ([`find_plain`]): "tra loi" is in "trả
+/// lời", "trà" isn't; and "еще" finds Russian "ещё", as Russians often write
+/// it.
 pub fn has_words(text: &str, query: &str) -> bool {
-    let plain: String = text.to_lowercase().chars().map(plain_letter).collect();
-    let combining = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
-    query.split_whitespace().all(|word| {
-        let word: String = word.chars().filter(|c| !combining(c)).collect();
-        word.is_empty() || !find(text, &word).is_empty() || !find(&plain, &word).is_empty()
-    })
+    (query.split_whitespace())
+        .all(|word| word.chars().all(combining) || !find_plain(text, word).is_empty())
+}
+
+/// An accent apart from its letter.
+fn combining(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
 }
 
 /// A small Vietnamese letter without its accents, and `ё` as `е`; any other
@@ -276,14 +364,19 @@ fn plain_letter(c: char) -> char {
 }
 
 /// Where a match of the (lowercased) query starting at byte `start` ends.
-fn match_at(text: &str, start: usize, query: &[char]) -> Option<usize> {
+fn match_at(
+    text: &str,
+    start: usize,
+    query: &[char],
+    same: fn(char, char) -> bool,
+) -> Option<usize> {
     let mut want = query.iter();
     let mut next = want.next();
     for (i, c) in text[start..].char_indices() {
         // Some characters lowercase to several, e.g. 'İ'.
         for lower in c.to_lowercase() {
             match next {
-                Some(&q) if q == lower => next = want.next(),
+                Some(&q) if same(q, lower) => next = want.next(),
                 Some(_) => return None,
                 None => break,
             }
@@ -546,6 +639,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_is_found_takes_letters_with_their_marks_and_emoji_whole() {
+        for (text, query, whole) in [
+            ("ไปที่นั่น", "ที", "ที่"),
+            ("say tra\u{309} loi", "tra", "tra\u{309}"),
+            ("ok 👍🏽 then", "👍", "👍🏽"),
+            ("a 👩‍💻 here", "👩", "👩‍💻"),
+            ("a 👩‍💻 here", "💻", "👩‍💻"),
+            ("no trap", "tra", "tra"),
+        ] {
+            assert_eq!(found(text, query), [whole], "{query} in {text}");
+        }
+        assert_eq!(found("tra\u{309} tra 👍🏽👍", "tra"), ["tra\u{309}", "tra"]);
+        assert_eq!(found("tra\u{309} tra 👍🏽👍", "👍"), ["👍🏽", "👍"]);
+    }
+
+    #[test]
+    fn a_word_is_found_where_words_start_and_without_the_signs_round_it() {
+        let found = |text: &'static str, word| {
+            let ranges = find_word(text, word);
+            ranges.into_iter().map(|r| &text[r]).collect::<Vec<_>>()
+        };
+        let text = "Dear all, a flight";
+        assert_eq!(find_word(text, "a"), [5..6, 10..11], "not in Dear");
+        assert_eq!(found("我去东京", "东京"), ["东京"], "no spaces to go by");
+        assert_eq!(found("a photo of tô", "to"), ["tô"], "a word, not in one");
+        assert_eq!(found("Our Tokyo trip", "\"tokyo"), ["Tokyo"]);
+        assert_eq!(found("Our Tokyo trip", "trip,"), ["trip"]);
+        assert_eq!(found("C++, not C", "c++"), ["C++"], "as typed first");
+        assert_eq!(found("libC++ or C", "c++"), ["C++"], "inside a word too");
+        assert_eq!(found("e\u{301}a b a", "a").len(), 1, "after an accent");
+        // Each one, though one of them starts the line.
+        assert_eq!(found("东京很好，我去东京", "东京").len(), 2);
+        assert_eq!(found("去Tokyo, Tokyo", "tokyo").len(), 2);
+        // Marks at the end are the word's own.
+        assert_eq!(found("รักแม่ แมว", "แม่"), ["แม่"]);
+        assert_eq!(found("รักแม่ แมว", "แม่,"), ["แม่"]);
+        assert_eq!(found("tra, trả", "tra\u{309}"), ["tra", "trả"]);
+        let text = "Tell me when you get home, me and Bob wait";
+        assert_eq!(found(text, "me,"), ["me", "me"], "not in home,");
+        assert_eq!(found("Dear Dan, see it :D", ":D"), [":D"]);
+        assert_eq!(found("the network is on .NET", "(.net)"), [".NET"]);
+        assert_eq!(found("Our Tokyo trip", ",tokyo"), ["Tokyo"]);
+        for typed in ["tokyo❤️", "❤️tokyo", "tokyo👍", "#tokyo"] {
+            assert_eq!(found("Our Tokyo trip", typed), ["Tokyo"], "{typed}");
+        }
+        assert_eq!(found("a photo", "hot"), ["hot"], "nowhere else");
+        assert_eq!(found("xuống", "uong"), ["uống"], "nor there");
+        assert_eq!(found("东京, Tokyo东京", "东京").len(), 2);
+        assert_eq!(found("wow :) ok", ":)"), [":)"]);
+        assert!(found("wow", "!!").is_empty());
+    }
+
+    #[test]
     fn russian_e_finds_yo_but_yo_typed_finds_only_itself() {
         assert!(has_words("Ещё раз", "еще"));
         assert!(has_words("ЁЖ", "еж"), "capitals too");
@@ -560,6 +706,7 @@ mod tests {
         assert!(has_words(reply, "DEN duoc"), "đ and ư too");
         assert!(has_words(reply, "trả lời"));
         assert!(has_words(reply, "trả loi"), "each word its own way");
+        assert!(has_words(reply, "đuoc"), "each letter too");
         assert!(!has_words(reply, "trà"), "another word");
         assert!(!has_words("tra loi", "trả"));
         // Accents typed apart from their letters, as some keyboards send
@@ -583,23 +730,6 @@ mod tests {
 
     fn found<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
         find(text, query).into_iter().map(|r| &text[r]).collect()
-    }
-
-    #[test]
-    fn what_is_found_takes_letters_with_their_marks_and_emoji_whole() {
-        let whole = |text: &'static str, query| -> Vec<&str> {
-            find(text, query).into_iter().map(|r| &text[r]).collect()
-        };
-        for (text, query, found) in [
-            ("ไปที่นั่น", "ที", "ที่"),
-            ("say tra\u{309} loi", "tra", "tra\u{309}"),
-            ("ok 👍🏽 then", "👍", "👍🏽"),
-            ("a 👩‍💻 here", "💻", "👩‍💻"),
-            ("no trap", "tra", "tra"),
-        ] {
-            assert_eq!(whole(text, query), [found], "{query} in {text}");
-        }
-        assert_eq!(whole("👍🏽 ok 👍", "👍"), ["👍🏽", "👍"]);
     }
 
     #[test]
@@ -787,6 +917,9 @@ mod tests {
         );
         let both = parse("has:media after:2025-09-01 before:2025-10-01").unwrap();
         assert_eq!(both.after, Some(day("2025-09-01")));
+        let (first, end) = (both.after.unwrap(), both.before.unwrap());
+        assert!(both.takes_date(first) && both.takes_date(end - 1));
+        assert!(!both.takes_date(first - 1) && !both.takes_date(end));
         assert_eq!(
             parse("12:30 http://x.com").unwrap().words,
             "12:30 http://x.com"

@@ -31,6 +31,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 lang::key("Find a chat or person: a name, @username or t.me link"),
             ),
             (
+                "S",
+                lang::key(
+                    "Search every chat's messages, with has:, before: and after: too; Enter goes to one",
+                ),
+            ),
+            (
                 "I",
                 lang::key("What the chat is, and who's in it: Enter on someone writes to them"),
             ),

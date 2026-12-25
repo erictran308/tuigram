@@ -82,6 +82,14 @@ pub enum TgEvent {
         /// Boxed: a page is big, and every event is as big as the biggest.
         found: Result<Box<Found>, String>,
     },
+    /// A page of messages found in every chat for the `S` search numbered
+    /// `request`, of `query` as typed, newest first, and where the next
+    /// starts, empty once there's none; else why TDLib couldn't search.
+    FoundEverywhere {
+        request: u32,
+        query: String,
+        page: Result<(Vec<types::Message>, String), String>,
+    },
     /// The message that `message_id` replies to; `None` if TDLib couldn't find it.
     Replied {
         chat_id: i64,
@@ -1020,6 +1028,46 @@ impl Tg {
                 topic,
                 query,
                 found: found.map(Box::new),
+            });
+        });
+    }
+
+    /// Searches every chat of the main list but secret ones for `ask` (its
+    /// words, what's in the messages and between which days), a page from
+    /// `offset` on, as [`TgEvent::FoundEverywhere`].
+    pub fn search_everywhere(&self, asked: crate::global_search::Ask) {
+        let tx = self.tx.clone();
+        let client_id = self.client_id;
+        self.task(async move {
+            let crate::global_search::Ask {
+                request,
+                query,
+                ask,
+                offset,
+            } = asked;
+            let page = functions::search_messages(
+                Some(enums::ChatList::Main),
+                ask.words.clone(),
+                offset,
+                crate::global_search::PAGE,
+                ask.has.map(Has::tdlib),
+                None,
+                // A second more on each side: Telegram may leave out the
+                // limits themselves, and what's too much is dropped below.
+                ask.after.map_or(0, |after| after - 1),
+                ask.before.unwrap_or(0),
+                client_id,
+            )
+            .await
+            .map(|enums::FoundMessages::FoundMessages(mut found)| {
+                found.messages.retain(|m| ask.takes_date(m.date));
+                (found.messages, found.next_offset)
+            })
+            .map_err(|e| e.message);
+            let _ = tx.send(TgEvent::FoundEverywhere {
+                request,
+                query,
+                page,
             });
         });
     }
@@ -2983,7 +3031,7 @@ impl Found {
                 self.next_offset.clear();
                 break;
             }
-            if ask.before.is_none_or(|before| m.date < before) {
+            if ask.takes_date(m.date) {
                 self.ids.push(m.id);
                 self.messages.push(m);
             }
