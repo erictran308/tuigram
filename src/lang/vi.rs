@@ -653,6 +653,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "not a file" => "không phải tệp",
         "bigger than" => "lớn hơn",
         // global_search.rs
+        "Add words or has: to search for" => "Hãy thêm từ khóa hoặc has: để tìm kiếm",
         "from: only works in a chat's own / search" => {
             "from: chỉ dùng được khi tìm trong một cuộc trò chuyện (/)"
         }
@@ -1299,11 +1300,16 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Search all chats " => " Tìm trong mọi cuộc trò chuyện ",
         " `Enter` open · `Esc` close " => " `Enter` mở · `Esc` đóng ",
         "words, has:photo, after:2025-10-01" => "từ khóa, has:photo, after:2025-10-01",
-        "Every chat but secret ones" => "Mọi cuộc trò chuyện, trừ trò chuyện bí mật",
+        "Every chat but secret and archived ones" => {
+            "Mọi cuộc trò chuyện, trừ trò chuyện bí mật và đã lưu trữ"
+        }
         "  type words to find in every chat · `arrows` choose · `Enter` go to it · `Esc` close" => {
             "  gõ từ khóa để tìm trong mọi cuộc trò chuyện · `mũi tên` chọn · `Enter` đi tới · `Esc` đóng"
         }
         "  `arrows` try again · `Esc` close" => "  `mũi tên` thử lại · `Esc` đóng",
+        "  `arrows` choose, and try again · `Enter` go to it · `Esc` close" => {
+            "  `mũi tên` chọn và thử lại · `Enter` đi tới · `Esc` đóng"
+        }
         "  type words to find in every chat · `Esc` close" => {
             "  gõ từ khóa để tìm trong mọi cuộc trò chuyện · `Esc` đóng"
         }
@@ -1524,8 +1530,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         " Look" => " Hiển thị",
         "Round corners (turn off if they look broken)" => "Bo tròn góc (tắt nếu trông bị lỗi)",
         "Round pills (needs a Nerd Font)" => "Nhãn bo tròn (cần Nerd Font)",
-        "Animations (lights on focus, popups, toasts, new messages)" => {
-            "Hiệu ứng (viền sáng, cửa sổ bật lên, thông báo nhanh, tin nhắn mới)"
+        "Animations (lights on focus, popups, toasts, new messages, words found)" => {
+            "Hiệu ứng (viền sáng, cửa sổ bật lên, thông báo nhanh, tin nhắn mới, từ tìm thấy)"
         }
         " Composer" => " Khung soạn tin",
         "Back to Normal mode after sending a message" => "Về chế độ thường sau khi gửi tin nhắn",
@@ -1798,11 +1804,11 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `i` write reply · `Esc` cancel reply · `r` reply to selected instead · `j/k` newer/older · `Enter` open/play media · `h` back" => {
             "  `i` viết trả lời · `Esc` hủy trả lời · `r` trả lời tin đang chọn · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `h` quay lại"
         }
-        "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
-            "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `h` quay lại"
+        "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `S` search messages · `h` back" => {
+            "  bạn không ở trong cuộc trò chuyện này · `J` tham gia · `j/k` mới hơn/cũ hơn · `Enter` mở/phát · `s` tìm bất kỳ ai · `S` tìm tin nhắn · `h` quay lại"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM/ge/gE` chưa đọc/nhắc đến/cảm xúc · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `S` search messages · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` mới hơn/cũ hơn · `y` sao chép · `r` trả lời · `f` chuyển tiếp · `R` thả cảm xúc · `X` gỡ cảm xúc · `e` chỉnh sửa · `d` xóa · `P` ghim · `gp` tin đã ghim · `gr` ai đã thả cảm xúc · `gs` ai đã xem · `gu/gm/gM/ge/gE` chưa đọc/nhắc đến/cảm xúc · `Enter` mở/phát · `i` soạn tin · `a` đính kèm · `V` ghi âm · `p` dán · `/` tìm · `s` tìm bất kỳ ai · `S` tìm tin nhắn · `I` thông tin · `gg/G` cũ nhất/mới nhất · `h` quay lại · `Ctrl-r` đổi cỡ · `:` lệnh · `?` trợ giúp · `q` thoát"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  gõ emoji hoặc một từ, ví dụ cat · `mũi tên` chọn · `Enter` gửi · `Esc` quay lại"

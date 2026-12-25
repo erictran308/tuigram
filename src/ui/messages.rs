@@ -17,11 +17,12 @@ use unicode_width::UnicodeWidthStr;
 use super::truncate;
 use crate::buttons::Keyboard;
 use crate::chats::{Chats, Presence, Seen};
+use crate::global_search;
 use crate::images::Images;
 use crate::lang;
 use crate::messages::{
-    Card, Fetched, Format, ImageFile, LineLayout, Look, Msg, OpenChat, Origin, Preview, Replied,
-    ReplyTo, SPOILER, ScrollAnchor, SendState, Sender, Styled,
+    Card, Fetched, Format, ImageFile, Light, LineLayout, Look, Msg, OpenChat, Origin, Preview,
+    Replied, ReplyTo, SPOILER, ScrollAnchor, SendState, Sender, Styled,
 };
 use crate::reactions::{self, Reaction};
 use crate::search;
@@ -766,8 +767,8 @@ fn bubble_rows(open: &OpenChat, placed: &[Placed], id: i64) -> Option<Range<usiz
 
 /// Picks the first visible line: stick to the bottom while following new
 /// messages, otherwise scroll as little as possible to keep the cursor in view.
-/// The message a jump landed on goes in the middle, its match on row
-/// `found`.
+/// The message a jump landed on goes in the middle, its main word found on
+/// row `found`.
 fn scroll_top(
     open: &OpenChat,
     placed: &[Placed],
@@ -987,6 +988,13 @@ fn measure<'a>(
         });
         let landed = open.landed.as_ref().filter(|l| caption_id == l.id);
         let found_at = landed.and_then(|l| l.at.flatten());
+        let found = landed.zip(caption).and_then(|(l, c)| match &l.light {
+            Light::Words(words) => {
+                let words = global_search::matches_after(&c.text, c.label, words);
+                Some((in_sight(c, words), l.lit))
+            }
+            _ => None,
+        });
         let matches = caption.map_or(Vec::new(), |c| in_sight(c, search::find(&c.text, query)));
         // An album's reactions go under it, where its time is, whichever
         // photos they're on.
@@ -1015,6 +1023,7 @@ fn measure<'a>(
         );
         // A post's comments are a list, read down its left side.
         bubble.right &= open.thread.is_none();
+        (bubble.found, bubble.lit) = found.unwrap_or_default();
         // "Alice added Bob", in the middle like a date. It breaks a block:
         // the next message says who it's from again.
         let service = msg.service.as_ref().map(|service| {
@@ -1139,7 +1148,7 @@ struct Laid<'a> {
     messages: Vec<(Measured<'a>, usize)>,
     placed: Vec<Placed>,
     photos: Vec<PhotoSlot>,
-    /// The row with the match of `/` in the message landed on.
+    /// The row with the main word found in the message `S` went to.
     found: Option<usize>,
     /// Rows in all.
     total: usize,
@@ -1279,7 +1288,7 @@ struct Measured<'a> {
     /// A service message's sentence, wrapped, drawn in the middle instead of
     /// the bubble.
     service: Option<Vec<Line<'static>>>,
-    /// Where the match of `/` landed on is in the bubble's text.
+    /// Where the main word `S` found is in the bubble's text.
     found_at: Option<usize>,
 }
 
@@ -1706,8 +1715,12 @@ struct Bubble<'a> {
     meta: Option<String>,
     /// Reactions, in rows, under the text.
     chips: Vec<Vec<Chip>>,
-    /// Byte ranges of the text to highlight for a search.
+    /// Byte ranges of the text to highlight for a `/` search.
     matches: Vec<Range<usize>>,
+    /// Those of the words `S` found, and how lit they are, from 1 down to 0
+    /// as they fade out.
+    found: Vec<Range<usize>>,
+    lit: f32,
     /// Wrapped lines, each with the byte offset where it starts in the text.
     text: Vec<(String, usize)>,
     /// The link preview under the text, cut to fit: where the link goes,
@@ -1838,6 +1851,8 @@ impl<'a> Bubble<'a> {
             meta,
             chips,
             matches,
+            found: Vec::new(),
+            lit: 0.0,
             text,
             card,
             card_image,
@@ -1896,6 +1911,8 @@ impl<'a> Bubble<'a> {
             meta,
             chips,
             matches,
+            found,
+            lit,
             text,
             card,
             card_image,
@@ -1920,6 +1937,8 @@ impl<'a> Bubble<'a> {
         let paint = Paint {
             links,
             matches: &matches,
+            fading: &found,
+            lit,
             styles,
             revealed,
             style,
@@ -2190,6 +2209,10 @@ struct Paint<'a> {
     links: &'a [Range<usize>],
     /// Search matches, in `found`.
     matches: &'a [Range<usize>],
+    /// The words `S` found, and how much of `found` they have, from 1 down
+    /// to 0.
+    fading: &'a [Range<usize>],
+    lit: f32,
     /// The formatting the sender picked.
     styles: &'a [Styled],
     /// Spoilers are shown, not blotted out.
@@ -2255,6 +2278,13 @@ pub fn match_in_sight(msg: &Msg, query: &str) -> Option<usize> {
     Some(found.first()?.start)
 }
 
+/// Where in `msg`'s text the main one of `words` in plain sight is.
+pub fn main_in_sight(msg: &Msg, words: &str) -> Option<usize> {
+    let found = global_search::matches_after(&msg.text, msg.label, words);
+    let found = in_sight(msg, found);
+    Some(global_search::main_match(&msg.text, &found)?.start)
+}
+
 /// Splits one wrapped line, which starts at byte `start` of the text, into
 /// spans painted as `paint` says.
 fn line_spans(line: &str, start: usize, paint: &Paint) -> Vec<Span<'static>> {
@@ -2263,12 +2293,14 @@ fn line_spans(line: &str, start: usize, paint: &Paint) -> Vec<Span<'static>> {
     // of its lines is drawn on every frame.
     let links = overlapping(paint.links, start, end, |r| r);
     let matches = overlapping(paint.matches, start, end, |r| r);
+    let fading = overlapping(paint.fading, start, end, |r| r);
     let styles = overlapping(paint.styles, start, end, |s| &s.range);
     // Every offset in the line where the style can change.
     let mut cuts = vec![0, line.len()];
     let edges = links
         .iter()
         .chain(matches)
+        .chain(fading)
         .chain(styles.iter().map(|s| &s.range));
     for range in edges {
         for at in [range.start, range.end] {
@@ -2296,8 +2328,18 @@ fn line_spans(line: &str, start: usize, paint: &Paint) -> Vec<Span<'static>> {
             if inside(links, at) {
                 s = s.underlined();
             }
-            if inside(matches, at) {
-                s = s.patch(paint.found);
+            let lit = match inside(matches, at) {
+                true => 1.0,
+                false if inside(fading, at) => paint.lit,
+                false => 0.0,
+            };
+            if lit > 0.0 {
+                let fade = |from: Option<Color>, to: Option<Color>| match (from, to) {
+                    (Some(from), Some(to)) => Some(super::motion::blend(from, to, lit)),
+                    _ => to.or(from),
+                };
+                s.fg = fade(s.fg, paint.found.fg);
+                s.bg = fade(s.bg, paint.found.bg);
             }
             Span::styled(text, s)
         })
@@ -2445,6 +2487,7 @@ mod tests {
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,
+            label: 0,
         }
     }
 
@@ -3298,6 +3341,8 @@ mod tests {
         Paint {
             links,
             matches,
+            fading: &[],
+            lit: 0.0,
             styles,
             revealed: false,
             style: Style::new(),

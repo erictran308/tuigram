@@ -1047,18 +1047,22 @@ impl Tg {
             } = asked;
             let page = functions::search_messages(
                 Some(enums::ChatList::Main),
-                ask.words,
+                ask.words.clone(),
                 offset,
                 crate::global_search::PAGE,
                 ask.has.map(Has::tdlib),
                 None,
-                ask.after.unwrap_or(0),
-                // `before:` is the start of a day, which doesn't count.
-                ask.before.map_or(0, |before| before - 1),
+                // A second more on each side: Telegram may leave out the
+                // limits themselves, and what's too much is dropped below.
+                ask.after.map_or(0, |after| after - 1),
+                ask.before.unwrap_or(0),
                 client_id,
             )
             .await
-            .map(|enums::FoundMessages::FoundMessages(found)| (found.messages, found.next_offset))
+            .map(|enums::FoundMessages::FoundMessages(mut found)| {
+                found.messages.retain(|m| ask.takes_date(m.date));
+                (found.messages, found.next_offset)
+            })
             .map_err(|e| e.message);
             let _ = tx.send(TgEvent::FoundEverywhere {
                 request,
@@ -3027,7 +3031,7 @@ impl Found {
                 self.next_offset.clear();
                 break;
             }
-            if ask.before.is_none_or(|before| m.date < before) {
+            if ask.takes_date(m.date) {
                 self.ids.push(m.id);
                 self.messages.push(m);
             }

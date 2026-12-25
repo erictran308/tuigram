@@ -1773,11 +1773,8 @@ impl App {
             self.ask_replied();
 
             let deadline = self.quit_deadline;
-            // Wakes up to take the toast down, to go offline when idle, to
-            // send notifications that had to wait, to search Telegram once
-            // typing in the `s` picker or `S` pauses, to count down messages that
-            // self-destruct, to follow a voice message playing, and to move
-            // what's animated on.
+            // What changes with time alone needs a wake-up of its own: each of
+            // these says when it's due next.
             let countdown = self
                 .open
                 .as_ref()
@@ -1983,7 +1980,8 @@ impl App {
                 }
             }
             Event::Paste(text) if self.layer() == Layer::GlobalSearch => {
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                self.status = None;
+                let text = pasted_line(&text);
                 if let Some(search) = self.global_search.as_mut() {
                     search.edit_query(|q| q.push_str(text.trim()), Instant::now());
                 }
@@ -2083,10 +2081,15 @@ impl App {
                 query,
                 page,
             } => {
-                let page =
-                    page.map(|(messages, next)| (messages.iter().map(Hit::of).collect(), next));
-                if let Some(search) = self.global_search.as_mut()
-                    && search.add_page(request, &query, page)
+                let Some(search) = self.global_search.as_mut() else {
+                    return;
+                };
+                let words = search.words();
+                let page = page.map(|(messages, next)| {
+                    let hits = messages.iter().map(|m| Hit::of(m, words)).collect();
+                    (hits, next)
+                });
+                if search.add_page(request, &query, page)
                     && let Some(why) = &search.error
                 {
                     self.status = Some(why.clone());
@@ -8303,6 +8306,8 @@ impl App {
         };
         let now = Instant::now();
         match key.code {
+            // What's listed is still the last search's: this one goes first.
+            KeyCode::Enter if search.search_now(now) => {}
             KeyCode::Enter => self.open_found(),
             KeyCode::Esc => self.global_search = None,
             KeyCode::Char('c') if ctrl => self.global_search = None,
@@ -8339,30 +8344,38 @@ impl App {
     }
 
     /// Enter in `S`: the chat of the message under the cursor opens at it,
-    /// in its forum topic if TDLib named one. Ctrl-o comes back.
+    /// in its topic in a forum. Ctrl-o comes back. With nothing listed the
+    /// search stays up.
     fn open_found(&mut self) {
-        let Some(hit) = self.global_search.take().and_then(|s| s.current().cloned()) else {
+        let Some(search) = self.global_search.as_ref() else {
             return;
         };
-        if let Some(here) = self.here() {
+        let Some(hit) = search.current().cloned() else {
+            return;
+        };
+        let words = search.words().to_owned();
+        self.global_search = None;
+        let there = self.open.as_ref().is_some_and(|o| {
+            o.chat_id == hit.chat_id && o.selected.is_some() && o.cursor_is_at(hit.message_id)
+        });
+        if !there && let Some(here) = self.here() {
             self.jumps.leave(here);
         }
         self.enter_chat(hit.chat_id);
-        let forum = self
-            .forum
-            .as_ref()
-            .is_some_and(|f| f.chat_id == hit.chat_id);
-        let topic = hit.topic.filter(|_| forum);
+        // Messages TDLib names no topic for are in General, as those from
+        // before the group had topics.
+        let topic = (self.forum.as_ref())
+            .filter(|f| f.chat_id == hit.chat_id)
+            .map(|f| hit.topic.unwrap_or(f.general()));
         if let Some(topic) = topic {
             self.enter_topic(topic);
         }
-        // In a forum without a topic named, its topics, whichever was open.
         if self
             .open
             .as_ref()
             .is_some_and(|o| o.place() == (hit.chat_id, topic))
         {
-            self.jump_to_message(Pane::Chat, hit.message_id);
+            self.land(Pane::Chat, hit.message_id, Light::Words(words));
         }
     }
 
@@ -18658,6 +18671,18 @@ mod tests {
     }
 
     /// Message `at` of 60 in another chat, saying `text` among one-line
+    /// others, found with `S` and gone to with Enter: its page has come.
+    fn gone_to_found(tag: &str, at: i64, text: &str) -> App {
+        let mut app = test_app(tag);
+        let hit = tdlib_text(another_chat(&app), 1000 + at, text);
+        search_everywhere_for(&mut app, "tokyo");
+        app.on_tg(found_everywhere(&app, "tokyo", vec![hit.clone()]));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        its_page_comes(&mut app, hit);
+        app
+    }
+
+    /// Message `at` of 60 in another chat, saying `text` among one-line
     /// others, landed on: its page has come.
     fn gone_to(tag: &str, at: i64, text: &str) -> App {
         let mut app = test_app(tag);
@@ -18736,6 +18761,30 @@ mod tests {
     }
 
     #[test]
+    fn a_found_message_taller_than_the_pane_shows_its_words() {
+        let text = format!("{}Tokyo{}", "above\n".repeat(70), "\nbelow".repeat(70));
+        let mut app = gone_to_found("found-tall", 30, &text);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // The first in plain sight, not one a spoiler hides.
+        let mut app = gone_to_found("found-tall-spoiler", 30, &format!("tokyo\n{text}"));
+        let open = app.open.as_mut().unwrap();
+        open.messages.get_mut(&1030).unwrap().styles = vec![crate::messages::Styled {
+            range: 0..5,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }];
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        // Showing what it hides leaves the view there.
+        app.open.as_mut().unwrap().reveal_spoilers(1030);
+        assert_eq!(tokyo_row(&mut app).0, at);
+    }
+
+    #[test]
     fn a_message_landed_on_in_an_album_is_the_one_in_the_middle() {
         // Photos share a bubble, here taller than the pane; files, here in
         // an album that isn't, have one each.
@@ -18771,6 +18820,120 @@ mod tests {
     }
 
     #[test]
+    fn a_found_message_edited_keeps_its_words_in_the_middle() {
+        let long = |above: usize| format!("{}Tokyo{}", "above\n".repeat(above), "\nx".repeat(70));
+        let mut app = gone_to_found("found-edited", 30, &long(70));
+        let (at, _) = tokyo_row(&mut app);
+        for above in [120, 40] {
+            let open = app.open.as_mut().unwrap();
+            let edited = tdlib_text(open.chat_id, 1030, &long(above));
+            open.set_content(1030, &edited.content);
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+        }
+    }
+
+    fn document(name: &str, caption: &str) -> MessageContent {
+        MessageContent::MessageDocument(tdlib_rs::types::MessageDocument {
+            document: tdlib_rs::types::Document {
+                file_name: name.into(),
+                mime_type: String::new(),
+                minithumbnail: None,
+                thumbnail: None,
+                document: Default::default(),
+            },
+            caption: tdlib_rs::types::FormattedText {
+                text: caption.into(),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn only_the_senders_words_are_lit_in_the_search_of_every_chat() {
+        let mut app = test_app("search-everywhere-label");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "file");
+        let mut hit = tdlib_text(chat_id, 1, "");
+        hit.content = document("a.pdf", "this FILE");
+        app.on_tg(found_everywhere(&app, "file", vec![hit]));
+        // Its colors as they are, not fading in.
+        app.settings.animations = false;
+        assert_eq!(history_and_lit(&mut app).1, "FILE");
+
+        // Nor anything in what tuigram says of an event.
+        let mut app = test_app("search-everywhere-event");
+        search_everywhere_for(&mut app, "rust");
+        let mut hit = tdlib_text(chat_id, 1, "");
+        hit.content = tdlib_rs::enums::MessageContent::MessageChatChangeTitle(
+            tdlib_rs::types::MessageChatChangeTitle {
+                title: "[Dev] Rust news".into(),
+            },
+        );
+        app.on_tg(found_everywhere(&app, "rust", vec![hit]));
+        app.settings.animations = false;
+        let (_, lit) = history_and_lit(&mut app);
+        assert_eq!(lit, "");
+        assert!(screen(&mut app).concat().contains("Rust news"));
+
+        // Nor is the label in the chat, where Enter goes past it.
+        let mut app = gone_to_found("found-label", 30, "");
+        app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words("file".into());
+        let content = document(
+            "a.pdf",
+            &format!("{}FILE{}", "x\n".repeat(70), "\nx".repeat(70)),
+        );
+        app.open.as_mut().unwrap().set_content(1030, &content);
+        let (rows, lit) = history_and_lit(&mut app);
+        assert_eq!(lit, "FILE");
+        let at = rows.iter().position(|r| r.contains("FILE")).unwrap();
+        assert!(at.abs_diff(rows.len() / 2) <= 1, "row {at}");
+        // Anew, as the light fades from the first draw on.
+        let mut app = gone_to_found("found-label-short", 30, "");
+        app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words("file".into());
+        let short = document("a.pdf", "this FILE");
+        app.open.as_mut().unwrap().set_content(1030, &short);
+        assert_eq!(history_and_lit(&mut app).1, "FILE", "the label in sight");
+        // But the file's name is the sender's.
+        assert_eq!(
+            app.open.as_ref().unwrap().messages[&1030].label,
+            "[File: ".len()
+        );
+    }
+
+    #[test]
+    fn a_spoiler_shown_in_a_found_message_leaves_the_view_and_the_light() {
+        // However far into it the words are.
+        for above in [0, 5, 10, 25] {
+            let text = format!("{}Tokyo{}", "above\n".repeat(above), "\nbelow".repeat(70));
+            let mut app = gone_to_found("found-reveal", 30, &text);
+            app.settings.animations = true;
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&1030).unwrap();
+            msg.styles = vec![crate::messages::Styled {
+                range: text.len() - 5..text.len(),
+                format: crate::messages::Format {
+                    spoiler: true,
+                    ..Default::default()
+                },
+            }];
+            let (at, _) = tokyo_row(&mut app);
+            assert!(app.open.as_mut().unwrap().reveal_spoilers(1030));
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+            let landed = app.open.as_ref().unwrap().landed.as_ref();
+            assert!(landed.is_some_and(|l| l.lit > 0.0), "{above} above");
+        }
+    }
+
+    #[test]
+    fn a_tall_found_message_shows_the_longest_word_not_an_a_before_it() {
+        let text = format!("a plan{}a flight to Tokyo", "\nabove".repeat(90));
+        let mut app = gone_to_found("found-main-word", 30, &text);
+        let landed = app.open.as_mut().unwrap().landed.as_mut().unwrap();
+        (landed.light, landed.at) = (Light::Words("a to tokyo".into()), None);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
     fn a_message_to_land_on_that_could_not_be_loaded_leaves_the_view_alone() {
         let mut app = gone_to("landed-refused-far", 30, "Landing in Tokyo at nine");
         history_and_lit(&mut app);
@@ -18785,6 +18948,91 @@ mod tests {
     }
 
     #[test]
+    fn the_words_found_light_up_in_their_message_and_fade_out() {
+        let mut app = gone_to_found("found-lit", 30, "Landing in Tokyo at nine");
+        assert!(app.next_frame(Instant::now()).is_none());
+        history_and_lit(&mut app);
+        let moving = app.next_frame(Instant::now());
+        assert!(moving.is_some(), "from the first frame it's on");
+        // Started later than now, however long a draw takes.
+        app.motion.found(Instant::now() + Duration::from_secs(60));
+        assert_eq!(history_and_lit(&mut app).1, "Tokyo", "only the word");
+
+        let ago = |d| Instant::now().checked_sub(d).unwrap();
+        app.motion.found(ago(motion::FOUND / 2));
+        history_and_lit(&mut app);
+        let lit = app.open.as_ref().unwrap().landed.as_ref().unwrap().lit;
+        assert!(lit > 0.0 && lit < 1.0, "fading: {lit}");
+
+        app.motion.found(ago(motion::FOUND + motion::GLOW_FRAME));
+        assert_eq!(history_and_lit(&mut app).1, "", "faded out");
+        assert!(app.next_frame(Instant::now()).is_none());
+        assert_eq!(history_and_lit(&mut app).1, "", "and not again");
+        assert!(app.next_frame(Instant::now()).is_none());
+
+        // With animations off it's in the middle, but nothing lights up.
+        let mut app = gone_to_found("found-unlit", 30, "Landing in Tokyo at nine");
+        app.settings.animations = false;
+        assert_eq!(history_and_lit(&mut app).1, "");
+        assert!(app.next_frame(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_message_found_with_no_word_in_sight_draws_no_fade() {
+        for (words, fades) in [("tokyo", true), ("", false), ("paris", false)] {
+            let mut app = gone_to_found("found-no-word", 30, "Landing in Tokyo at nine");
+            app.settings.animations = true;
+            app.motion = Default::default();
+            app.open.as_mut().unwrap().landed.as_mut().unwrap().light = Light::Words(words.into());
+            let now = Instant::now();
+            history_and_lit(&mut app);
+            let next = app.next_frame(now);
+            assert_eq!(next.is_some(), fades, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_found_fade_without_touching_what_a_chats_own_search_lit() {
+        let mut app = gone_to_found("found-and-search", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let search = |words: &str| {
+            let ask = crate::search::parse(words).unwrap();
+            Some(MessageSearch::new(words.into(), ask))
+        };
+        app.open.as_mut().unwrap().search = search("landing");
+        app.motion.found(Instant::now() + Duration::from_secs(60));
+        assert_eq!(history_and_lit(&mut app).1, "LandingTokyo");
+        let past = Instant::now().checked_sub(motion::FOUND / 2).unwrap();
+        app.motion.found(past);
+        assert_eq!(history_and_lit(&mut app).1, "Landing", "only Tokyo fades");
+        // Searched for too, it stays lit throughout.
+        app.open.as_mut().unwrap().search = search("tokyo");
+        assert_eq!(history_and_lit(&mut app).1, "Tokyo");
+    }
+
+    #[test]
+    fn what_has_takes_is_said_whole_in_the_search_of_every_chat() {
+        let mut app = test_app("search-everywhere-has");
+        press(&mut app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+        for c in "has:foo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.search_everywhere(Instant::now() + picker::SEARCH_AFTER);
+        let shown = screen_sized(&mut app, 80, 24).join("\n");
+        assert!(shown.contains("audio"), "{shown}");
+    }
+
+    #[test]
+    fn lines_pasted_into_a_search_stay_apart_however_the_terminal_ends_them() {
+        for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
+            let mut app = test_app("search-everywhere-lines");
+            press(&mut app, KeyCode::Char('S'), KeyModifiers::SHIFT);
+            app.on_terminal_event(Event::Paste(pasted.into()));
+            assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
+        }
+    }
+
+    #[test]
     fn lines_pasted_into_the_picker_stay_apart_however_the_terminal_ends_them() {
         for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
             let mut app = test_app("picker-lines");
@@ -18792,6 +19040,15 @@ mod tests {
             app.on_terminal_event(Event::Paste(pasted.into()));
             assert_eq!(app.picker.as_ref().unwrap().query, "trip plans");
         }
+    }
+
+    #[test]
+    fn a_paste_into_the_search_of_every_chat_takes_an_old_refusal_down() {
+        let mut app = test_app("search-everywhere-paste");
+        search_everywhere_for(&mut app, "tokyo");
+        app.status = Some("Too Many Requests".into());
+        app.on_terminal_event(Event::Paste("kyoto".into()));
+        assert_eq!(app.status, None);
     }
 
     #[test]
@@ -19416,87 +19673,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_message_found_in_a_forum_opens_its_topic() {
-        let mut app = test_app("search-everywhere-forum");
-        let forum = (app.chats.ids().iter().copied())
-            .find(|&id| app.chats.is_forum(id))
-            .unwrap();
-        let mut in_topic = tdlib_text(forum, 500, "tokyo");
-        in_topic.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
-            tdlib_rs::types::MessageTopicForum { forum_topic_id: 31 },
-        ));
-        search_everywhere_for(&mut app, "tokyo");
-        let found = vec![in_topic, tdlib_text(forum, 400, "tokyo")];
-        app.on_tg(found_everywhere(&app, "tokyo", found));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let open = app.open.as_ref().unwrap();
-        assert_eq!(open.place(), (forum, Some(31)));
-        assert_eq!(open.loading, Some(Page::Around(500)));
-
-        // Without a topic named, the forum's topics, whichever was open.
-        search_everywhere_for(&mut app, "tokyo");
-        app.on_tg(found_everywhere(
-            &app,
-            "tokyo",
-            vec![tdlib_text(forum, 400, "tokyo")],
-        ));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.focus, Focus::Topics);
-        let open = app.open.as_ref().unwrap();
-        assert_ne!(open.loading, Some(Page::Around(400)), "not in topic 31");
-    }
-
-    #[test]
-    fn the_search_of_every_chat_says_a_refusal_only_while_awaited_and_follows_deletions() {
-        let mut app = test_app("search-everywhere-updates");
-        let open = app.open.as_ref().unwrap().chat_id;
-        search_everywhere_for(&mut app, "tokyo");
-        let hints = |app: &mut App| screen_of(app, 120).last().unwrap().clone();
-        assert!(!hints(&mut app).contains("Enter"), "nothing to open yet");
-        let refused = |request| TgEvent::FoundEverywhere {
-            request,
-            query: "tokyo".into(),
-            page: Err("Too Many Requests".into()),
-        };
-        app.on_tg(refused(app.global_asked + 1));
-        assert_eq!(app.status, None, "not the page awaited");
-        app.on_tg(refused(app.global_asked));
-        assert_eq!(app.status.as_deref(), Some("Too Many Requests"));
-        assert!(hints(&mut app).contains("arrows try again"));
-        let asked = app.global_asked;
-        app.search_everywhere(Instant::now());
-        assert_eq!(app.global_asked, asked, "not again at once");
-        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        app.search_everywhere(Instant::now());
-        assert_eq!(app.global_asked, asked + 1, "again once the cursor moved");
-
-        let found = vec![tdlib_text(open, 77, "tokyo"), tdlib_text(open, 78, "tokyo")];
-        app.on_tg(found_everywhere(&app, "tokyo", found));
-        assert!(hints(&mut app).contains("Enter go to it"));
-        app.on_tg(deleted(open, vec![77]));
-        let rows = &app.global_search.as_ref().unwrap().rows;
-        assert_eq!(rows.iter().map(|r| r.message_id).collect::<Vec<_>>(), [78]);
-    }
-
-    #[test]
-    fn the_search_of_every_chat_takes_pastes_on_one_line_and_ctrl_c_closes_it() {
-        let mut app = test_app("search-everywhere-keys");
-        press(&mut app, KeyCode::Char('S'), KeyModifiers::NONE);
-        // Letters of another layout are typed as they are; other Ctrl
-        // letters do nothing.
-        press(&mut app, KeyCode::Char('ж'), KeyModifiers::NONE);
-        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
-        assert_eq!(app.global_search.as_ref().unwrap().query, "ж");
-        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        app.on_terminal_event(Event::Paste("trip\nplans".into()));
-        assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
-        assert!(app.open.as_ref().unwrap().attachments.is_empty());
-        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(app.global_search.is_none(), "Ctrl-c closes it");
-        assert!(app.quit_deadline.is_none(), "without quitting");
-    }
-
-    #[test]
     fn with_the_newer_side_refused_the_older_side_of_a_found_message_still_loads() {
         let (mut app, place) = just_opened("landed-newer-refused");
         app.on_history(place, Page::Latest, None);
@@ -19703,6 +19879,39 @@ mod tests {
         (open.unread_line, open.selected) = (Some(1060), Some(1020));
         app.go_to_unread();
         assert_eq!(app.open.as_ref().unwrap().selected, None);
+    }
+
+    #[test]
+    fn enter_on_a_message_found_in_a_forum_opens_its_topic() {
+        let mut app = test_app("search-everywhere-forum");
+        let forum = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        let mut in_topic = tdlib_text(forum, 500, "tokyo");
+        in_topic.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
+            tdlib_rs::types::MessageTopicForum { forum_topic_id: 31 },
+        ));
+        search_everywhere_for(&mut app, "tokyo");
+        let found = vec![in_topic, tdlib_text(forum, 400, "tokyo")];
+        app.on_tg(found_everywhere(&app, "tokyo", found));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.place(), (forum, Some(31)));
+        assert_eq!(open.loading, Some(Page::Around(500)));
+
+        // Without a topic named it's in General, whichever was open.
+        search_everywhere_for(&mut app, "tokyo");
+        app.on_tg(found_everywhere(
+            &app,
+            "tokyo",
+            vec![tdlib_text(forum, 400, "tokyo")],
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, Focus::Messages);
+        let general = app.forum.as_ref().unwrap().general();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.place(), (forum, Some(general)));
+        assert_eq!(open.loading, Some(Page::Around(400)));
     }
 
     #[test]
@@ -20469,6 +20678,19 @@ mod tests {
     }
 
     #[test]
+    fn an_events_whole_sentence_is_tuigrams_own_words() {
+        let mut message = tdlib_text(1, 9, "");
+        message.content = tdlib_rs::enums::MessageContent::MessageChatChangeTitle(
+            tdlib_rs::types::MessageChatChangeTitle {
+                title: "Rust news".into(),
+            },
+        );
+        let msg = crate::messages::Msg::from(message);
+        assert!(msg.text.contains("Rust news"));
+        assert_eq!(msg.label, msg.text.len());
+    }
+
+    #[test]
     fn a_jump_refused_while_newer_messages_loaded_has_them_loaded_again() {
         let (mut app, place) = just_opened("jump-over-newer");
         app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
@@ -20658,6 +20880,39 @@ mod tests {
             app.on_history(place, Page::Newer(1091), page_of(place.0, 1092..=1150));
             assert!(!app.open.as_ref().unwrap().at_newest, "{id}");
         }
+    }
+
+    #[test]
+    fn enter_on_the_found_message_the_cursor_is_on_leaves_nothing_for_ctrl_o() {
+        let mut app = gone_to_found("found-again", 30, "tokyo");
+        let other = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hit = tdlib_text(other, 1030, "tokyo");
+        app.on_tg(found_everywhere(&app, "tokyo", vec![hit]));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(1030));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert_ne!(app.open.as_ref().unwrap().chat_id, other, "back at once");
+    }
+
+    #[test]
+    fn the_messages_found_everywhere_scroll_with_the_cursor() {
+        let mut app = test_app("found-scrolls");
+        let chat = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hits = (10..40).map(|i| tdlib_text(chat, 900 + i, &format!("tokyo n{i}")));
+        app.on_tg(found_everywhere(&app, "tokyo", hits.collect()));
+        let rows = |app: &mut App| screen_sized(app, 120, 40);
+        let shows = |app: &mut App, row: &str| rows(app).iter().any(|r| r.contains(row));
+        assert!(shows(&mut app, "n10") && shows(&mut app, "n17"));
+        assert!(!shows(&mut app, "n18"));
+        for _ in 0..8 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert!(!shows(&mut app, "n10") && shows(&mut app, "n11"));
+        let rows = rows(&mut app);
+        let at = rows.iter().position(|r| r.contains("n18")).unwrap();
+        assert!(rows[at].contains('▌'), "the cursor is on it: {}", rows[at]);
     }
 
     #[test]
@@ -21146,6 +21401,30 @@ mod tests {
     }
 
     #[test]
+    fn enter_before_the_search_typed_is_made_opens_nothing_and_makes_it() {
+        let mut app = test_app("search-everywhere-early-enter");
+        let open = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_some(), "nothing listed yet");
+        let found = vec![tdlib_text(open, 77, "tok")];
+        app.on_tg(found_everywhere(&app, "tok", found));
+
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_some(), "that row is of \"tok\"");
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked + 1, "without waiting");
+        let found = vec![tdlib_text(open, 78, "toky")];
+        app.on_tg(found_everywhere(&app, "toky", found));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.global_search.is_none());
+        let landed = app.open.as_ref().unwrap().landed.as_ref();
+        assert_eq!(landed.map(|l| l.id), Some(78));
+    }
+
+    #[test]
     fn a_message_landed_on_near_the_end_of_what_is_loaded_loads_more_round_it() {
         // The 3rd of 60: older ones come first, then nothing is missing.
         let mut app = gone_to("landed-edge", 3, "Landing in Tokyo at nine");
@@ -21185,6 +21464,70 @@ mod tests {
         app.on_history((chat_id, None), Page::Around(530), Some(page));
         let (at, height) = tokyo_row(&mut app);
         assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn the_search_of_every_chat_says_a_refusal_only_while_awaited_and_follows_deletions() {
+        let mut app = test_app("search-everywhere-updates");
+        let open = app.open.as_ref().unwrap().chat_id;
+        search_everywhere_for(&mut app, "tokyo");
+        let hints = |app: &mut App| screen_of(app, 120).last().unwrap().clone();
+        assert!(!hints(&mut app).contains("Enter"), "nothing to open yet");
+        let refused = |request| TgEvent::FoundEverywhere {
+            request,
+            query: "tokyo".into(),
+            page: Err("Too Many Requests".into()),
+        };
+        app.on_tg(refused(app.global_asked + 1));
+        assert_eq!(app.status, None, "not the page awaited");
+        app.on_tg(refused(app.global_asked));
+        assert_eq!(app.status.as_deref(), Some("Too Many Requests"));
+        assert!(hints(&mut app).contains("arrows try again"));
+        let asked = app.global_asked;
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked, "not again at once");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        app.search_everywhere(Instant::now());
+        assert_eq!(app.global_asked, asked + 1, "again once the cursor moved");
+
+        let found = vec![tdlib_text(open, 77, "tokyo"), tdlib_text(open, 78, "tokyo")];
+        app.on_tg(TgEvent::FoundEverywhere {
+            request: app.global_asked,
+            query: "tokyo".into(),
+            page: Ok((found, "more".into())),
+        });
+        assert!(hints(&mut app).contains("Enter go to it"));
+        assert!(!hints(&mut app).contains("try again"));
+        // A later page refused leaves the rows to choose from.
+        app.search_everywhere(Instant::now());
+        app.on_tg(refused(app.global_asked));
+        let refused = hints(&mut app);
+        assert!(refused.contains("try again") && refused.contains("Enter go to it"));
+        // Typing starts a search over, which the arrows don't.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(!hints(&mut app).contains("try again"));
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        app.on_tg(deleted(open, vec![77]));
+        let rows = &app.global_search.as_ref().unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.message_id).collect::<Vec<_>>(), [78]);
+    }
+
+    #[test]
+    fn the_search_of_every_chat_takes_pastes_on_one_line_and_ctrl_c_closes_it() {
+        let mut app = test_app("search-everywhere-keys");
+        press(&mut app, KeyCode::Char('S'), KeyModifiers::NONE);
+        // Letters of another layout are typed as they are; other Ctrl
+        // letters do nothing.
+        press(&mut app, KeyCode::Char('ж'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(app.global_search.as_ref().unwrap().query, "ж");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.on_terminal_event(Event::Paste("trip\nplans".into()));
+        assert_eq!(app.global_search.as_ref().unwrap().query, "trip plans");
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.global_search.is_none(), "Ctrl-c closes it");
+        assert!(app.quit_deadline.is_none(), "without quitting");
     }
 
     #[test]

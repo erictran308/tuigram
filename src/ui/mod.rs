@@ -1652,7 +1652,7 @@ pub fn setting_labels(sounds: &Sounds, themes: &Themes) -> Vec<(&'static str, St
         (look, lang::t("Round pills (needs a Nerd Font)")),
         (
             look,
-            lang::t("Animations (lights on focus, popups, toasts, new messages)"),
+            lang::t("Animations (lights on focus, popups, toasts, new messages, words found)"),
         ),
         (
             composer,
@@ -3860,7 +3860,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
         Focus::Messages if joinable => (
             normal,
             lang::t(
-                "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back",
+                "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `S` search messages · `h` back",
             ),
         ),
         Focus::Comments => (
@@ -3872,7 +3872,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, enter_refused: bool, co
         Focus::Messages => (
             normal,
             lang::t(
-                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
+                "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `S` search messages · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit",
             ),
         ),
         _ if picking && app.stickers.as_ref().is_some_and(|p| p.query.is_some()) => (
@@ -4169,16 +4169,23 @@ fn draw_pane(
         if landed.at.is_none()
             && let Some(msg) = open.messages.get(&landed.id)
         {
-            let (Light::Bubble(words) | Light::Match(words)) = &landed.light;
-            landed.at = Some(messages::match_in_sight(msg, words));
+            landed.at = Some(match &landed.light {
+                Light::Words(words) => messages::main_in_sight(msg, words),
+                Light::Bubble(words) | Light::Match(words) => messages::match_in_sight(msg, words),
+            });
         }
-        let glows = matches!(landed.light, Light::Bubble(_))
-            && (open.messages.get(&landed.id))
-                .is_some_and(|m| m.glows(&app.colors, app.images.draws_photos()));
-        if glows && !landed.shown && app.settings.animations {
-            app.motion.glow(open.chat_id, landed.id, now);
+        let bubble = (open.messages.get(&landed.id))
+            .is_some_and(|m| m.glows(&app.colors, app.images.draws_photos()));
+        if !landed.shown && app.settings.animations {
+            match landed.light {
+                Light::Bubble(_) if bubble => app.motion.glow(open.chat_id, landed.id, now),
+                // With no word in sight there's nothing to redraw for.
+                Light::Words(_) if landed.at.flatten().is_some() => app.motion.found(now),
+                _ => {}
+            }
         }
         landed.shown = true;
+        landed.lit = app.motion.found_lit(now);
     }
     // Empty with animations off: nothing is added then, and turning
     // them off clears what was (`Motion::stop`).
@@ -5507,6 +5514,7 @@ mod tests {
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,
+            label: 0,
         };
         let mut open = OpenChat::new(1);
         open.messages.insert(1, msg(None));
