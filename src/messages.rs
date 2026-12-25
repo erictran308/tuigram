@@ -1,6 +1,6 @@
 //! History of the open chat, sorted by message id (which is chronological).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
@@ -26,7 +26,8 @@ use crate::search::MessageSearch;
 use crate::secret::Destruct;
 use crate::service::Service;
 use crate::text;
-use crate::tg::{Mentions, Page, Topic};
+use crate::tg::{self, Mentions, Page, Topic};
+use crate::theme::Colors;
 use crate::voice::Voice;
 
 /// Download the smallest size at least this big (TDLib's "x", ~800px), sharp
@@ -114,6 +115,10 @@ fn small_webm(sticker: &types::Sticker) -> bool {
 /// The biggest video sticker fetched: Telegram's own is 256 KB, and
 /// one sent outside a set may not be held to it.
 const MAX_VIDEO_STICKER: i64 = 1 << 20;
+
+/// How far apart TDLib numbers messages Telegram has: one's id and this is
+/// the next's, so what's before that takes in the one itself.
+const SERVER_ID_STEP: i64 = 1 << 20;
 
 impl Preview {
     fn from_photo(photo: &types::Photo) -> Option<Self> {
@@ -300,6 +305,10 @@ pub struct Msg {
     pub text: String,
     /// The text or caption as sent, without labels like "[File]". What `y` copies.
     pub source_text: String,
+    /// That text or caption as Telegram has it, before [`text::clean`]: what
+    /// a reply's quote is part of. None for a poll, a die or a checklist, whose
+    /// title isn't the message's own text.
+    pub quotable: Option<types::FormattedText>,
     pub preview: Option<Preview>,
     /// The file Enter opens: the full photo, the video, the document…
     pub file: Option<MediaFile>,
@@ -375,6 +384,9 @@ pub struct Msg {
     /// It mentions you, or answers one of yours, and you haven't seen it:
     /// `gm` goes to it, and seeing it reads it.
     pub mention: bool,
+    /// Yours, with reactions you haven't seen: `ge` goes to it, and seeing
+    /// it reads them.
+    pub unread_reactions: bool,
     /// A voice or video message nobody has played here: seeing it isn't
     /// playing it, so its mention isn't read until it's played.
     pub unplayed: bool,
@@ -439,10 +451,81 @@ impl Msg {
         }
     }
 
+    /// Something on it is unread that Telegram reads once it's seen: it
+    /// mentions you or answers yours (a voice or video message only once
+    /// played), or it's yours with reactions you haven't seen.
+    pub fn read_by_seeing(&self) -> bool {
+        self.state == SendState::Sent
+            && ((self.mention && !self.unplayed && !self.outgoing) || self.unread_reactions)
+    }
+
+    /// Part `range` (in bytes) of the text `v` shows, `source_text`, as a
+    /// reply's quote of the text Telegram has, without the spaces at its
+    /// ends: none for spaces alone. Or why it can't be quoted: Telegram's
+    /// text there isn't what's shown, as [`text::clean`] took characters out
+    /// of it, or it's too long, or there's no such text.
+    pub fn quote(&self, range: Range<usize>) -> Result<Option<tg::Quote>, String> {
+        let shown = self.source_text.get(range.clone()).unwrap_or_default();
+        let words = shown.trim();
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let Some(quotable) = &self.quotable else {
+            return Err(
+                lang::t("Telegram takes no quotes of that: replying without a quote").into(),
+            );
+        };
+        if words.encode_utf16().count() > tg::MAX_QUOTE {
+            return Err(lang::f(
+                "A quote takes at most {max} characters: replying without a quote",
+                &[("max", &tg::MAX_QUOTE)],
+            ));
+        }
+        let from = range.start + shown.len() - shown.trim_start().len();
+        let mut shown_at = 0;
+        let mut start = None;
+        for (at, c) in quotable.text.char_indices() {
+            if text::is_hidden(c) {
+                continue;
+            }
+            if shown_at == from {
+                start = Some(at);
+                break;
+            }
+            shown_at += c.len_utf8();
+        }
+        // Hidden characters inside it aren't in `words`, so it isn't found.
+        let quote = start.and_then(|start| {
+            let position = quotable.text[..start].encode_utf16().count();
+            tg::Quote::of(quotable, words, i32::try_from(position).ok()?)
+        });
+        quote.map(Some).ok_or_else(|| {
+            lang::t("Telegram has that part otherwise than shown: replying without a quote").into()
+        })
+    }
+
     /// It's drawn in an album's one bubble: a photo or video. Images sent
     /// as files are drawn one by one, each named, like other files.
     pub fn joins_album(&self) -> bool {
         self.image_file.is_none() && self.preview.as_ref().is_some_and(|p| !p.is_sticker())
+    }
+
+    /// The picture it's drawn with. A lone emoji's sticker takes the place
+    /// of its text unless the terminal only draws half blocks, too coarse
+    /// for a few cells ([`crate::images::Images::draws_photos`]).
+    pub fn shown_preview(&self, draws_photos: bool) -> Option<&Preview> {
+        (self.preview.as_ref()).filter(|p| p.look != Look::Emoji || draws_photos)
+    }
+
+    /// Its bubble can glow. Service messages and stickers have none, and one
+    /// that is the background can't: nothing should wake the run loop then.
+    pub fn glows(&self, colors: &Colors, draws_photos: bool) -> bool {
+        let sticker = (self.shown_preview(draws_photos)).is_some_and(Preview::is_sticker);
+        let bubble = match self.outgoing {
+            true => colors.own_bubble,
+            false => colors.other_bubble,
+        };
+        self.service.is_none() && !sticker && bubble != colors.bg
     }
 
     /// It has spoilers that Enter hasn't shown yet.
@@ -501,6 +584,7 @@ impl Msg {
         std::mem::swap(&mut self.editable, &mut body.editable);
         std::mem::swap(&mut self.formatted, &mut body.formatted);
         std::mem::swap(&mut self.voice, &mut body.voice);
+        std::mem::swap(&mut self.quotable, &mut body.quotable);
     }
 }
 
@@ -745,8 +829,8 @@ const SNIPPET_CHARS: usize = 300;
 pub struct Link {
     pub url: String,
     /// The words the link hides behind, when they aren't the URL itself.
-    /// Opening it asks first and shows where it really goes, since
-    /// `https://bank.com` can lead anywhere.
+    /// Opening it outside tuigram asks first and shows where it really goes,
+    /// since `https://bank.com` can lead anywhere.
     pub disguise: Option<String>,
 }
 
@@ -779,6 +863,11 @@ pub struct Replied {
     pub sender: Sender,
     pub outgoing: bool,
     pub snippet: String,
+    /// The part of it a reply quotes, picked with `v`.
+    pub quote: Option<tg::Quote>,
+    /// It quoted a part that was dropped, which the bar over the composer
+    /// says until it's sent, cancelled or picked again, or the chat left.
+    pub unquoted: bool,
 }
 
 impl Replied {
@@ -788,6 +877,47 @@ impl Replied {
             sender: msg.sender,
             outgoing: msg.outgoing,
             snippet: msg.snippet(),
+            quote: None,
+            unquoted: false,
+        }
+    }
+
+    /// Message `id`, `msg`, answered quoting `quote`, if its text still has
+    /// that.
+    pub fn quoting(id: i64, msg: &Msg, quote: Option<tg::Quote>) -> Self {
+        let mut reply = Self {
+            quote,
+            ..Self::new(id, msg)
+        };
+        reply.requote(msg.quotable.as_ref());
+        reply
+    }
+
+    /// The message's text is now `text`: the quote is as it has it, or
+    /// dropped. Returns whether it was dropped.
+    fn requote(&mut self, text: Option<&types::FormattedText>) -> bool {
+        let Some(was) = self.quote.take() else {
+            return false;
+        };
+        self.quote = was.now(text);
+        self.unquoted = self.quote.is_none();
+        self.unquoted
+    }
+
+    /// What TDLib is told a message answers.
+    pub fn reply(&self) -> tg::Reply {
+        tg::Reply {
+            id: self.id,
+            quote: self.quote.clone(),
+        }
+    }
+
+    /// A line of what's answered, for the bar over the composer: the part
+    /// quoted, as a reply's bubble shows it, else the message.
+    pub fn line(&self) -> String {
+        match &self.quote {
+            Some(quote) => one_line(&without_spoilers(&quote.text)),
+            None => self.snippet.clone(),
         }
     }
 }
@@ -818,6 +948,7 @@ pub struct ImageFile {
 struct Body {
     text: String,
     source_text: String,
+    quotable: Option<types::FormattedText>,
     preview: Option<Preview>,
     file: Option<MediaFile>,
     photo: Option<Preview>,
@@ -883,6 +1014,33 @@ fn expired(content: &MessageContent) -> bool {
     )
 }
 
+/// The text a reply can quote part of: a message's text or caption, but not
+/// a checklist's title, which isn't the message's own text.
+fn quotable(content: &MessageContent) -> Option<types::FormattedText> {
+    match content {
+        MessageContent::MessageChecklist(_) => None,
+        // To Telegram a text like any other: one emoji, maybe a custom one,
+        // which its sticker says once that's loaded.
+        MessageContent::MessageAnimatedEmoji(m) => {
+            let custom = match &m.animated_emoji.sticker.as_ref()?.full_type {
+                StickerFullType::CustomEmoji(c) => Some(types::TextEntity {
+                    offset: 0,
+                    length: i32::try_from(m.emoji.encode_utf16().count()).ok()?,
+                    r#type: TextEntityType::CustomEmoji(types::TextEntityTypeCustomEmoji {
+                        custom_emoji_id: c.custom_emoji_id,
+                    }),
+                }),
+                _ => None,
+            };
+            Some(types::FormattedText {
+                text: m.emoji.clone(),
+                entities: custom.into_iter().collect(),
+            })
+        }
+        _ => crate::chats::caption(content).cloned(),
+    }
+}
+
 /// The message as the bubble shows it; media shown only while it's open is
 /// named instead, if `cover`.
 fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
@@ -890,6 +1048,7 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
     let mut body = Body {
         text: content_text_as_sent(content, outgoing),
         source_text: String::new(),
+        quotable: quotable(content),
         preview: None,
         file: None,
         photo: None,
@@ -1027,16 +1186,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
         }
         C::MessageAudio(m) => {
             let a = &m.audio;
-            let name = if a.title.is_empty() {
-                &a.file_name
-            } else {
-                &a.title
+            let label = match crate::chats::song_name(a) {
+                name if name.is_empty() => lang::t("Audio").into(),
+                name => format!("{}: {}", lang::t("Audio"), text::clean(&name)),
             };
-            body.file = file(
-                a.audio.id,
-                format!("{}: {}", lang::t("Audio"), text::clean(name)),
-                a.audio.local.is_downloading_completed,
-            );
+            body.file = file(a.audio.id, label, a.audio.local.is_downloading_completed);
             body.editable = Editable::Caption { above: false };
         }
         C::MessageVoiceNote(m) => {
@@ -1154,17 +1308,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
             }
         }
     }
-    // A sender can attach a preview of another page than the links in the
-    // text, and Enter opens those links, not the preview's: a preview of
-    // paypal.com under a link to a look-alike would vouch for it. So it
-    // shows only when it's of one of the text's own links.
-    let bare = |host: &str| host.strip_prefix("www.").unwrap_or(host).to_string();
-    if let Some(card) = &body.card
-        && !body
-            .links
-            .iter()
-            .filter_map(|l| link_host(&l.url))
-            .any(|host| bare(&text::clean(&host)) == bare(&card.host))
+    // Enter opens the text's links, not the preview's, so a preview of
+    // another page would vouch for a look-alike.
+    if let C::MessageText(m) = content
+        && let Some(preview) = &m.link_preview
+        && !body.links.iter().any(|l| same_page(&l.url, &preview.url))
     {
         body.card = None;
     }
@@ -1318,6 +1466,38 @@ pub fn link_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
+/// Whether two web links open the same page, however each is written: `http`
+/// or `https`, with or without `www.`, a last `/`, a `#part` or `%` escapes.
+fn same_page(a: &str, b: &str) -> bool {
+    let page = |url: &str| {
+        let url = text::clean(url);
+        let host = link_host(&url)?;
+        let (_, rest) = url.split_once(':')?;
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let path = &rest[rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())..];
+        let path = path.split('#').next().unwrap_or_default();
+        let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+        Some((host, unescaped(path.trim_end_matches('/'))))
+    };
+    page(a).is_some_and(|a| Some(a) == page(b))
+}
+
+/// A link's path with its `%` escapes read, as bytes: they can spell anything.
+fn unescaped(path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escape = (*first == b'%')
+            .then(|| std::str::from_utf8(after.get(..2)?).ok())
+            .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escape.unwrap_or(*first));
+        rest = if escape.is_some() { &after[2..] } else { after };
+    }
+    out
+}
+
 /// `1:05`, or `1:02:05` past an hour.
 pub fn duration(seconds: i32) -> String {
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -1378,6 +1558,7 @@ impl From<Message> for Msg {
             date: message.date,
             text: service.as_ref().map_or(body.text, |s| s.label(sender)),
             source_text: body.source_text,
+            quotable: body.quotable,
             preview: body.preview,
             file: body.file,
             photo: body.photo,
@@ -1412,6 +1593,7 @@ impl From<Message> for Msg {
             image_file: body.image_file,
             service,
             mention: message.contains_unread_mention,
+            unread_reactions: !message.unread_reactions.is_empty(),
             unplayed: match &message.content {
                 MessageContent::MessageVoiceNote(m) => !m.is_listened,
                 MessageContent::MessageVideoNote(m) => !m.is_viewed,
@@ -1432,7 +1614,7 @@ pub enum Fetched {
 
 /// The top of the message view: `offset` lines into the block of `msg_id`.
 /// Stored by message rather than line so it survives older messages loading above.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollAnchor {
     pub msg_id: i64,
     pub offset: usize,
@@ -1456,6 +1638,39 @@ impl LineLayout {
     }
 }
 
+/// The message a pinned one, a reply or a match of `/` went to. It sits in
+/// the middle of the pane until the cursor or the wheel moves the view.
+pub struct Landed {
+    pub id: i64,
+    pub light: Light,
+    /// It has been on screen, so it doesn't light up again.
+    pub shown: bool,
+    /// Where in its text the match in plain sight was when it came on
+    /// screen, if any was: a spoiler shown later doesn't move the view to
+    /// its own. `None` until looked for, and once it's edited.
+    pub at: Option<Option<usize>>,
+}
+
+/// What lights up for a moment in the message gone to.
+pub enum Light {
+    /// Its bubble: a pinned message, one replied to, or one found with
+    /// nothing lit in it. With what was searched for in it, if anything.
+    Bubble(String),
+    /// Nothing: these words, which `/` found, stay lit anyway.
+    Match(String),
+}
+
+impl Landed {
+    pub fn new(id: i64, light: Light) -> Self {
+        Self {
+            id,
+            light,
+            shown: false,
+            at: None,
+        }
+    }
+}
+
 /// The loaded messages are one unbroken stretch of the history. It usually
 /// runs up to the newest message, but jumping to an old search match starts a
 /// new stretch around it, and scrolling down then loads the newer ones.
@@ -1468,8 +1683,11 @@ pub struct OpenChat {
     /// the post's copy there. Every comment is drawn on the left, and a
     /// reply to the root (the post the comments are about) quotes nothing.
     pub thread: Option<i64>,
-    /// The newest message a read receipt was sent for.
+    /// The newest message from someone else viewed ([`OpenChat::viewed`]).
     pub seen: i64,
+    /// The newest viewed of yours, or that wasn't loaded. Apart from `seen`:
+    /// one of theirs from before it may not have been, or may still come.
+    pub seen_yours: i64,
     pub messages: BTreeMap<i64, Msg>,
     /// Message under the cursor. `None` means "the newest one, and follow new arrivals".
     pub selected: Option<i64>,
@@ -1482,13 +1700,37 @@ pub struct OpenChat {
     /// with the cursor on it: the frame keeps the view there, where a key's
     /// move onto it shows it from its top. Cleared once the cursor moves.
     pub wheeled: Option<i64>,
+    /// Where a jump that centers went, until the view moves on.
+    pub landed: Option<Landed>,
     /// The `getChatHistory` request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
+    /// The number of the last request, which its answer comes back with.
+    pub asked: u32,
     /// There's nothing older than the oldest loaded message.
     pub all_loaded: bool,
     /// The loaded messages reach the newest one, so new arrivals join them.
     pub at_newest: bool,
+    /// The newest message known that wasn't taken, as they didn't reach the
+    /// newest, or was dropped again; 0 for none. They don't reach the newest
+    /// until it's loaded too.
+    pub missed: i64,
+    /// How far the loaded messages went when it was last looked for.
+    missed_past: Option<i64>,
+    /// Those from someone else that came since TDLib last counted the
+    /// chat's unread messages, but for any deleted: with the chat open, it
+    /// counts them only a moment later.
+    pub came: BTreeSet<i64>,
+    /// The page on its way was asked for as one on the other side of the
+    /// loaded messages was refused: refused too, neither is asked for again.
+    pub other_side: bool,
+    /// You asked for the newest (`G`, sending), and its page is still to
+    /// come: it's followed, whatever came unseen before it.
+    pub to_newest: bool,
+    /// Messages of yours still sending, or that failed, that don't join up
+    /// with the loaded ones yet: TDLib's pages of a forum's General topic
+    /// leave them out, so they're kept to be added once they do.
+    unsent: BTreeMap<i64, Msg>,
     pub search: Option<MessageSearch>,
     /// Set with `r`; the next message sent answers this one.
     pub reply: Option<Replied>,
@@ -1530,18 +1772,22 @@ pub struct OpenChat {
     pub unread_after: Option<i64>,
     /// The last message read when the chat or topic was opened with unread
     /// messages: "Unread messages" shows over the first after it, and `gu`
-    /// goes there, until it's left.
+    /// goes there, until it's left, or opens anew at what came unseen since.
     pub unread_line: Option<i64>,
-    /// What `gm` or `gM` asked TDLib for, while the answer is on its way.
+    /// What `gm`, `gM`, `ge` or `gE` asked TDLib for, while the answer is on
+    /// its way and the cursor hasn't been moved since.
     pub mentions_asked: Option<Mentions>,
+    /// It was pressed in the chat list or the topics: the message the cursor
+    /// is on as the chat comes up counts, rather than only those before it.
+    pub mentions_entering: bool,
     /// What the composer started with, the chat's draft, and the message it
     /// answers, or what was last kept as the draft since. Leaving keeps
     /// what's written only if it's something else, so a draft written on
     /// another device meanwhile isn't replaced by one nobody touched here.
-    pub draft: (String, Option<i64>),
-    /// The message the draft answers, while it's fetched to show over the
-    /// composer.
-    pub draft_reply: Option<i64>,
+    pub draft: (String, Option<tg::Reply>),
+    /// The message the draft answers, and its quote, while it's fetched to
+    /// show over the composer.
+    pub draft_reply: Option<tg::Reply>,
     /// What's being written under the messages, to send there.
     pub composer: ratatui_textarea::TextArea<'static>,
 }
@@ -1553,14 +1799,23 @@ impl OpenChat {
             topic: None,
             thread: None,
             seen: 0,
+            seen_yours: 0,
             messages: BTreeMap::new(),
             selected: None,
             scroll: None,
             wheeled: None,
+            landed: None,
             layout: None,
             loading: None,
+            asked: 0,
+            to_newest: false,
             all_loaded: false,
             at_newest: true,
+            missed: 0,
+            missed_past: None,
+            came: BTreeSet::new(),
+            other_side: false,
+            unsent: BTreeMap::new(),
             search: None,
             reply: None,
             editing: None,
@@ -1577,6 +1832,7 @@ impl OpenChat {
             unread_after: None,
             unread_line: None,
             mentions_asked: None,
+            mentions_entering: false,
             draft: (String::new(), None),
             draft_reply: None,
             composer: crate::app::new_composer(),
@@ -1597,12 +1853,15 @@ impl OpenChat {
 
     /// What's written here: the composer's text, or during an edit what it
     /// held before, and the message it answers. Only spaces is nothing.
-    pub fn written(&self) -> (String, Option<i64>) {
+    pub fn written(&self) -> (String, Option<tg::Reply>) {
         let (text, reply) = match &self.editing {
-            Some(editing) => (editing.draft.clone(), editing.reply.as_ref().map(|r| r.id)),
+            Some(editing) => (
+                editing.draft.clone(),
+                editing.reply.as_ref().map(Replied::reply),
+            ),
             None => (
                 self.composer.lines().join("\n"),
-                self.reply.as_ref().map(|r| r.id).or(self.draft_reply),
+                (self.reply.as_ref().map(Replied::reply)).or(self.draft_reply.clone()),
             ),
         };
         let text = if text.trim().is_empty() {
@@ -1616,9 +1875,9 @@ impl OpenChat {
     /// What the message being sent answers: only the reply shown over the
     /// composer. One the draft had, whose message is still being fetched,
     /// isn't shown, and won't come over the next message either.
-    pub fn take_reply(&mut self) -> Option<i64> {
+    pub fn take_reply(&mut self) -> Option<tg::Reply> {
         self.draft_reply = None;
-        self.reply.take().map(|r| r.id)
+        self.reply.take().map(|r| r.reply())
     }
 
     /// Ctrl-z after a paste of file paths: takes back the files it
@@ -1645,6 +1904,27 @@ impl OpenChat {
         } else {
             self.uploads.remove(&file.id);
         }
+    }
+
+    /// The page with the message [`Self::landed`] goes to is on its way.
+    fn landing(&self) -> bool {
+        (self.landed.as_ref()).is_some_and(|l| self.loading == Some(Page::Around(l.id)))
+    }
+
+    /// Whether the cursor is on the message landed on, now loaded. One the
+    /// cursor left, or that couldn't be loaded, is forgotten.
+    pub fn has_landed(&mut self) -> bool {
+        let Some(id) = self.landed.as_ref().map(|l| l.id) else {
+            return false;
+        };
+        if self.landing() {
+            return false;
+        }
+        let landed = self.selected == Some(id) && self.messages.contains_key(&id);
+        if !landed {
+            self.landed = None;
+        }
+        landed
     }
 
     /// How far the upload of a message's file is, while it's on its way.
@@ -1714,6 +1994,49 @@ impl OpenChat {
         self.selected.or_else(|| self.newest_id())
     }
 
+    /// The message a jump still loading takes the cursor to, else the one
+    /// it's on. A chat opening at its first unread message has none yet.
+    pub fn cursor_bound_for(&self) -> Option<i64> {
+        match self.loading {
+            Some(Page::Around(id)) if self.unread_after.is_none() => Some(id),
+            _ => self.cursor_id(),
+        }
+    }
+
+    /// Where `gm` and `ge` look back from, for those before it; 0 for the
+    /// newest of all.
+    pub fn mentions_before(&self) -> i64 {
+        match self.cursor_bubble() {
+            Some((_, newest)) if self.mentions_entering => newest + SERVER_ID_STEP,
+            Some((oldest, _)) => oldest,
+            None => 0,
+        }
+    }
+
+    /// Where `gM` and `gE` look on from, for those after it.
+    pub fn mentions_after(&self) -> Option<i64> {
+        self.cursor_bubble().map(|(_, newest)| newest)
+    }
+
+    /// The oldest and newest message of the bubble the cursor is on, or on
+    /// its way to: a mention or reaction can sit on any photo of an album.
+    fn cursor_bubble(&self) -> Option<(i64, i64)> {
+        let id = self.cursor_bound_for()?;
+        let bubble = self.bubble(id);
+        let edge = |photo: Option<&(i64, &Msg)>| photo.map_or(id, |(id, _)| *id);
+        Some((edge(bubble.first()), edge(bubble.last())))
+    }
+
+    /// The cursor is on the bubble message `id` is in, with no jump to
+    /// another on its way.
+    pub fn cursor_is_at(&self, id: i64) -> bool {
+        let jumping = matches!(self.loading, Some(Page::Around(_)));
+        !jumping
+            && self
+                .cursor_id()
+                .is_some_and(|c| c == id || self.bubble(c).iter().any(|(photo, _)| *photo == id))
+    }
+
     /// Why message `id` can't be edited, as far as can be told without
     /// asking TDLib, which also knows whose it is and Telegram's time limits.
     pub fn cant_edit(&self, id: i64) -> Option<&'static str> {
@@ -1731,7 +2054,7 @@ impl OpenChat {
     /// The messages drawn as one bubble with message `id`: its album of
     /// photos or videos, or just itself. Albums of files show each file as
     /// its own message.
-    fn bubble(&self, id: i64) -> Vec<(i64, &Msg)> {
+    pub fn bubble(&self, id: i64) -> Vec<(i64, &Msg)> {
         let Some(msg) = self.messages.get(&id) else {
             return Vec::new();
         };
@@ -1747,6 +2070,20 @@ impl OpenChat {
             }
         }
         vec![(id, msg)]
+    }
+
+    /// The messages of the cursor's bubble that seeing reads
+    /// ([`Msg::read_by_seeing`]): reactions and a caption's mention sit on
+    /// whichever photo of an album they're on.
+    pub fn read_by_seeing(&self) -> Vec<i64> {
+        let Some(id) = self.cursor_id() else {
+            return Vec::new();
+        };
+        self.bubble(id)
+            .into_iter()
+            .filter(|(_, m)| m.read_by_seeing())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// What `f` forwards: message `id`, or its whole album, as far as it
@@ -1978,8 +2315,10 @@ impl OpenChat {
         }
         let loaded = self.messages.len();
         if self.selected.is_none() {
-            while self.messages.len() > MAX_FOLLOWED {
-                self.messages.pop_first();
+            while self.messages.len() > MAX_FOLLOWED
+                && let Some((id, msg)) = self.messages.pop_first()
+            {
+                self.set_aside(id, msg);
                 self.all_loaded = false;
             }
         } else if self.messages.len() > MAX_LOADED {
@@ -1988,8 +2327,9 @@ impl OpenChat {
             // down.
             while self.messages.len() > MAX_LOADED
                 && self.messages.last_key_value().map(|(&id, _)| id) != self.selected
+                && let Some((id, msg)) = self.messages.pop_last()
             {
-                self.messages.pop_last();
+                self.set_aside(id, msg);
             }
             self.at_newest = false;
         }
@@ -2011,8 +2351,11 @@ impl OpenChat {
         match page {
             Page::Latest => {
                 // Keep anything that arrived after TDLib put the page together.
-                let page_newest = messages.iter().map(|(id, _)| *id).max();
-                self.messages.retain(|&id, _| Some(id) > page_newest);
+                let after = messages.iter().map(|(id, _)| *id + 1).max();
+                let newer = self.messages.split_off(&after.unwrap_or(0));
+                for (id, msg) in std::mem::replace(&mut self.messages, newer) {
+                    self.set_aside(id, msg);
+                }
                 self.at_newest = true;
                 self.all_loaded = messages.is_empty();
             }
@@ -2020,11 +2363,7 @@ impl OpenChat {
                 if messages.is_empty() {
                     return;
                 }
-                self.messages.clear();
-                self.scroll = None;
-                self.layout = None;
-                self.at_newest = false;
-                self.all_loaded = false;
+                self.unload();
                 self.messages.extend(messages);
                 // The target, or the closest message if it's gone.
                 self.selected = self
@@ -2054,25 +2393,106 @@ impl OpenChat {
     }
 
     /// Swaps a message sent under a temporary id for the server's version.
-    pub fn replace(&mut self, old_id: i64, message: Message) {
-        // Not loaded if an older part of the chat is shown; it loads with the rest.
-        if self.messages.remove(&old_id).is_none() {
-            return;
+    /// Returns false, changing nothing shown, if it isn't known here.
+    pub fn replace(&mut self, old_id: i64, message: &Message) -> bool {
+        // A reply to a message that was still sending goes to its real id,
+        // one put away while you edit too.
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id == old_id {
+                reply.id = message.id;
+            }
         }
-        if self.selected == Some(old_id) {
-            self.selected = Some(message.id);
+        let aside = self.unsent.remove(&old_id).is_some();
+        let loaded = self.messages.remove(&old_id).is_some();
+        if !loaded && !aside {
+            return false;
         }
-        // A reply to a message that was still sending goes to its real id.
-        if let Some(reply) = self.reply.as_mut().filter(|r| r.id == old_id) {
-            reply.id = message.id;
+        // One sent goes to the end. One that failed keeps its place, unless
+        // the id right after its own is taken: then it goes to the end too.
+        let failed = message.sending_state.is_some();
+        let beside = message.id == old_id + 1;
+        // On screen already, one that failed stays though nothing else is.
+        let fits = match loaded {
+            true => failed && beside || self.joins(message.id),
+            false => self.takes(message),
+        };
+        if fits {
+            // First, as what's trimmed around the cursor goes by it.
+            if self.selected == Some(old_id) {
+                self.selected = Some(message.id);
+            }
+            self.insert(message.clone());
+        } else {
+            self.miss(message.clone());
         }
-        self.insert(message);
+        self.keep_cursor_loaded();
         self.forget_replaced_view();
+        true
     }
 
-    pub fn set_content(&mut self, message_id: i64, content: &MessageContent) {
-        let Some(msg) = self.messages.get_mut(&message_id) else {
-            return;
+    /// Adds a message of yours that was sent, or failed, where it goes: with
+    /// the loaded ones only if it joins up with them. Past their end, those
+    /// between would never load, and be read unseen.
+    pub fn put(&mut self, message: Message) {
+        match self.takes(&message) {
+            true => self.insert(message),
+            false => self.miss(message),
+        }
+    }
+
+    /// Whether `message` of yours, sent or failed, goes with the loaded
+    /// ones. One that failed may be old, so with none loaded yet it waits
+    /// for a page.
+    fn takes(&self, message: &Message) -> bool {
+        let failed = message.sending_state.is_some();
+        let not_yet = self.messages.is_empty() && !self.all_loaded;
+        self.joins(message.id) && !(failed && not_yet)
+    }
+
+    /// Whether message `id` would leave no gap among the loaded ones.
+    fn joins(&self, id: i64) -> bool {
+        match (self.oldest_id(), self.newest_id()) {
+            (Some(oldest), Some(newest)) => {
+                (id >= oldest || self.all_loaded) && (id <= newest || self.at_newest)
+            }
+            _ => self.at_newest,
+        }
+    }
+
+    /// Message `message_id` now holds `content`, loaded or not: quotes of it
+    /// are as its text has them now. Returns whether a reply lost its quote.
+    fn requote(&mut self, message_id: i64, content: &MessageContent) -> bool {
+        let text = quotable(content);
+        let text = text.as_ref();
+        let untouched = self.written().1 == self.draft.1;
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        let mut unquoted = false;
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id == message_id {
+                unquoted |= reply.requote(text);
+            }
+        }
+        if let Some(reply) = self.draft_reply.as_mut().filter(|r| r.id == message_id)
+            && let Some(was) = reply.quote.take()
+        {
+            reply.quote = was.now(text);
+            unquoted |= reply.quote.is_none();
+        }
+        // An edit by its sender doesn't make the reply one to save on leaving.
+        if untouched {
+            self.draft.1 = self.written().1;
+        }
+        unquoted
+    }
+
+    /// Message `message_id` now holds `content`. Returns whether a reply to
+    /// it lost its quote, which Telegram's text no longer has there.
+    pub fn set_content(&mut self, message_id: i64, content: &MessageContent) -> bool {
+        let unquoted = self.requote(message_id, content);
+        let loaded = self.messages.get_mut(&message_id);
+        let Some(msg) = loaded.or_else(|| self.unsent.get_mut(&message_id)) else {
+            return unquoted;
         };
         let body = body(content, msg.outgoing);
         let once = msg.destruct.is_some_and(|d| d.after == 0);
@@ -2085,7 +2505,7 @@ impl OpenChat {
         {
             *hidden.other = body;
             hidden.gone = true;
-            return;
+            return unquoted;
         }
         msg.set_body(body);
         msg.service = Service::of(content);
@@ -2094,13 +2514,20 @@ impl OpenChat {
         }
         // New spoilers stay hidden until asked for again.
         msg.revealed = false;
+        if let Some(landed) = self.landed.as_mut().filter(|l| l.id == message_id) {
+            landed.at = None;
+        }
         if self.viewing == Some(message_id) {
             self.viewing = None;
             self.opening = None;
         }
-        if let Some(reply) = self.reply.as_mut().filter(|r| r.id == message_id) {
-            reply.snippet = msg.snippet();
+        let stashed = self.editing.as_mut().and_then(|e| e.reply.as_mut());
+        for reply in self.reply.iter_mut().chain(stashed) {
+            if reply.id == message_id {
+                reply.snippet = msg.snippet();
+            }
         }
+        unquoted
     }
 
     /// Enter on a photo shown only while open: opens it until the cursor
@@ -2155,6 +2582,21 @@ impl OpenChat {
         }
     }
 
+    /// A key or the wheel moved in the messages: no page loading later takes
+    /// the cursor away. With none loaded, or older ones on their way to the
+    /// first unread message, the chat still opens there, though: the newest,
+    /// reached before that, would be read with all those not shown yet.
+    pub fn moved_by_hand(&mut self) {
+        if !self.messages.is_empty() && !self.finding_unread() {
+            self.unread_after = None;
+        }
+    }
+
+    /// Older pages are on their way to the first unread message.
+    pub fn finding_unread(&self) -> bool {
+        self.loading.is_some() && self.unread_is_older()
+    }
+
     /// Opens at the first message after `read`, the last one read: nothing
     /// counts as followed, so nothing is read, until a page reaches the
     /// newest message and the cursor gets there.
@@ -2166,12 +2608,20 @@ impl OpenChat {
 
     /// The first page of history to load: around where you read to, for a
     /// chat that opens at its first unread message, else the newest. With
-    /// nothing read yet, the newest too, and older pages until the first.
+    /// nothing read yet, around the lowest id, for its first messages.
     pub fn first_page(&self) -> Page {
         match self.unread_after {
-            Some(read) if read > 0 => Page::Around(read),
-            _ => Page::Latest,
+            Some(read) => Page::Around(read.max(1)),
+            None => Page::Latest,
         }
+    }
+
+    /// On the way to the first unread message, with none or only your own
+    /// loaded after where you read to: it's in a newer page.
+    pub fn unread_is_newer(&self) -> bool {
+        self.unread_after.is_some_and(|read| {
+            !self.at_newest && self.reaches(read) && self.first_unread(read).is_none()
+        })
     }
 
     /// The chat's newest message is `newest` (0 if it isn't known): once
@@ -2183,10 +2633,84 @@ impl OpenChat {
         }
     }
 
+    /// Drops what's loaded for a page that's to replace it. Until one
+    /// reaches the newest message, what arrives isn't taken: with no page
+    /// to join up with, it would be left alone here, and read as if the
+    /// ones before it had been seen.
+    pub fn unload(&mut self) {
+        for (id, msg) in std::mem::take(&mut self.messages) {
+            self.set_aside(id, msg);
+        }
+        self.selected = None;
+        self.scroll = None;
+        self.layout = None;
+        self.at_newest = false;
+        self.all_loaded = false;
+    }
+
+    /// `message` came while the loaded ones don't reach the newest.
+    pub fn miss(&mut self, message: Message) {
+        self.set_aside(message.id, message.into());
+    }
+
+    /// Message `id` from someone else just came. Only the last few are kept
+    /// where TDLib never counts them, as in a group you only look at.
+    pub fn uncounted(&mut self, id: i64) {
+        self.came.insert(id);
+        if self.came.len() > MAX_LOADED {
+            self.came.pop_first();
+        }
+    }
+
+    fn set_aside(&mut self, id: i64, msg: Msg) {
+        match msg.state {
+            SendState::Sent if id > self.missed => {
+                (self.missed, self.missed_past) = (id, None);
+            }
+            SendState::Sent => {}
+            SendState::Pending | SendState::Failed { .. } => {
+                self.unsent.insert(id, msg);
+            }
+        }
+    }
+
+    /// Whether a page that seemed to reach the newest message was put
+    /// together before one that came meanwhile: newer ones are to be loaded
+    /// first, or that one would be read unseen. Not again once `page` was
+    /// asked for those and brought none: it was deleted since. With none,
+    /// yours still sending or failed join the loaded ones, but for any from
+    /// before the oldest of those.
+    pub fn missed_some(&mut self, page: Page) -> bool {
+        if !self.at_newest {
+            return false;
+        }
+        let newest = self.newest_id().unwrap_or(0);
+        let looked = page == Page::Latest || page == Page::Newer(newest);
+        let deleted = looked && self.missed_past == Some(newest);
+        let missed = self.missed > newest && !deleted;
+        self.missed_past = missed.then_some(newest);
+        self.at_newest = !missed;
+        if !missed {
+            self.missed = 0;
+            // One from before the oldest loaded would leave a gap after it.
+            let oldest = self.oldest_id().filter(|_| !self.all_loaded);
+            for (id, msg) in self.unsent.split_off(&oldest.unwrap_or(0)) {
+                self.messages.entry(id).or_insert(msg);
+            }
+        }
+        missed
+    }
+
     /// The loaded messages reach back to message `read`, or to the first
     /// message of the chat.
     fn reaches(&self, read: i64) -> bool {
         self.all_loaded || self.oldest_id().is_some_and(|o| o <= read)
+    }
+
+    /// On the way to the first unread message, with only messages from
+    /// after where you read to loaded: it may be in an older page.
+    pub fn unread_is_older(&self) -> bool {
+        self.unread_after.is_some_and(|read| !self.reaches(read))
     }
 
     /// The loaded messages are where the first unread one after message
@@ -2216,11 +2740,19 @@ impl OpenChat {
             return;
         };
         if self.messages.range(read + 1..).next().is_none() {
+            // Deleted since: the newest is followed, as with none unread.
+            if self.at_newest {
+                (self.selected, self.unread_after) = (None, None);
+            }
             return;
         }
         if !self.reaches(read) {
             // Maybe older still: as far as is loaded, for now.
             self.selected = self.oldest_id();
+            return;
+        }
+        if self.unread_is_newer() {
+            self.selected = self.newest_id();
             return;
         }
         // Only your own after it: the newest, then.
@@ -2235,6 +2767,29 @@ impl OpenChat {
         if let Some(msg) = self.messages.get_mut(&id) {
             msg.mention = false;
         }
+    }
+
+    /// TDLib's `updateMessageUnreadReactions`: whether message `id` has
+    /// reactions you haven't seen.
+    pub fn set_unread_reactions(&mut self, id: i64, unread: bool) {
+        if let Some(msg) = self.messages.get_mut(&id) {
+            msg.unread_reactions = unread;
+        }
+    }
+
+    /// Message `id` was viewed, which reads its mention and its reactions,
+    /// before TDLib says so. The mention of a voice or video message is
+    /// read only by playing it.
+    pub fn viewed(&mut self, id: i64) {
+        let mut seen = &mut self.seen_yours;
+        if let Some(msg) = self.messages.get_mut(&id) {
+            msg.mention &= msg.unplayed;
+            msg.unread_reactions = false;
+            if !msg.outgoing {
+                seen = &mut self.seen;
+            }
+        }
+        *seen = id.max(*seen);
     }
 
     /// Starts the self-destruct timers TDLib starts when messages are read:
@@ -2293,19 +2848,26 @@ impl OpenChat {
 
     pub fn remove(&mut self, message_ids: &[i64]) {
         for id in message_ids {
+            self.came.remove(id);
             if self.viewing == Some(*id) {
                 self.viewing = None;
                 self.opening = None;
             }
             self.pinned.retain(|p| p.id != *id);
             self.messages.remove(id);
-            if self.reply.as_ref().is_some_and(|r| r.id == *id) {
-                self.reply = None;
+            self.unsent.remove(id);
+            let stashed = self.editing.as_mut().map(|e| &mut e.reply);
+            for reply in std::iter::once(&mut self.reply).chain(stashed) {
+                reply.take_if(|r| r.id == *id);
             }
         }
-        // The cursor goes to the message after the one deleted, else the
-        // one before, not back to following the newest: that would read
-        // what's between, unseen, and start its timers in a secret chat.
+        self.keep_cursor_loaded();
+    }
+
+    /// The cursor goes to the message after one no longer loaded, else the
+    /// one before, not back to following the newest: that would read
+    /// what's between, unseen, and start its timers in a secret chat.
+    fn keep_cursor_loaded(&mut self) {
         if let Some(gone) = self.selected.filter(|id| !self.messages.contains_key(id)) {
             let next = self.messages.range(gone..).next();
             let near = next.or_else(|| self.messages.range(..gone).next_back());
@@ -2365,6 +2927,11 @@ impl OpenChat {
             .unwrap_or(max_top)
             .min(max_top);
         let top = before.saturating_add_signed(delta).min(max_top);
+        // Else the next frame puts the message landed on back in the
+        // middle. One still loading takes the view when it comes.
+        if !self.landing() {
+            self.landed = None;
+        }
         // The anchor keeps the view there while older messages load above.
         let anchor_at = spans.iter().rposition(|(_, start, _)| *start <= top)?;
         let (anchor_id, anchor_start, _) = spans[anchor_at];
@@ -2624,6 +3191,15 @@ pub(crate) mod tests {
         assert!(body.preview.is_none());
         assert_eq!(body.text, "[Video]");
         assert_eq!(body.file.map(|f| f.id), Some(10));
+    }
+
+    #[test]
+    fn what_tdlib_never_counts_does_not_pile_up() {
+        let mut open = OpenChat::new(1);
+        let last = MAX_LOADED as i64 + 1;
+        (1..=last).for_each(|id| open.uncounted(id));
+        assert_eq!(open.came.len(), MAX_LOADED);
+        assert!(open.came.contains(&last) && !open.came.contains(&1));
     }
 
     /// A file named `name` of type `mime`, 3.2 MB, with a 320 × 240
@@ -2907,7 +3483,10 @@ pub(crate) mod tests {
         );
     }
 
-    fn sticker(format: StickerFormat, thumbnail: Option<ThumbnailFormat>) -> MessageContent {
+    pub(crate) fn sticker(
+        format: StickerFormat,
+        thumbnail: Option<ThumbnailFormat>,
+    ) -> MessageContent {
         MessageContent::MessageSticker(types::MessageSticker {
             sticker: types::Sticker {
                 id: 1,
@@ -3224,6 +3803,186 @@ pub(crate) mod tests {
         assert!(open.messages[&1].edited);
     }
 
+    /// A message whose content is `content`, as it arrives.
+    fn msg_of(content: &MessageContent) -> Msg {
+        let (_, mut msg) = page([1]).remove(0);
+        msg.set_body(body(content));
+        msg
+    }
+
+    /// The quote of `part` of the text `v` shows of `msg`.
+    fn quote_of(msg: &Msg, part: &str) -> Option<tg::Quote> {
+        let start = msg.source_text.find(part).expect("shown");
+        msg.quote(start..start + part.len()).unwrap_or_default()
+    }
+
+    /// Why `msg`'s whole text can't be quoted.
+    fn unquotable(msg: &Msg) -> String {
+        msg.quote(0..msg.source_text.len()).expect_err("refused")
+    }
+
+    #[test]
+    fn a_part_too_long_for_a_quote_or_no_text_of_telegrams_says_so() {
+        let long = msg_of(&text_message(&"é".repeat(1025), Vec::new()));
+        assert!(unquotable(&long).contains("1024"), "{}", unquotable(&long));
+        assert!(long.quote(0.."é".len() * 1024).unwrap().is_some());
+        let title = tg::plain("Trip packing".into());
+        let checklist = MessageContent::MessageChecklist(types::MessageChecklist {
+            list: types::Checklist {
+                title: title.clone(),
+                ..Default::default()
+            },
+        });
+        // The question comes first, with no label before it.
+        let poll = MessageContent::MessagePoll(types::MessagePoll {
+            poll: types::Poll {
+                id: 1,
+                question: title,
+                options: Vec::new(),
+                total_voter_count: 0,
+                recent_voter_ids: Vec::new(),
+                is_anonymous: true,
+                r#type: tdlib_rs::enums::PollType::Regular(types::PollTypeRegular::default()),
+                open_period: 0,
+                close_date: 0,
+                is_closed: false,
+            },
+        });
+        for content in [checklist, poll] {
+            let msg = msg_of(&content);
+            assert!(msg.source_text.contains("Trip packing"), "v shows it");
+            assert!(unquotable(&msg).contains("no quotes of that"));
+        }
+    }
+
+    #[test]
+    fn a_lone_emoji_is_quoted_with_the_custom_emoji_it_is() {
+        let MessageContent::MessageSticker(m) =
+            sticker(StickerFormat::Tgs, Some(ThumbnailFormat::Webp))
+        else {
+            unreachable!();
+        };
+        let mut custom = m.sticker.clone();
+        custom.full_type = StickerFullType::CustomEmoji(types::StickerFullTypeCustomEmoji {
+            custom_emoji_id: 42,
+            needs_repainting: false,
+        });
+        let quoted = |sticker| {
+            let msg = msg_of(&MessageContent::MessageAnimatedEmoji(
+                types::MessageAnimatedEmoji {
+                    animated_emoji: types::AnimatedEmoji {
+                        sticker: Some(sticker),
+                        sticker_width: 512,
+                        sticker_height: 512,
+                        fitzpatrick_type: 0,
+                        sound: None,
+                    },
+                    emoji: "👍".into(),
+                },
+            ));
+            let quote = quote_of(&msg, "👍").expect("quoted");
+            assert_eq!((quote.text.text.as_str(), quote.position), ("👍", 0));
+            quote.text.entities
+        };
+        assert_eq!(quoted(m.sticker), []);
+        let emoji = TextEntityType::CustomEmoji(types::TextEntityTypeCustomEmoji {
+            custom_emoji_id: 42,
+        });
+        assert_eq!(quoted(custom), [entity(0, 2, emoji)]);
+    }
+
+    #[test]
+    fn a_reply_changed_here_is_still_to_save_after_its_message_is_edited() {
+        let mut open = OpenChat::new(1);
+        let was = msg_of(&text_message("meet at the old station", Vec::new()));
+        open.reply = Some(Replied::quoting(9, &was, quote_of(&was, "old")));
+        open.draft = open.written();
+        // `r` on the same message, to answer it whole.
+        open.reply = Some(Replied::new(9, &was));
+        open.set_content(9, &text_message("meet there", Vec::new()));
+        assert_ne!(open.written(), open.draft, "saved on leaving");
+    }
+
+    #[test]
+    fn an_edit_reaches_the_quote_of_a_message_no_longer_loaded() {
+        use TextEntityType as T;
+        let mut open = OpenChat::new(1);
+        let quoting = |open: &mut OpenChat| {
+            let was = msg_of(&text_message("meet at the old station", Vec::new()));
+            let quote = quote_of(&was, "old");
+            assert!(quote.is_some());
+            open.reply = Some(Replied::quoting(9, &was, quote));
+            // As it was when the chat opened, and the composer not touched.
+            open.draft = open.written();
+        };
+        quoting(&mut open);
+        assert!(!open.messages.contains_key(&9));
+        // Only its formatting changed: quoted as it is now, which Telegram asks.
+        let bold = text_message("meet at the old station", vec![entity(12, 3, T::Bold)]);
+        assert!(!open.set_content(9, &bold));
+        let quote = open.reply.as_ref().unwrap().quote.as_ref().expect("kept");
+        assert_eq!(quote.text.entities, [entity(0, 3, T::Bold)]);
+        assert_eq!(open.written(), open.draft, "nothing to save");
+        // Another message's edit is no matter.
+        assert!(!open.set_content(8, &text_message("gone", Vec::new())));
+        assert!(open.reply.as_ref().unwrap().quote.is_some());
+
+        assert!(open.set_content(9, &text_message("meet there", Vec::new())));
+        assert_eq!(open.reply.as_ref().unwrap().quote, None);
+        assert_eq!(open.written(), open.draft, "nothing to save");
+    }
+
+    #[test]
+    fn a_quote_is_the_text_telegram_has_at_its_utf16_position() {
+        use TextEntityType as T;
+        // A zero-width space the popup doesn't show, then letters of
+        // several bytes and an emoji of two UTF-16 units before the quote.
+        let text = "Chào\u{200B} bạn 👋, gặp ở ga cũ nhé";
+        let entities = vec![
+            entity(18, 4, T::Bold),
+            entity(20, 5, T::Url),
+            entity(26, 3, T::Italic),
+        ];
+        let msg = msg_of(&text_message(text, entities));
+        assert_eq!(msg.source_text, "Chào bạn 👋, gặp ở ga cũ nhé");
+
+        let quote = quote_of(&msg, " ga cũ ").expect("quoted");
+        assert_eq!(quote.text.text, "ga cũ", "without the spaces at its ends");
+        // C h à o ZWSP space b ạ n space 👋(2) , space g ặ p space ở space
+        assert_eq!(quote.position, 20);
+        let kept: Vec<_> = (quote.text.entities.iter())
+            .map(|e| (e.offset, e.length, e.r#type.clone()))
+            .collect();
+        assert_eq!(kept, [(0, 2, T::Bold)], "only formatting a quote keeps");
+    }
+
+    #[test]
+    fn a_captions_quote_counts_from_the_caption_not_its_label() {
+        let content = MessageContent::MessageDocument(types::MessageDocument {
+            document: types::Document {
+                file_name: "a.pdf".into(),
+                mime_type: "application/pdf".into(),
+                minithumbnail: None,
+                thumbnail: None,
+                document: types::File::default(),
+            },
+            caption: tg::plain("bản đồ ga cũ".into()),
+        });
+        let msg = msg_of(&content);
+        assert_eq!(msg.text, "[File: a.pdf] bản đồ ga cũ");
+        let quote = quote_of(&msg, "ga cũ").expect("quoted");
+        assert_eq!((quote.text.text.as_str(), quote.position), ("ga cũ", 7));
+    }
+
+    #[test]
+    fn a_part_shown_otherwise_than_telegram_has_it_is_no_quote() {
+        // The popup shows "gacũ"; Telegram's text has a character between.
+        let msg = msg_of(&text_message("ga\u{2060}cũ nhé", Vec::new()));
+        assert_eq!(quote_of(&msg, "gacũ"), None);
+        assert!(quote_of(&msg, "cũ").is_some(), "after it is fine");
+        assert_eq!(quote_of(&msg, " "), None, "nothing but spaces");
+    }
+
     #[test]
     fn caption_links_line_up_after_a_label() {
         let caption = types::FormattedText {
@@ -3245,6 +4004,47 @@ pub(crate) mod tests {
         assert_eq!(body.source_text, "see x.dev", "copies only the caption");
         let range = body.link_ranges[0].clone();
         assert_eq!(&body.text[range], "x.dev");
+    }
+
+    #[test]
+    fn a_song_is_named_as_telegrams_apps_name_it() {
+        let song = |performer: &str, title: &str, file_name: &str, caption: &str| {
+            MessageContent::MessageAudio(types::MessageAudio {
+                audio: types::Audio {
+                    duration: 200,
+                    title: title.into(),
+                    performer: performer.into(),
+                    file_name: file_name.into(),
+                    mime_type: "audio/mpeg".into(),
+                    album_cover_minithumbnail: None,
+                    album_cover_thumbnail: None,
+                    external_album_covers: Vec::new(),
+                    audio: types::File::default(),
+                },
+                caption: types::FormattedText {
+                    text: caption.into(),
+                    entities: Vec::new(),
+                },
+            })
+        };
+        for (content, text) in [
+            (
+                song("Nina", "Feeling [Live] Good", "a.mp3", ""),
+                "Nina – Feeling [Live] Good",
+            ),
+            (song("", "Feeling Good", "a.mp3", ""), "Feeling Good"),
+            (song("Nina", "", "a.mp3", ""), "Nina"),
+            (song("", "", "a.mp3", ""), "a.mp3"),
+        ] {
+            let body = body(&content);
+            assert_eq!(body.text, format!("[Audio: {text}]"));
+            assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
+        }
+        assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");
+        assert_eq!(
+            body(&song("Nina", "Sun", "", "hi")).text,
+            "[Audio: Nina – Sun] hi"
+        );
     }
 
     pub fn text_message(text: &str, entities: Vec<types::TextEntity>) -> MessageContent {
@@ -3492,6 +4292,33 @@ pub(crate) mod tests {
                 .card
                 .is_none()
         );
+        for (link, preview) in [
+            (
+                "https://github.com/evil/tool",
+                "https://github.com/microsoft/vscode",
+            ),
+            (
+                "https://video.example/watch?v=1",
+                "https://video.example/watch?v=2",
+            ),
+            ("https://github.com/evil/tool", "https://github.com/"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_none(),
+                "{preview} would vouch for {link}"
+            );
+        }
+        for (link, preview) in [
+            ("https://example.com", "http://www.example.com/"),
+            ("https://example.com/a/#part", "https://example.com/a"),
+            ("https://example.com/caf%c3%a9", "https://example.com/café"),
+            ("https://EXAMPLE.com/A?b=1", "https://example.com/A?b=1"),
+        ] {
+            assert!(
+                with_preview(link, preview).card.is_some(),
+                "{preview} is {link}'s own page"
+            );
+        }
     }
 
     /// A page of plain messages with these ids.
@@ -3504,6 +4331,7 @@ pub(crate) mod tests {
                     date: 0,
                     text: format!("message {id}"),
                     source_text: format!("message {id}"),
+                    quotable: Some(tg::plain(format!("message {id}"))),
                     preview: None,
                     file: None,
                     photo: None,
@@ -3536,6 +4364,7 @@ pub(crate) mod tests {
                     video_sticker: None,
                     service: None,
                     mention: false,
+                    unread_reactions: false,
                     unplayed: false,
                     voice_or_video_note: false,
                     image_file: None,
@@ -4075,7 +4904,7 @@ pub(crate) mod tests {
         let mut open = OpenChat::new(1);
         assert_eq!(open.first_page(), Page::Latest);
         open.unread_after = Some(0);
-        assert_eq!(open.first_page(), Page::Latest, "nothing read yet");
+        assert_eq!(open.first_page(), Page::Around(1), "nothing read yet");
         open.unread_after = Some(5);
         assert_eq!(open.first_page(), Page::Around(5));
 

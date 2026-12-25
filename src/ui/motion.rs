@@ -24,7 +24,7 @@ use crate::theme::{self, Colors};
 const LIGHT_COUNT: usize = 4;
 /// The share of a light's stretch its tail covers at first.
 const TAIL: f32 = 0.6;
-/// How far a new message's bubble starts towards the accent color.
+/// How far a glowing bubble starts towards the accent color.
 const GLOW_TINT: f32 = 0.35;
 
 /// Draws the lights over the border of `area`, `elapsed` into their run.
@@ -85,10 +85,10 @@ pub fn fade_in(buf: &mut Buffer, under: &Buffer, elapsed: Duration) {
     }
 }
 
-/// A new message's bubble, its rows on screen in `area`, `elapsed` into
-/// glowing: its background starts tinted with the accent and goes back to
-/// the bubble's own. Cells where `picture` says one is drawn are left as
-/// they are.
+/// The bubble of a new message, or of one gone to, its rows on screen in
+/// `area`, `elapsed` into glowing: its background starts tinted with the
+/// accent and goes back to the bubble's own. Cells where `picture` says one
+/// is drawn are left as they are.
 pub fn glow(
     buf: &mut Buffer,
     area: Rect,
@@ -97,19 +97,24 @@ pub fn glow(
     colors: &Colors,
 ) {
     let time = elapsed.as_secs_f32() / motion::GLOW.as_secs_f32();
-    // A theme whose bubbles are the background has no bubble to glow.
-    if time >= 1.0 || colors.other_bubble == colors.bg {
+    if time >= 1.0 {
         return;
     }
     // Bright for a moment, then fading smoothly away.
     let strength = 1.0 - time * time * (3.0 - 2.0 * time);
-    let tint = theme::mix(colors.other_bubble, colors.accent, GLOW_TINT * strength);
+    // A theme whose bubbles are the background has no bubble to glow.
+    let bubbles = [colors.other_bubble, colors.own_bubble].map(|bubble| {
+        let tint = theme::mix(bubble, colors.accent, GLOW_TINT * strength);
+        (bubble, if bubble == colors.bg { bubble } else { tint })
+    });
     let area = area.intersection(buf.area);
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let cell = &mut buf[(x, y)];
-            if cell.bg == colors.other_bubble && !picture(x, y) {
-                cell.bg = tint;
+            if let Some((_, tint)) = bubbles.iter().find(|(bubble, _)| cell.bg == *bubble)
+                && !picture(x, y)
+            {
+                cell.bg = *tint;
             }
         }
     }
@@ -372,5 +377,16 @@ mod tests {
         let mut buf = drawn.clone();
         glow(&mut buf, area, picture, motion::GLOW, &colors);
         assert_eq!(buf, drawn, "back to its color");
+
+        // Yours are the background here: it stays, whatever glows on it.
+        let flat = Colors {
+            own_bubble: colors.bg,
+            ..colors
+        };
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, ratatui::style::Style::new().bg(colors.bg));
+        let drawn = buf.clone();
+        glow(&mut buf, area, picture, Duration::ZERO, &flat);
+        assert_eq!(buf, drawn);
     }
 }

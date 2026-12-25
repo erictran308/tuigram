@@ -38,6 +38,8 @@ plateau — caches fill with content, then stop growing; no leak signal.
 
 ## How to reproduce
 
+Only the user runs this, never an agent: it opens chats in the real session, which sends read receipts to real people.
+
 Run tuigram in tmux (`-x 220 -y 50`), drive it with `send-keys`:
 `Enter` (open top chat), 40× `k`, `h`, `j`, `Enter`, 40× `k`, `h`,
 then 5 × (`j`, `Enter`, 20× `k`, `h`). Read `VmRSS`/`VmHWM` from

@@ -27,6 +27,7 @@ mod poll;
 mod proxy;
 mod reactions;
 mod record;
+mod rights;
 mod schedule;
 mod search;
 mod secret;

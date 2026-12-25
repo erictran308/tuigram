@@ -13,18 +13,54 @@ use tdlib_rs::enums::{
     NotificationSettingsScope, UserStatus,
 };
 use tdlib_rs::types::{
-    self, AccentColor, ChatFolderInfo, ChatNotificationSettings, ChatPermissions, ChatPhotoInfo,
-    ChatPosition, DraftMessage, FormattedText, Message,
+    self, AccentColor, Audio, ChatFolderInfo, ChatNotificationSettings, ChatPermissions,
+    ChatPhotoInfo, ChatPosition, DraftMessage, FormattedText, Message,
 };
 
 use crate::draft::Draft;
 use crate::images::Thumbnail;
 use crate::lang;
 use crate::messages::{Sender, decode_minithumbnail, one_line, without_spoilers};
+use crate::rights::{self, Own, What};
 use crate::search;
 use crate::secret::Secret;
 use crate::service::Service;
 use crate::text;
+
+/// Muted for good: TDLib takes anything past a year as forever.
+pub const MUTE_FOREVER: i32 = i32::MAX;
+
+/// What `m` offers, as Telegram's apps do: seconds, and their words.
+pub const MUTE_FOR: [(i32, &str); 4] = [
+    (3600, lang::key("For 1 hour")),
+    (8 * 3600, lang::key("For 8 hours")),
+    (2 * 24 * 3600, lang::key("For 2 days")),
+    (MUTE_FOREVER, lang::key("Forever")),
+];
+
+/// `m` on a chat that isn't muted: how long to mute it for.
+pub struct MuteMenu {
+    /// The chat it mutes, whatever the list's cursor is on by then.
+    pub chat_id: i64,
+    /// Index into [`MUTE_FOR`].
+    pub selected: usize,
+}
+
+impl MuteMenu {
+    /// On "Forever", what one tap on mute does in Telegram's apps, so `m`
+    /// and Enter out of habit mute as `m` alone used to.
+    pub fn new(chat_id: i64) -> Self {
+        Self {
+            chat_id,
+            selected: MUTE_FOR.len() - 1,
+        }
+    }
+
+    /// The chat to mute, and for how many seconds.
+    pub fn choice(&self) -> (i64, i32) {
+        (self.chat_id, MUTE_FOR[self.selected].0)
+    }
+}
 
 pub struct Chat {
     pub title: String,
@@ -36,6 +72,9 @@ pub struct Chat {
     /// Unread messages that mention you or answer yours, which `gm` goes
     /// through.
     pub mentions: i32,
+    /// Messages of yours with reactions you haven't seen, which `ge` goes
+    /// through.
+    pub reactions: i32,
     /// Your messages up to this id have been read: by the other person, or
     /// by anyone in a group.
     pub read_outbox: i64,
@@ -65,15 +104,14 @@ pub struct Chat {
     /// The person or group the chat is with, for its [`Badge`].
     pub peer: Option<Peer>,
     /// How the chat notifies, which `m` changes the mute of.
-    notifications: ChatNotificationSettings,
+    pub notifications: ChatNotificationSettings,
     /// TDLib's id for the secret chat this is; see [`Chats::secret`].
     pub secret_id: Option<i32>,
     /// Seconds messages last: once seen in a secret chat, once sent in
     /// others; 0 for as long as anyone keeps them.
     auto_delete: i32,
-    /// In a group, its members may send stickers, GIFs and dice (TDLib's
-    /// `can_send_other_messages`).
-    members_send_other: bool,
+    /// What a group lets its members do.
+    members_may: ChatPermissions,
     /// Who you send as there, if TDLib picked: you, a channel of yours, or
     /// the group itself.
     send_as: Option<Sender>,
@@ -294,10 +332,12 @@ pub struct Chats {
     /// Channels you only read, by supergroup id: not their owner, nor an
     /// admin who may post.
     read_only: HashSet<i64>,
-    /// Groups where your status, not what members may do, decides whether
-    /// you send stickers, GIFs and dice: yes as the owner or an admin, no
-    /// when restricted from them.
-    own_rights: HashMap<Peer, bool>,
+    /// Groups where your status changes what you may send: anything as the
+    /// owner or an admin, less than other members when restricted.
+    own_rights: HashMap<Peer, Own>,
+    /// Whether you boosted a supergroup enough that what it lets its
+    /// members do doesn't hold you back, once TDLib said.
+    boosted: HashMap<i64, bool>,
     /// Groups you're an anonymous admin of: what you send there goes out as
     /// the group.
     anonymous: HashSet<Peer>,
@@ -371,6 +411,7 @@ impl Chats {
             is_private,
             unread: chat.unread_count,
             mentions: chat.unread_mention_count,
+            reactions: chat.unread_reaction_count,
             read_outbox: chat.last_read_outbox_message_id,
             read_inbox: chat.last_read_inbox_message_id,
             preview: chat.last_message.as_ref().map(preview).unwrap_or_default(),
@@ -385,7 +426,7 @@ impl Chats {
             notifications: chat.notification_settings,
             secret_id,
             auto_delete: chat.message_auto_delete_time,
-            members_send_other: chat.permissions.can_send_other_messages,
+            members_may: chat.permissions,
             send_as: chat.message_sender_id.as_ref().map(Sender::from),
         };
         let entry = self.by_id.entry(chat.id).insert_entry(entry).into_mut();
@@ -502,6 +543,14 @@ impl Chats {
     pub fn set_mentions(&mut self, chat_id: i64, count: i32) {
         if let Some(chat) = self.by_id.get_mut(&chat_id) {
             chat.mentions = count;
+        }
+    }
+
+    /// How many messages of yours have reactions you haven't seen, from
+    /// `updateChatUnreadReactionCount` and `updateMessageUnreadReactions`.
+    pub fn set_reactions(&mut self, chat_id: i64, count: i32) {
+        if let Some(chat) = self.by_id.get_mut(&chat_id) {
+            chat.reactions = count;
         }
     }
 
@@ -836,14 +885,14 @@ impl Chats {
         mute_for > 0
     }
 
-    /// The chat's notification settings with it muted for good, or not at
-    /// all, everything else as it was.
-    pub fn with_mute(&self, chat_id: i64, mute: bool) -> Option<ChatNotificationSettings> {
+    /// The chat's notification settings with it muted for `mute_for`
+    /// seconds (0 unmutes it, [`MUTE_FOREVER`] mutes it for good),
+    /// everything else as it was.
+    pub fn with_mute(&self, chat_id: i64, mute_for: i32) -> Option<ChatNotificationSettings> {
         let chat = self.by_id.get(&chat_id)?;
         Some(ChatNotificationSettings {
             use_default_mute_for: false,
-            // TDLib takes anything past a year as forever.
-            mute_for: if mute { i32::MAX } else { 0 },
+            mute_for,
             ..chat.notifications.clone()
         })
     }
@@ -924,8 +973,20 @@ impl Chats {
     /// What a group lets its members do, from `updateChatPermissions`.
     pub fn set_permissions(&mut self, chat_id: i64, permissions: &ChatPermissions) {
         if let Some(chat) = self.by_id.get_mut(&chat_id) {
-            chat.members_send_other = permissions.can_send_other_messages;
+            chat.members_may = permissions.clone();
         }
+    }
+
+    /// Your boosts of a supergroup and how many lift its members' limits, 0
+    /// for never, from its full info.
+    pub fn set_boosts(&mut self, supergroup_id: i64, mine: i32, needed: i32) {
+        self.boosted
+            .insert(supergroup_id, needed > 0 && mine >= needed);
+    }
+
+    /// Whether [`Chats::set_boosts`] was told of the supergroup.
+    pub fn boosts_known(&self, supergroup_id: i64) -> bool {
+        self.boosted.contains_key(&supergroup_id)
     }
 
     /// Who what you send in chat `chat_id` goes out as: TDLib's pick, from
@@ -954,10 +1015,17 @@ impl Chats {
     /// Your status in a group, from `updateSupergroup` or `updateBasicGroup`.
     pub fn set_status(&mut self, group: Peer, status: &ChatMemberStatus) {
         let rights = match status {
-            ChatMemberStatus::Creator(_) | ChatMemberStatus::Administrator(_) => Some(true),
-            ChatMemberStatus::Restricted(r) if !r.permissions.can_send_other_messages => {
-                Some(false)
+            ChatMemberStatus::Creator(_) | ChatMemberStatus::Administrator(_) => {
+                Some(Own::Anything)
             }
+            ChatMemberStatus::Restricted(r) => Some(Own::Only {
+                permissions: r.permissions.clone(),
+                until: r.restricted_until_date,
+            }),
+            ChatMemberStatus::Banned(b) => Some(Own::Only {
+                permissions: ChatPermissions::default(),
+                until: b.banned_until_date,
+            }),
             _ => None,
         };
         match rights {
@@ -975,19 +1043,36 @@ impl Chats {
         };
     }
 
-    /// Whether you may send stickers, GIFs and dice in the chat: anywhere
-    /// but a group that keeps them from its members, unless you're its
-    /// owner or an admin, or one that keeps them from you.
-    pub fn sends_other(&self, chat_id: i64) -> bool {
-        let Some(chat) = self.by_id.get(&chat_id) else {
-            return true;
-        };
-        match chat.peer {
-            Some(group @ (Peer::BasicGroup(_) | Peer::Supergroup(_))) => {
-                (self.own_rights.get(&group).copied()).unwrap_or(chat.members_send_other)
-            }
-            _ => true,
+    /// Why you can send none of `kinds` in the chat, or `None` if you can:
+    /// a channel you only read, or a group whose admins keep them from its
+    /// members or from you.
+    pub fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+        // Until your boosts are known, Telegram decides, as TDLib lets it.
+        self.barred(chat_id, kinds, false)
+    }
+
+    /// Whether a sticker or a die is sure to be taken in the chat. Until
+    /// your boosts of a group are known, what its members may send decides.
+    pub fn takes_extras(&self, chat_id: i64) -> bool {
+        self.barred(chat_id, &[What::Extra], true).is_none()
+    }
+
+    /// `unknown`: whether its members' limits hold you back in a supergroup
+    /// whose boosts aren't known.
+    fn barred(&self, chat_id: i64, kinds: &[What], unknown: bool) -> Option<String> {
+        if self.read_only(chat_id) {
+            return Some(lang::t("Only the channel's admins post in it").into());
         }
+        let chat = self.by_id.get(&chat_id).filter(|c| !c.is_channel)?;
+        let group =
+            (chat.peer).filter(|peer| matches!(peer, Peer::BasicGroup(_) | Peer::Supergroup(_)))?;
+        let held_back = match group {
+            Peer::Supergroup(id) => self.boosted.get(&id).map_or(unknown, |boosted| !boosted),
+            _ => true,
+        };
+        let members = held_back.then_some(&chat.members_may);
+        let now = chrono::Utc::now().timestamp();
+        rights::barred(members, self.own_rights.get(&group), kinds, now)
     }
 
     /// Telegram makes links to messages only in supergroups and channels.
@@ -1177,6 +1262,7 @@ impl Chat {
             is_private: false,
             unread: 0,
             mentions: 0,
+            reactions: 0,
             read_outbox: 0,
             read_inbox: 0,
             preview: String::new(),
@@ -1191,7 +1277,19 @@ impl Chat {
             notifications: ChatNotificationSettings::default(),
             secret_id: None,
             auto_delete: 0,
-            members_send_other: true,
+            members_may: ChatPermissions {
+                can_send_basic_messages: true,
+                can_send_audios: true,
+                can_send_documents: true,
+                can_send_photos: true,
+                can_send_videos: true,
+                can_send_video_notes: true,
+                can_send_voice_notes: true,
+                can_send_polls: true,
+                can_send_other_messages: true,
+                can_add_link_previews: true,
+                ..Default::default()
+            },
             send_as: None,
         }
     }
@@ -1310,7 +1408,10 @@ fn labeled_text(
             &format!("{}: {}", lang::t("File"), m.document.file_name),
             &words,
         ),
-        MessageContent::MessageAudio(_) => labeled(lang::t("Audio"), &words),
+        MessageContent::MessageAudio(m) => match song_name(&m.audio) {
+            name if name.is_empty() => labeled(lang::t("Audio"), &words),
+            name => labeled(&format!("{}: {name}", lang::t("Audio")), &words),
+        },
         MessageContent::MessageVoiceNote(_) => labeled(lang::t("Voice message"), &words),
         MessageContent::MessageVideoNote(_) => {
             format!("[{}]", lang::t("Video message"))
@@ -1374,6 +1475,16 @@ fn labeled_text(
         // Newer than TDLib: Telegram's own apps may show it.
         MessageContent::MessageUnsupported => format!("[{}]", lang::t("Unsupported message")),
         _ => format!("[{}]", lang::t("Message")),
+    }
+}
+
+/// A song's name as Telegram's apps show it, "Performer – Title", or
+/// whichever of the two it has, else its file's name. Empty with none.
+pub fn song_name(audio: &Audio) -> String {
+    match (audio.performer.as_str(), audio.title.as_str()) {
+        ("", "") => audio.file_name.clone(),
+        ("", name) | (name, "") => name.into(),
+        (performer, title) => format!("{performer} – {title}"),
     }
 }
 
@@ -1771,9 +1882,11 @@ mod tests {
         list.set_default_mute(&NotificationSettingsScope::GroupChats, i32::MAX);
         assert!(list.muted(2), "groups are muted by default now");
 
-        let unmute = list.with_mute(1, false).unwrap();
+        let unmute = list.with_mute(1, 0).unwrap();
         assert!(!unmute.use_default_mute_for && unmute.mute_for == 0);
-        assert_eq!(list.with_mute(2, true).unwrap().mute_for, i32::MAX);
+        let for_good = list.with_mute(2, MUTE_FOREVER).unwrap();
+        assert!(!for_good.use_default_mute_for && for_good.mute_for == i32::MAX);
+        assert_eq!(list.with_mute(2, 28800).unwrap().mute_for, 28800);
     }
 
     #[test]

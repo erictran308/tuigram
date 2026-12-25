@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::attach::{self, Attachment, Dropped};
 use crate::buttons::{self, ButtonMenu, Press};
-use crate::chats::{Badge, Chat, Chats, List, Peer, Presence};
+use crate::chats::{Badge, Chat, Chats, List, MUTE_FOR, MuteMenu, Peer, Presence};
 use crate::chime::{Sounds, Stamp};
 use crate::clipboard::{Clipboard, ClipboardEvent, Copied, Decoded, Paste, Pasted};
 use crate::complete::{self, Commands, Completion, Kind, Suggestion};
@@ -34,8 +34,8 @@ use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
 use crate::messages::{
-    Editable, Editing, Link, MediaFile, OpenChat, Replied, SendState, Sender, https_url, link_host,
-    one_line, web_url,
+    Editable, Editing, Landed, Light, Link, MediaFile, Msg, OpenChat, Replied, ScrollAnchor,
+    SendState, Sender, https_url, link_host, one_line, web_url,
 };
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
@@ -45,6 +45,7 @@ use crate::poll::{PollDraft, PollFlags, PollStep, Vote, VoteMenu};
 use crate::proxy;
 use crate::reactions::{self, ReactMenu, ReactionKind};
 use crate::record::{Recorder, Take};
+use crate::rights::What;
 use crate::schedule;
 use crate::search::{self, MediaMenu, MessageSearch, Who};
 use crate::secret::{KeyView, Secret, SecretState, TimerMenu};
@@ -55,7 +56,8 @@ use crate::stickers::{self, Source, StickerPanel};
 use crate::term::Terminal;
 use crate::text;
 use crate::tg::{
-    Deletable, EditText, Found, Invite, Mentions, Missed, Page, Tagged, Tg, TgEvent, Topic, Unsent,
+    Deletable, EditText, Found, Invite, Mentions, Missed, Page, Reply, Tagged, Tg, TgEvent, Topic,
+    Unsent,
 };
 use crate::theme::{Colors, Corners, Themes};
 use crate::tmux;
@@ -79,6 +81,9 @@ const MEDIA_ROWS_MAX: usize = 500;
 const MIN_LOADED: usize = 30;
 /// Start loading the next page when the cursor gets this close to the end.
 const LOAD_AHEAD: usize = 10;
+/// Messages wanted on both sides of the one landed on, or a row each for
+/// half of a taller pane, so there's enough to put it in the middle.
+const LANDING_ROOM: usize = 20;
 /// Rows moved by Ctrl-d / Ctrl-u.
 const HALF_PAGE: isize = 10;
 /// Lines a wheel tick scrolls the message history by.
@@ -156,7 +161,9 @@ enum Layer {
     Pin,
     Media,
     Pinned,
+    Scheduled,
     Timer,
+    Mute,
     Info,
     Seen,
     WhoReacted,
@@ -169,6 +176,48 @@ enum Layer {
     Stickers,
     Insert,
     Normal,
+}
+
+impl Layer {
+    /// A key that isn't the one it looks like, where taking it for that one
+    /// would act: a letter with Ctrl or Alt, or Alt-Enter, which is also what
+    /// Esc and Enter that arrive together read as. Only the composer has an
+    /// Alt-Enter of its own.
+    fn ignores(self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char(_) => with_ctrl_or_alt(key) && self.takes_letters_alone(),
+            KeyCode::Enter => {
+                key.modifiers.contains(KeyModifiers::ALT)
+                    && !matches!(self, Layer::Login | Layer::Insert | Layer::Normal)
+            }
+            _ => false,
+        }
+    }
+
+    /// Popups where a letter alone acts, on Telegram or outside tuigram, and
+    /// none goes with Ctrl or Alt: one pressed with either
+    /// ([`with_ctrl_or_alt`]) must do nothing.
+    fn takes_letters_alone(self) -> bool {
+        matches!(
+            self,
+            Layer::Confirm
+                | Layer::Delete
+                | Layer::Vote
+                | Layer::Pin
+                | Layer::Pinned
+                | Layer::Timer
+                | Layer::Mute
+                | Layer::Menu
+        )
+    }
+}
+
+/// Ctrl-l (redraw) or Ctrl-y (scroll) pressed out of habit, or Esc and a
+/// letter that arrived together, which terminals without the kitty keyboard
+/// protocol can't tell from Alt with that letter: not the letter alone.
+fn with_ctrl_or_alt(key: KeyEvent) -> bool {
+    key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 pub enum LoginStep {
@@ -429,9 +478,49 @@ pub enum Confirmed {
         bot: i64,
         url: String,
     },
+    /// Delete this scheduled message of chat `chat_id`, unsent.
+    CancelScheduled {
+        chat_id: i64,
+        row: schedule::Scheduled,
+    },
+    /// Send this scheduled message of chat `chat_id` now.
+    SendScheduled {
+        chat_id: i64,
+        row: schedule::Scheduled,
+        /// The lines shown about what else goes out
+        /// ([`schedule::ScheduledMenu::goes_along`]).
+        along: Vec<&'static str>,
+    },
 }
 
 impl Confirmed {
+    /// The scheduled message it's about, as it was named, and its chat.
+    fn scheduled(&mut self) -> Option<(i64, &mut schedule::Scheduled)> {
+        match self {
+            Confirmed::CancelScheduled { chat_id, row }
+            | Confirmed::SendScheduled { chat_id, row, .. } => Some((*chat_id, row)),
+            _ => None,
+        }
+    }
+
+    /// If it's about a scheduled message, `menu` lists that as it was named,
+    /// and no more would go out with it than was said.
+    fn still_scheduled(&self, menu: Option<&schedule::ScheduledMenu>) -> bool {
+        let lists = |chat_id, row| menu.is_some_and(|m| m.still_lists(chat_id, row));
+        match self {
+            Confirmed::CancelScheduled { chat_id, row } => lists(*chat_id, row),
+            Confirmed::SendScheduled {
+                chat_id,
+                row,
+                along,
+            } => {
+                lists(*chat_id, row)
+                    && menu.is_some_and(|m| m.goes_along(row).iter().all(|l| along.contains(l)))
+            }
+            _ => true,
+        }
+    }
+
     /// How many of its [`Confirm`]'s lines, from the first, hold words from
     /// elsewhere, such as a name or a link, so long ones are cut. The rest
     /// are tuigram's own warnings, which never are.
@@ -450,7 +539,9 @@ impl Confirmed {
             | Confirmed::UseProxy(_)
             | Confirmed::NoProxy
             | Confirmed::Voice { .. }
-            | Confirmed::OpenWebApp { .. } => 1,
+            | Confirmed::OpenWebApp { .. }
+            | Confirmed::CancelScheduled { .. }
+            | Confirmed::SendScheduled { .. } => 1,
         }
     }
 
@@ -474,6 +565,8 @@ impl Confirmed {
             Confirmed::UseProxy(_) => lang::t("use it"),
             Confirmed::NoProxy => lang::t("connect directly"),
             Confirmed::Voice { .. } => lang::t("send"),
+            Confirmed::CancelScheduled { .. } => lang::t("delete it"),
+            Confirmed::SendScheduled { .. } => lang::t("send it now"),
         }
     }
 }
@@ -502,6 +595,17 @@ fn posts_in_channel(status: &ChatMemberStatus) -> bool {
         ChatMemberStatus::Creator(_) => true,
         ChatMemberStatus::Administrator(admin) => admin.rights.can_post_messages,
         _ => false,
+    }
+}
+
+/// Your place in a group or channel has you in it. A restriction outlasts
+/// leaving. Banned counts as in, since asking to join could only fail.
+fn is_in(status: &ChatMemberStatus) -> bool {
+    match status {
+        ChatMemberStatus::Left => false,
+        ChatMemberStatus::Restricted(r) => r.is_member,
+        ChatMemberStatus::Creator(c) => c.is_member,
+        _ => true,
     }
 }
 
@@ -538,6 +642,13 @@ fn file_target(chat_id: i64, id: i64, msg: &crate::messages::Msg, file: MediaFil
     } else {
         Target::File(file)
     }
+}
+
+/// Text pasted into a search, on its one line. Many terminals send a line
+/// break as `\r`, which [`text::clean`] would drop.
+fn pasted_line(pasted: &str) -> String {
+    let lines = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    text::clean(&lines).replace(['\n', '\t'], " ")
 }
 
 /// Whether a file opens in a viewer or player, never as a program; see
@@ -760,6 +871,9 @@ pub struct Jump {
     pub chat_id: i64,
     pub topic: Option<i32>,
     pub message_id: Option<i64>,
+    /// The chat was still opening ([`App::opening`]): `None` is its first
+    /// unread message then, not the newest, which would read them all.
+    pub opening: bool,
 }
 
 /// Where Ctrl-o goes back to and Ctrl-i forward to again, as vim's jump
@@ -916,12 +1030,13 @@ pub enum Command {
     Poll,
     Proxy,
     Schedule,
+    Scheduled,
     Secret,
     Timer,
 }
 
 impl Command {
-    pub const ALL: [Command; 9] = [
+    pub const ALL: [Command; 10] = [
         Command::Info,
         Command::Key,
         Command::Leave,
@@ -929,6 +1044,7 @@ impl Command {
         Command::Poll,
         Command::Proxy,
         Command::Schedule,
+        Command::Scheduled,
         Command::Secret,
         Command::Timer,
     ];
@@ -942,6 +1058,7 @@ impl Command {
             Command::Poll => "poll",
             Command::Proxy => "proxy",
             Command::Schedule => "schedule",
+            Command::Scheduled => "scheduled",
             Command::Secret => "secret",
             Command::Timer => "timer",
         }
@@ -960,6 +1077,9 @@ impl Command {
                 lang::t("Connect through a proxy where Telegram is blocked, or directly")
             }
             Command::Schedule => lang::t("Send what's written later, at a time you set"),
+            Command::Scheduled => {
+                lang::t("Messages waiting to be sent: cancel one, or send it now")
+            }
             Command::Secret => lang::t("Start a secret chat with this person (asks first)"),
             Command::Timer => lang::t("Set how long messages in a secret chat last once seen"),
         }
@@ -1004,6 +1124,13 @@ impl Pane {
         }
     }
 }
+
+/// Where a chat's cursor and view are, or are on their way to: the message
+/// under it, the one the wheel left it part way down, the top, and the page
+/// loading.
+type MessageView = (Option<i64>, Option<i64>, Option<ScrollAnchor>, Option<Page>);
+/// What `gm`, `ge` and the like wait for, in which chat, or topic.
+type MentionAwaited = ((i64, Option<i32>), Mentions);
 
 /// Where keys go. `Input` and `CommentInput` are Insert mode; the others
 /// are Normal mode.
@@ -1099,6 +1226,14 @@ pub struct App {
     pub pin_menu: Option<PinMenu>,
     /// `gp`: the chat's pinned messages, to go to.
     pub pinned_menu: Option<PinnedMenu>,
+    /// `:scheduled`: the messages waiting to be sent in the open chat, or in
+    /// all of a forum.
+    pub scheduled_menu: Option<schedule::ScheduledMenu>,
+    /// The number of the latest `:scheduled` list asked for, across popups.
+    scheduled_asked: u32,
+    /// Scheduled messages being sent now, by chat: until TDLib answers, their
+    /// rows, and those of what may go with them, take no keys.
+    sending_scheduled: Vec<(i64, schedule::Scheduled)>,
     /// The media browser a `/` search with `has:` opens.
     pub media_menu: Option<MediaMenu>,
     /// Columns in the media browser's grid of previews; `-` and `=`
@@ -1107,6 +1242,8 @@ pub struct App {
     pub media_columns: usize,
     /// `:timer`: how long messages in a secret chat last.
     pub timer_menu: Option<TimerMenu>,
+    /// `m` on a chat that isn't muted: how long to mute it for.
+    pub mute_menu: Option<MuteMenu>,
     /// `:key`: a secret chat's key, to compare.
     pub key_view: Option<KeyView>,
     /// Enter on a photo: it, as big as the window allows.
@@ -1137,7 +1274,8 @@ pub struct App {
     /// Pages of who reacted asked for, counted so an answer to an earlier
     /// one, or for another tab, is dropped.
     who_reacted_asked: u32,
-    /// `v`: a message's text, to select part of it and copy that.
+    /// `v`: a message's text, to select part of it and copy that, or reply
+    /// quoting it.
     pub text_select: Option<TextSelect>,
     /// `f` to forward a message, or `s` to find a chat to open.
     pub picker: Option<ChatPicker>,
@@ -1146,6 +1284,9 @@ pub struct App {
     /// The last page `S` asked for, counted across searches and popups,
     /// so an answer to an older one is dropped.
     global_asked: u32,
+    /// The last page of history asked for, counted across chats and visits:
+    /// an answer to an older request holds what was there then.
+    history_asked: u32,
     /// A chat being looked up to open. Opening another chat meanwhile
     /// drops the answer.
     pub finding: Option<Finding>,
@@ -1341,9 +1482,13 @@ impl App {
             notice: None,
             pin_menu: None,
             pinned_menu: None,
+            scheduled_menu: None,
+            scheduled_asked: 0,
+            sending_scheduled: Vec::new(),
             media_menu: None,
             media_columns: search::GRID_DEFAULT_COLUMNS,
             timer_menu: None,
+            mute_menu: None,
             key_view: None,
             photo_view: None,
             video_view: None,
@@ -1358,6 +1503,7 @@ impl App {
             picker: None,
             global_search: None,
             global_asked: 0,
+            history_asked: 0,
             finding: None,
             opening_web_app: None,
             web_app: None,
@@ -1500,13 +1646,7 @@ impl App {
             {
                 self.toast = None;
             }
-            self.chats.refresh();
-            if self
-                .selected
-                .is_none_or(|id| !self.chats.ids().contains(&id))
-            {
-                self.selected = self.chats.ids().first().copied();
-            }
+            self.follow_the_list();
             self.cover_unseen();
             // Sixel and iTerm2 pictures stay on screen until every cell of
             // them is drawn over, which tmux may skip for blank ones: the
@@ -1649,8 +1789,7 @@ impl App {
                 .recording
                 .as_ref()
                 .map(|_| Instant::now() + Duration::from_millis(500));
-            let open = self.open.as_ref().map(|o| o.chat_id);
-            let moving = self.motion.next_frame(Instant::now(), open);
+            let moving = self.next_frame(Instant::now());
             let sliding = self
                 .toast
                 .as_ref()
@@ -1802,8 +1941,15 @@ impl App {
             }
         }
         match event {
-            Event::Key(key) => self.on_key(key),
-            Event::Mouse(mouse) => self.on_mouse(mouse),
+            Event::Key(_) | Event::Mouse(_) => {
+                let before = self.mention_awaited();
+                match event {
+                    Event::Key(key) => self.on_key(key),
+                    Event::Mouse(mouse) => self.on_mouse(mouse),
+                    _ => {}
+                }
+                self.drop_mention_if_moved(before);
+            }
             Event::FocusGained => {
                 self.terminal_focused = true;
                 self.focus_reported = true;
@@ -1830,8 +1976,8 @@ impl App {
                 }
             }
             Event::Paste(text) if self.picker.is_some() => {
-                // A pasted link or name goes into the search, on one line.
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                self.status = None;
+                let text = pasted_line(&text);
                 if let Some(picker) = self.picker.as_mut() {
                     picker.edit_query(|q| q.push_str(text.trim()), Instant::now());
                 }
@@ -1843,13 +1989,14 @@ impl App {
                 }
             }
             Event::Paste(text) if self.prompt.is_some() => {
+                self.status = None;
                 if let Some(prompt) = self.prompt.as_mut() {
                     prompt.input.insert_str(text.replace(['\r', '\n'], " "));
                 }
                 self.on_prompt_edit();
             }
             Event::Paste(text) if self.searching_settings() => {
-                let text = text::clean(&text).replace(['\n', '\t'], " ");
+                let text = pasted_line(&text);
                 if let Some(menu) = self.settings_menu.as_mut() {
                     menu.search_for(&text);
                 }
@@ -1860,7 +2007,10 @@ impl App {
             Event::Paste(_) if self.over_comments() => {
                 self.status = Some(lang::t("Close what's open to paste").into());
             }
-            Event::Paste(text) if self.in_pane() => self.on_paste(text),
+            Event::Paste(text) if self.in_pane() => {
+                self.status = None;
+                self.on_paste(text);
+            }
             _ => {}
         }
     }
@@ -1915,8 +2065,13 @@ impl App {
                 chat_id,
                 topic,
                 page,
+                asked,
                 messages,
-            } => self.on_history((chat_id, topic), page, messages),
+            } => {
+                if self.showing(chat_id).is_some_and(|o| o.asked == asked) {
+                    self.on_history((chat_id, topic), page, messages);
+                }
+            }
             TgEvent::Found {
                 chat_id,
                 topic,
@@ -2030,6 +2185,15 @@ impl App {
                 request,
                 messages,
             } => self.on_pinned((chat_id, topic), request, messages),
+            TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages,
+            } => self.on_scheduled(chat_id, request, messages),
+            TgEvent::ScheduledSent {
+                chat_id,
+                message_id,
+            } => self.on_scheduled_sent(chat_id, message_id),
             TgEvent::Pinnable {
                 chat_id,
                 message_id,
@@ -2217,6 +2381,16 @@ impl App {
                     }
                 }
             }
+            TgEvent::Boosts {
+                supergroup_id,
+                mine,
+                needed,
+            } => {
+                // An update that overtook this answer is newer.
+                if !self.chats.boosts_known(supergroup_id) {
+                    self.chats.set_boosts(supergroup_id, mine, needed);
+                }
+            }
             TgEvent::Commands { chat_id, commands } => {
                 for open in self.shown_of(chat_id) {
                     open.commands = Commands::Known(commands.clone());
@@ -2357,7 +2531,11 @@ impl App {
                 topic,
                 ask,
                 ids,
-            } => self.on_mentions((chat_id, topic), ask, ids),
+                cut,
+            } => match cut {
+                true => self.on_mentions_cut((chat_id, topic), ask),
+                false => self.on_mentions((chat_id, topic), ask, ids),
+            },
             TgEvent::ChatInfo { chat_id, about } => {
                 if let Some(info) = self
                     .chat_info
@@ -2400,30 +2578,100 @@ impl App {
         if !self.pane(pane).is_some_and(wants) {
             return;
         }
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
         let Some(open) = pane_of(&mut self.open, &mut self.comments, pane) else {
             return;
         };
         open.loading = None;
+        let other_side = std::mem::take(&mut open.other_side);
         let Some(messages) = messages else {
+            self.load_first_page_after(pane, page);
+            // The other side may have been waiting for this one.
+            let short = |o: &OpenChat| o.messages.len() < MIN_LOADED;
+            // At the newest, those not loaded on the way there would be read.
+            if let Some(open) = self.pane_mut(pane)
+                && open.unread_is_older()
+            {
+                if open.selected.is_none() {
+                    open.go_to_unread();
+                } else if (other_side || matches!(page, Page::Older(_)))
+                    && open.oldest_id().is_some_and(|o| open.selected > Some(o))
+                {
+                    // You moved off where it waited, and it goes no further:
+                    // after a newer page refused, the older ones still load.
+                    open.unread_after = None;
+                }
+            }
+            match page {
+                _ if other_side => return,
+                Page::Older(_) => {
+                    let newer = |o: &OpenChat| o.unread_is_newer() || short(o);
+                    if self.pane(pane).is_some_and(newer) {
+                        self.load_newer_messages(pane);
+                    }
+                    self.load_round_landed(pane, false, true);
+                }
+                Page::Newer(_) => {
+                    let older = |o: &OpenChat| o.unread_is_older() || short(o);
+                    if self.pane(pane).is_some_and(older) {
+                        self.load_older_messages(pane);
+                    }
+                    self.load_round_landed(pane, true, false);
+                }
+                _ => return,
+            }
+            if let Some(open) = self.pane_mut(pane) {
+                open.other_side = open.loading.is_some();
+            }
             return;
         };
-        // A topic or the comments hold only their own: `gd` to another's
-        // message would land near it instead, so the view stays.
+        // It may leave out some that came unread while nothing was loaded,
+        // as after a jump that failed: nobody saw them.
+        if let Some(read) = read
+            && page == Page::Latest
+            && !open.to_newest
+            && open.messages.is_empty()
+            && open.unread_after.is_none()
+            && messages
+                .iter()
+                .map(|m| m.id)
+                .min()
+                .is_some_and(|id| id > read)
+        {
+            open.open_at_unread(read);
+            let page = open.first_page();
+            self.load(pane, page);
+            return;
+        }
         if let Page::Around(target) = page
-            && place.1.is_some()
             && open.unread_after.is_none()
             && !messages.iter().any(|m| m.id == target)
         {
-            self.status = Some(match pane {
-                Pane::Chat => lang::t("That message isn't in this topic").into(),
-                Pane::Comments => lang::t("That message isn't among these comments").into(),
-            });
-            return;
+            // Where you read to.
+            let opening = read.filter(|read| target == *read.max(&1));
+            if let Some(read) = opening.filter(|_| open.messages.is_empty()) {
+                // The page the chat opens with anyway.
+                open.open_at_unread(read);
+            } else if place.1.is_some() || messages.is_empty() {
+                // Others' messages aren't in a topic or the comments, so the
+                // view stays. Id 1 is no message: nobody jumped there.
+                if place.1.is_some() && target != 1 {
+                    self.status = Some(match pane {
+                        Pane::Chat => lang::t("That message isn't in this topic").into(),
+                        Pane::Comments => lang::t("That message isn't among these comments").into(),
+                    });
+                }
+                self.load_first_page_after(pane, page);
+                return;
+            }
         }
         open.add_page(
             page,
             messages.into_iter().map(|m| (m.id, m.into())).collect(),
         );
+        // `G` got its page, if not an empty one, asked for again: one asked
+        // for later, once these are deleted, is to leave nothing out.
+        open.to_newest &= open.messages.is_empty();
         // TDLib names no thread's newest comment: a newest page takes it.
         let newest = match place.1 {
             Some(Topic::Forum(topic)) => self
@@ -2435,9 +2683,109 @@ impl App {
             None => self.chats.last_message(open.chat_id),
         };
         open.reached(newest);
+        let missed = open.missed_some(page);
         open.go_to_unread();
-        if open.messages.len() < MIN_LOADED {
+        let unread_is_newer = open.unread_is_newer();
+        // Following the newest, nothing else asks for the rest up to it. Not
+        // after an older page that made up for a refused newer one.
+        let following = open.selected.is_none()
+            && match page {
+                Page::Newer(_) => true,
+                Page::Older(_) => !other_side,
+                _ => false,
+            };
+        if missed && open.messages.is_empty() {
+            // Nobody saw what came meanwhile, and the next page may leave
+            // some of it out.
+            if let Some(read) = read.filter(|_| !open.to_newest) {
+                open.open_at_unread(read);
+            }
+            let page = open.first_page();
+            self.load(pane, page);
+        } else if open.messages.is_empty() && matches!(page, Page::Around(_)) {
+            // Nothing is where the chat was to open: all of it may be gone.
+            self.load(pane, Page::Latest);
+        } else if missed || following || unread_is_newer {
+            self.load_newer_messages(pane);
+        }
+        if self
+            .pane(pane)
+            .is_some_and(|o| o.messages.len() < MIN_LOADED || o.unread_is_older())
+        {
             self.load_older_messages(pane);
+            // With none older left, as in a chat never read.
+            self.load_newer_messages(pane);
+        }
+        self.load_round_landed(pane, true, true);
+    }
+
+    /// `failed`, the page asked for, didn't come, or without the message
+    /// jumped to. With messages loaded the view stays on them, unless it's
+    /// a topic described since ([`App::topic_known`]). In a chat or topic
+    /// just opened there are none, so it opens as if there had been no
+    /// jump: at its first unread message ([`App::read_with_unread_after`]),
+    /// so none is read unseen.
+    fn load_first_page_after(&mut self, pane: Pane, failed: Page) {
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if !matches!(failed, Page::Around(_)) {
+            return;
+        }
+        if !open.messages.is_empty() {
+            // A topic described while the jump was on its way opens now.
+            if pane == Pane::Chat {
+                self.topic_known();
+            }
+            let Some(open) = self.pane_mut(pane).filter(|o| o.loading.is_none()) else {
+                return;
+            };
+            // A page loading later isn't `gu`'s, and moves no cursor.
+            open.unread_after = None;
+            // The jump may have taken the place of a page of more.
+            if open.selected.is_none() {
+                self.load_newer_messages(pane);
+            }
+            self.load_more_if_few(pane);
+            return;
+        }
+        if let Some(read) = read {
+            open.open_at_unread(read);
+        }
+        // Refused already: asking again would go on without end.
+        let page = open.first_page();
+        if page != failed {
+            self.load(pane, page);
+        }
+    }
+
+    /// `message` came while `pane` doesn't show the newest messages: it
+    /// loads with the rest.
+    fn miss(&mut self, pane: Pane, message: tdlib_rs::types::Message) {
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        open.miss(message);
+        // Whichever side was refused, there's something new to ask for.
+        open.other_side = false;
+        self.load_missed(pane);
+    }
+
+    /// Asks for the messages up to the newest where nothing else would: the
+    /// cursor follows the newest, or the first page was refused.
+    fn load_missed(&mut self, pane: Pane) {
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if open.at_newest || open.loading.is_some() {
+            return;
+        }
+        if open.messages.is_empty() {
+            let page = open.first_page();
+            self.load(pane, page);
+        } else if open.selected.is_none() || open.unread_is_newer() {
+            self.load_newer_messages(pane);
         }
     }
 
@@ -2588,6 +2936,9 @@ impl App {
             Update::ChatReadInbox(u) => {
                 let before = self.chats.read_inbox(u.chat_id);
                 self.chats.set_unread(u.chat_id, u.unread_count);
+                for open in self.shown_of(u.chat_id) {
+                    open.came.clear();
+                }
                 self.chats
                     .set_read_inbox(u.chat_id, u.last_read_inbox_message_id);
                 if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == u.chat_id) {
@@ -2596,20 +2947,35 @@ impl App {
                 }
             }
             Update::ChatUnreadMentionCount(u) => {
-                self.chats.set_mentions(u.chat_id, u.unread_mention_count);
-                self.recount_forum_of(u.chat_id);
+                self.set_mentions(u.chat_id, u.unread_mention_count);
                 // Read all at once, elsewhere: TDLib may not say so of each.
-                if u.unread_mention_count == 0
-                    && let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id)
-                {
-                    open.messages.values_mut().for_each(|m| m.mention = false);
+                if u.unread_mention_count == 0 {
+                    for open in self.shown_of(u.chat_id) {
+                        open.messages.values_mut().for_each(|m| m.mention = false);
+                    }
                 }
             }
             Update::MessageMentionRead(u) => {
-                self.chats.set_mentions(u.chat_id, u.unread_mention_count);
-                self.recount_forum_of(u.chat_id);
+                self.set_mentions(u.chat_id, u.unread_mention_count);
                 for open in self.shown_of(u.chat_id) {
                     open.set_mention_read(u.message_id);
+                }
+            }
+            Update::ChatUnreadReactionCount(u) => {
+                self.set_reactions(u.chat_id, u.unread_reaction_count);
+                // Read all at once, elsewhere: TDLib may not say so of each.
+                if u.unread_reaction_count == 0 {
+                    for open in self.shown_of(u.chat_id) {
+                        let all = open.messages.values_mut();
+                        all.for_each(|m| m.unread_reactions = false);
+                    }
+                }
+            }
+            Update::MessageUnreadReactions(u) => {
+                self.set_reactions(u.chat_id, u.unread_reaction_count);
+                let unread = !u.unread_reactions.is_empty();
+                for open in self.shown_of(u.chat_id) {
+                    open.set_unread_reactions(u.message_id, unread);
                 }
             }
             Update::ChatReadOutbox(u) => {
@@ -2681,8 +3047,7 @@ impl App {
                 self.chats.set_badge(Peer::Supergroup(group.id), badge);
                 self.chats
                     .set_username(Peer::Supergroup(group.id), group.usernames.as_ref());
-                let member = !matches!(group.status, ChatMemberStatus::Left);
-                self.chats.set_member(group.id, member);
+                self.chats.set_member(group.id, is_in(&group.status));
                 let read_only = group.is_channel && !posts_in_channel(&group.status);
                 self.chats.set_read_only(group.id, read_only);
                 self.chats.set_forum(group.id, group.is_forum);
@@ -2694,22 +3059,31 @@ impl App {
                 self.chats
                     .set_status(Peer::BasicGroup(group.id), &group.status);
             }
+            Update::SupergroupFullInfo(u) => {
+                let info = &u.supergroup_full_info;
+                self.chats.set_boosts(
+                    u.supergroup_id,
+                    info.my_boost_count,
+                    info.unrestrict_boost_count,
+                );
+            }
             Update::ChatPermissions(u) => self.chats.set_permissions(u.chat_id, &u.permissions),
             Update::ChatMessageSender(u) => {
                 let sender = u.message_sender_id.as_ref().map(Sender::from);
                 self.chats.set_send_as(u.chat_id, sender);
             }
             // A scheduled message arrives again, as a new one, once it's sent.
-            Update::NewMessage(u) if u.message.scheduling_state.is_some() => {}
+            Update::NewMessage(u) if u.message.scheduling_state.is_some() => {
+                self.scheduled_changed(u.message.chat_id)
+            }
             Update::NewMessage(u)
                 if self.comments.as_ref().is_some_and(|c| {
                     c.takes(u.message.chat_id, crate::comments::thread_of(&u.message))
                 }) =>
             {
-                if let Some(comments) = self.comments.as_mut()
-                    && comments.open.at_newest
-                {
-                    comments.open.insert(u.message);
+                match self.comments.as_mut() {
+                    Some(comments) if comments.open.at_newest => comments.open.insert(u.message),
+                    _ => self.miss(Pane::Comments, u.message),
                 }
             }
             Update::NewMessage(u) => {
@@ -2732,23 +3106,31 @@ impl App {
                 // Nobody sees a message come in while they're away or a
                 // popup is over the chat.
                 let seen = self.present() && !self.popup_open();
+                let Some(open) = self.open.as_mut().filter(|o| {
+                    o.chat_id == u.message.chat_id && (o.topic.is_none() || o.topic == topic)
+                }) else {
+                    return;
+                };
+                if !u.message.is_outgoing {
+                    open.uncounted(u.message.id);
+                }
                 // While older messages are shown, new ones load with the rest.
-                if let Some(open) = self.open.as_mut().filter(|o| {
-                    o.chat_id == u.message.chat_id
-                        && o.at_newest
-                        && (o.topic.is_none() || o.topic == topic)
-                }) {
+                if !open.at_newest {
+                    self.miss(Pane::Chat, u.message);
+                } else {
                     let (id, theirs) = (u.message.id, !u.message.is_outgoing);
                     open.insert(u.message);
                     // Someone else's glows as it comes in, if it's in sight:
                     // seen, and the view following the newest messages.
                     let in_sight = seen && open.selected.is_none();
-                    // A theme whose bubbles are the background has none to
-                    // glow, so nothing wakes the run loop for it.
-                    let bubbles = self.colors.other_bubble != self.colors.bg;
-                    let glows = theirs && in_sight && bubbles && self.settings.animations;
-                    if glows && open.messages.contains_key(&id) {
-                        self.motion.arrived(open.chat_id, id, Instant::now());
+                    let draws_photos = self.images.draws_photos();
+                    if theirs
+                        && in_sight
+                        && self.settings.animations
+                        && (open.messages.get(&id))
+                            .is_some_and(|m| m.glows(&self.colors, draws_photos))
+                    {
+                        self.motion.glow(open.chat_id, id, Instant::now());
                     }
                 }
             }
@@ -2778,24 +3160,38 @@ impl App {
                     }
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                for open in self.shown_of(u.message.chat_id) {
-                    open.replace(u.old_message_id, u.message.clone());
+                match u.message.scheduling_state {
+                    Some(_) => self.scheduled_changed(u.message.chat_id),
+                    // An ordinary message, or a scheduled one whose time had
+                    // come: `d` on its row would delete it for everyone.
+                    None => {
+                        let ids = [u.old_message_id, u.message.id];
+                        self.scheduled_touched(u.message.chat_id, &ids);
+                    }
                 }
+                self.replace_shown(u.old_message_id, u.message);
             }
             Update::MessageSendFailed(u) => {
-                self.status = Some(format!(
-                    "{}{}",
-                    lang::t("Message not sent: "),
-                    u.error.message
-                ));
+                // Not an album, whose quote TDLib keeps, nor a scheduled one,
+                // which is in no history to press Enter on.
+                let enter_drops_quote = quote_refused(&u.message)
+                    && u.message.media_album_id == 0
+                    && u.message.scheduling_state.is_none();
+                let why = &u.error.message;
+                self.status = Some(match enter_drops_quote {
+                    true => lang::f(
+                        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it",
+                        &[("why", why)],
+                    ),
+                    false => format!("{}{why}", lang::t("Message not sent: ")),
+                });
                 // A scheduled message is in no history to send again from.
                 if u.message.scheduling_state.is_some() {
                     self.give_back_scheduled(&u.message, &u.error.message);
+                    self.scheduled_changed(u.message.chat_id);
                 }
                 self.renumber(u.message.chat_id, u.old_message_id, u.message.id);
-                for open in self.shown_of(u.message.chat_id) {
-                    open.replace(u.old_message_id, u.message.clone());
-                }
+                self.replace_shown(u.old_message_id, u.message);
             }
             Update::File(u) => {
                 for open in self.shown() {
@@ -2803,8 +3199,13 @@ impl App {
                 }
             }
             Update::MessageContent(u) => {
+                self.scheduled_touched(u.chat_id, &[u.message_id]);
+                let mut unquoted = false;
                 for open in self.shown_of(u.chat_id) {
-                    open.set_content(u.message_id, &u.new_content);
+                    unquoted |= open.set_content(u.message_id, &u.new_content);
+                }
+                if unquoted {
+                    self.status = Some(quote_dropped());
                 }
                 if let Some(search) = self.global_search.as_mut() {
                     search.edited(u.chat_id, u.message_id, &u.new_content);
@@ -2841,6 +3242,7 @@ impl App {
                 }
             }
             Update::MessageEdited(u) => {
+                self.scheduled_touched(u.chat_id, &[u.message_id]);
                 for open in self.shown_of(u.chat_id) {
                     open.set_edited(u.message_id);
                     open.set_keyboard(u.message_id, u.reply_markup.as_ref());
@@ -2848,6 +3250,11 @@ impl App {
                 // Its buttons may be other ones now.
                 (self.button_menu)
                     .take_if(|m| (m.chat_id, m.message_id) == (u.chat_id, u.message_id));
+            }
+            // A scheduled message moved to another time gets another id: the
+            // old one goes, but not for good.
+            Update::DeleteMessages(u) if !u.is_permanent => {
+                self.scheduled_touched(u.chat_id, &u.message_ids)
             }
             Update::MessageIsPinned(u) => {
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == u.chat_id) {
@@ -2869,7 +3276,10 @@ impl App {
                 }
                 self.refresh_reacted(u.chat_id, u.message_id);
             }
-            Update::DeleteMessages(u) if u.is_permanent => {
+            Update::DeleteMessages(u) => {
+                // A scheduled one was sent (it comes back as a new message)
+                // or cancelled.
+                self.scheduled_touched(u.chat_id, &u.message_ids);
                 if let Some(search) = self.global_search.as_mut() {
                     search.deleted(u.chat_id, &u.message_ids);
                 }
@@ -2934,8 +3344,16 @@ impl App {
                 if self.comments.as_ref().is_some_and(|c| gone(&c.post)) {
                     self.post_gone();
                 }
-                for open in self.shown_of(u.chat_id) {
+                for pane in [Pane::Chat, Pane::Comments] {
+                    let Some(open) = self.pane_mut(pane).filter(|o| o.chat_id == u.chat_id) else {
+                        continue;
+                    };
+                    let on_one = open.selected.is_some();
+                    let had = !open.messages.is_empty();
                     open.remove(&u.message_ids);
+                    if had && open.messages.is_empty() {
+                        self.emptied(pane, on_one);
+                    }
                 }
                 // A popup about one of them would act on a message that's gone.
                 self.button_menu
@@ -3056,7 +3474,11 @@ impl App {
             }
             _ => key,
         };
-        match self.layer() {
+        let layer = self.layer();
+        if layer.ignores(key) {
+            return;
+        }
+        match layer {
             Layer::Login => self.on_login_key(key),
             Layer::Confirm => self.on_confirm_key(key),
             Layer::Notice => {
@@ -3083,7 +3505,9 @@ impl App {
             Layer::Pin => self.on_pin_key(key),
             Layer::Media => self.on_media_key(key, ctrl),
             Layer::Pinned => self.on_pinned_key(key),
+            Layer::Scheduled => self.on_scheduled_key(key, ctrl),
             Layer::Timer => self.on_timer_key(key),
+            Layer::Mute => self.on_mute_key(key),
             Layer::Info => self.on_info_key(key, ctrl),
             Layer::Seen => self.on_seen_key(key, ctrl),
             Layer::WhoReacted => self.on_reacted_key(key),
@@ -3303,7 +3727,9 @@ impl App {
             (self.pin_menu.is_some(), Layer::Pin),
             (self.media_menu.is_some(), Layer::Media),
             (self.pinned_menu.is_some(), Layer::Pinned),
+            (self.scheduled_menu.is_some(), Layer::Scheduled),
             (self.timer_menu.is_some(), Layer::Timer),
+            (self.mute_menu.is_some(), Layer::Mute),
             (self.chat_info.is_some(), Layer::Info),
             (self.seen.is_some(), Layer::Seen),
             (self.who_reacted.is_some(), Layer::WhoReacted),
@@ -3471,13 +3897,11 @@ impl App {
         if self.focus != pane.reading() {
             return;
         }
-        let Some(open) = self.pane_mut(pane) else {
+        // Where you went, whatever is still loading.
+        self.jump_to_message(pane, id);
+        let Some(open) = self.pane(pane).filter(|_| again) else {
             return;
         };
-        open.selected = Some(id);
-        if !again {
-            return;
-        }
         let note = open.messages.get(&id).is_some_and(|m| m.video.is_some());
         match pane {
             Pane::Chat if note => self.toggle_inline_video(),
@@ -3552,13 +3976,18 @@ impl App {
             (_, KeyCode::Char('g')) => self.pending_g = true,
             // From the chats or a forum's topics: opens the one under the
             // cursor first, rather than mute it (`m`).
-            (Focus::Chats | Focus::Topics, KeyCode::Char('m')) if pending_g => {
-                match self.focus {
-                    Focus::Chats => self.open_selected_chat(),
-                    _ => self.open_selected_topic(),
+            (Focus::Chats | Focus::Topics, KeyCode::Char(key @ ('m' | 'e'))) if pending_g => {
+                let from_chats = self.focus == Focus::Chats;
+                if from_chats {
+                    self.open_selected_chat();
+                } else {
+                    self.open_selected_topic();
                 }
-                if self.focus == Focus::Messages {
-                    self.go_to_mention(true);
+                match self.focus {
+                    Focus::Messages => self.go_to_mention(key, true),
+                    // A forum, whose messages are in its topics.
+                    Focus::Topics if from_chats => self.say_in_topics(key),
+                    _ => {}
                 }
             }
             (Focus::Messages | Focus::Comments, KeyCode::Char('s')) if pending_g => self.ask_seen(),
@@ -3570,8 +3999,9 @@ impl App {
             }
             (Focus::Messages, KeyCode::Char('p')) if pending_g => self.open_pinned_menu(),
             (Focus::Messages, KeyCode::Char('u')) if pending_g => self.go_to_unread(),
-            (Focus::Messages, KeyCode::Char('m')) if pending_g => self.go_to_mention(true),
-            (Focus::Messages, KeyCode::Char('M')) if pending_g => self.go_to_mention(false),
+            (Focus::Messages, KeyCode::Char(key @ ('m' | 'M' | 'e' | 'E'))) if pending_g => {
+                self.go_to_mention(key, false)
+            }
             // As in vim, `g` and a key it doesn't go with is nothing, not the key.
             _ if pending_g => {}
             (_, KeyCode::Char('q')) => self.quit(),
@@ -4013,15 +4443,19 @@ impl App {
         let Some(chat_id) = self.focused().map(|o| o.chat_id) else {
             return;
         };
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
-            return;
-        }
-        if in_comments || self.chats.joined(chat_id) {
+        // An edit goes on where nothing new can be sent.
+        if self.focused().is_some_and(|o| o.editing.is_some()) {
             self.focus_on(self.writing());
             return;
         }
-        self.confirm_join(chat_id);
+        // Offered even where joining won't let you write.
+        if !in_comments && !self.chats.joined(chat_id) {
+            self.confirm_join(chat_id);
+            return;
+        }
+        if !self.refused(chat_id, What::WRITTEN) {
+            self.focus_on(self.writing());
+        }
     }
 
     /// Asks to join the public group or channel `chat_id`, which joining
@@ -4033,12 +4467,14 @@ impl App {
         let (ask, why) = if channel {
             (
                 lang::t("Join this channel?"),
-                lang::t("Join it to have it in your chat list."),
+                lang::t("Join it to have it in your chat list.").into(),
             )
+        } else if let Some(why) = self.cant_send(chat_id, What::WRITTEN) {
+            (lang::t("Join this group?"), why)
         } else {
             (
                 lang::t("Join to write here?"),
-                lang::t("Join it to write, and to have it in your chat list."),
+                lang::t("Join it to write, and to have it in your chat list.").into(),
             )
         };
         // Russian says it otherwise for a channel.
@@ -4054,7 +4490,7 @@ impl App {
         };
         let not_in = lang::fill(not_in, &[("title", &title.unwrap_or(this))]);
         let action = Confirmed::Join { chat_id, channel };
-        let mut confirm = Confirm::new(ask, vec![not_in, why.into()], action);
+        let mut confirm = Confirm::new(ask, vec![not_in, why], action);
         confirm.badge = self.chats.badge(chat_id);
         self.confirm = Some(confirm);
     }
@@ -4071,15 +4507,28 @@ impl App {
         self.confirm_join(open.chat_id);
     }
 
-    /// Why nothing can be sent in a secret chat now: it waits for the
-    /// other person, or it ended.
-    fn cant_send(&self, chat_id: i64) -> Option<String> {
-        let secret = self.chats.secret(chat_id)?;
+    /// Why none of `kinds` can be sent in the chat now: a secret chat waits
+    /// for the other person or ended, or see [`Chats::cant_send`].
+    pub fn cant_send(&self, chat_id: i64, kinds: &[What]) -> Option<String> {
+        let Some(secret) = self.chats.secret(chat_id) else {
+            return self.chats.cant_send(chat_id, kinds);
+        };
         let name = self
             .users
             .get(&secret.user_id)
             .map_or(lang::t("them"), String::as_str);
         secret.cant_send(name)
+    }
+
+    /// Whether none of `kinds` can be sent in the chat now, which the
+    /// status bar then says.
+    fn refused(&mut self, chat_id: i64, kinds: &[What]) -> bool {
+        let why = self.cant_send(chat_id, kinds);
+        let refused = why.is_some();
+        if refused {
+            self.status = why;
+        }
+        refused
     }
 
     fn leave_insert(&mut self) {
@@ -4161,7 +4610,7 @@ impl App {
     }
 
     /// What's written in the open chat ([`OpenChat::written`]).
-    fn written(&self) -> Option<(String, Option<i64>)> {
+    fn written(&self) -> Option<(String, Option<Reply>)> {
         self.open.as_ref().map(OpenChat::written)
     }
 
@@ -4174,7 +4623,7 @@ impl App {
         if open.draft == written {
             return None;
         }
-        let draft = Draft::new(&written.0, written.1);
+        let draft = Draft::new(&written.0, written.1.clone());
         // A reply with nothing written yet isn't a draft, and there was none.
         let had_none = open.draft.0.is_empty();
         open.draft = written;
@@ -4225,22 +4674,29 @@ impl App {
         message_id: i64,
         message: Option<Message>,
     ) {
-        let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|o| o.place() == place && o.draft_reply == Some(message_id))
-        else {
+        let Some(open) = self.open.as_mut().filter(|o| {
+            o.place() == place && o.draft_reply.as_ref().map(|r| r.id) == Some(message_id)
+        }) else {
             return;
         };
-        open.draft_reply = None;
+        let Some(draft) = open.draft_reply.take() else {
+            return;
+        };
         if let Some(message) = message
             && open.reply.is_none()
             && open.editing.is_none()
         {
-            open.reply = Some(Replied::new(
-                message_id,
-                &crate::messages::Msg::from(message),
-            ));
+            let msg = crate::messages::Msg::from(message);
+            let reply = Replied::quoting(message_id, &msg, draft.quote.clone());
+            // As it's quoted now, it's still the draft nobody touched here.
+            // A scheduled message given back has a status of its own.
+            if open.draft.1.as_ref() == Some(&draft) {
+                open.draft.1 = Some(reply.reply());
+                if draft.quote.is_some() && reply.quote.is_none() {
+                    self.status = Some(quote_dropped());
+                }
+            }
+            open.reply = Some(reply);
         }
     }
 
@@ -4286,11 +4742,10 @@ impl App {
             self.status = Some(lang::t("Over SSH, the microphone would be the server's").into());
             return;
         }
-        if let Some(why) = self.cant_send(open.chat_id) {
-            self.status = Some(why);
+        let (chat_id, topic) = (open.chat_id, open.topic);
+        if self.refused(chat_id, &[What::Voice]) {
             return;
         }
-        let (chat_id, topic) = (open.chat_id, open.topic);
         match Recorder::start(&self.outbox()) {
             Ok(recorder) => {
                 self.recording = Some(Recording {
@@ -4349,12 +4804,7 @@ impl App {
 
     /// Sends the recording to the chat it was made in; its file is deleted
     /// once Telegram has it (`App::on_update`, `Update::MessageSendSucceeded`).
-    /// Nothing is sent in a secret chat that ended meanwhile.
     fn send_voice(&mut self, chat_id: i64, topic: Option<i32>, take: Take) {
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
-            return;
-        }
         let (duration, waveform, temp) = (take.duration, take.waveform.clone(), take.into_path());
         self.tg
             .send_voice(chat_id, topic.map(Topic::Forum), temp, duration, waveform);
@@ -4380,10 +4830,10 @@ impl App {
         else {
             return;
         };
-        let cant_send = self.cant_send(chat_id);
         let secret = self.chats.is_secret(chat_id);
         let text = text.trim().to_string();
         let rolls = self.rolls_die(chat_id, &text);
+        let cant_send = self.cant_send_written();
         let (reading, here) = (self.reading(), self.focused_pane());
         let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return;
@@ -4450,6 +4900,45 @@ impl App {
         }
     }
 
+    /// Why the message the `Confirm` asks about can't be sent now.
+    pub fn confirm_refused(&self) -> Option<String> {
+        match self.confirm.as_ref()?.action {
+            Confirmed::Voice { chat_id, .. } => self.cant_send(chat_id, &[What::Voice]),
+            Confirmed::SendScheduled { chat_id, .. } => self.cant_send(chat_id, What::EVERY),
+            _ => None,
+        }
+    }
+
+    /// Why nothing can be forwarded to the chat under the picker's cursor.
+    pub fn forward_refused(&self) -> Option<String> {
+        let picker = self.picker.as_ref().filter(|p| p.forwarding())?;
+        match picker.current(&picker.choices(&self.chats))? {
+            Choice::Chat(to) => self.cant_send(to, What::EVERY),
+            _ => None,
+        }
+    }
+
+    /// Why what's written or attached in the pane with the keys can't be
+    /// sent now. A caption goes wherever its files may.
+    pub fn cant_send_written(&self) -> Option<String> {
+        let open = self.focused()?;
+        if !open.attachments.is_empty() {
+            return open.attachments.iter().find_map(|file| {
+                let kind = match file.sent_as(open.as_files) {
+                    attach::Kind::Photo { .. } => What::Photo,
+                    attach::Kind::File => What::File,
+                };
+                self.cant_send(open.chat_id, &[kind])
+            });
+        }
+        let kind = if self.rolls_die(open.chat_id, open.composer.lines().join("\n").trim()) {
+            What::Extra
+        } else {
+            What::Text
+        };
+        self.cant_send(open.chat_id, &[kind])
+    }
+
     /// Whether Enter sends what's written in chat `chat_id` as a roll of
     /// the die: a lone 🎲, as Telegram's apps send it, where you may send
     /// dice: not in a secret chat, nor a group that keeps them from you
@@ -4457,7 +4946,7 @@ impl App {
     fn rolls_die(&self, chat_id: i64, text: &str) -> bool {
         crate::dice::rolls(text)
             && !self.chats.is_secret(chat_id)
-            && self.chats.sends_other(chat_id)
+            && self.chats.takes_extras(chat_id)
     }
 
     /// A scheduled message Telegram refused: its text goes back in the
@@ -4489,10 +4978,25 @@ impl App {
             && r.chat_id == message.chat_id
             && open.reply.is_none()
         {
+            // A quote Telegram picked by itself isn't the sender's, and one
+            // it refused would be refused again.
+            let quote = (r.quote.as_ref())
+                .filter(|q| q.is_manual && !quote_refused(message))
+                .map(|q| crate::tg::Quote {
+                    text: q.text.clone(),
+                    position: q.position,
+                });
             match open.messages.get(&r.message_id) {
-                Some(msg) => open.reply = Some(Replied::new(r.message_id, msg)),
+                Some(msg) => {
+                    let mut reply = Replied::quoting(r.message_id, msg, quote);
+                    reply.unquoted |= quote_refused(message);
+                    open.reply = Some(reply);
+                }
                 None => {
-                    open.draft_reply = Some(r.message_id);
+                    open.draft_reply = Some(Reply {
+                        id: r.message_id,
+                        quote,
+                    });
                     self.tg.draft_reply(open.chat_id, open.topic, r.message_id);
                 }
             }
@@ -4503,8 +5007,8 @@ impl App {
         ));
     }
 
-    /// A command that sends into the chat, refused with the keys in its
-    /// comments, where what's sent would be taken for a comment.
+    /// A command that sends into the chat, or lists what will, refused with
+    /// the keys in its comments, where it would be taken for theirs.
     fn refused_in_comments(&mut self, command: Command) -> bool {
         let refused = self.in_comments();
         if refused {
@@ -4547,11 +5051,12 @@ impl App {
                 Some(lang::t("Write the message first, then :schedule when to send it").into());
             return;
         }
-        if let Some(why) = self.cant_send(open.chat_id) {
+        let chat_id = open.chat_id;
+        if let Some(why) = self.cant_send_written() {
             self.status = Some(why);
             return;
         }
-        if self.chats.is_secret(open.chat_id) {
+        if self.chats.is_secret(chat_id) {
             self.status = Some(lang::t("Messages can't be scheduled in secret chats").into());
             return;
         }
@@ -4692,7 +5197,10 @@ impl App {
                     Some(paths) if !path.exists() => paths,
                     _ => vec![path],
                 };
-                self.attach(paths, None);
+                // Its path stays, to fix, under the reason it wasn't added.
+                if self.attach(paths, None) == 0 && self.status.is_some() {
+                    self.prompt = Some(prompt);
+                }
             }
             PromptKind::Proxy if !submit => {}
             PromptKind::Proxy => self.ask_to_change_proxy(&query),
@@ -4709,6 +5217,7 @@ impl App {
                 Some(Command::Poll) => self.start_poll(),
                 Some(Command::Proxy) => self.open_proxy_prompt(),
                 Some(Command::Schedule) => self.open_schedule_prompt(),
+                Some(Command::Scheduled) => self.open_scheduled_menu(),
                 Some(Command::Secret) => self.ask_secret_chat(),
                 Some(Command::Timer) => self.open_timer_menu(),
                 None => self.status = Some(format!("{}{query}", lang::t("Not a command: "))),
@@ -4719,55 +5228,79 @@ impl App {
     /// Sends a read receipt for the newest incoming message once you can
     /// see it: the chat pane and the terminal window have focus, and the view
     /// is on the newest message (see [`App::watching`]). Viewing it marks the
-    /// whole chat as read. A message that mentions you, or answers yours,
-    /// is read once the cursor is on it with nothing over the chat, as
-    /// Telegram's apps read it once it's on screen, and the chat up to it;
-    /// not in a secret chat, where that would start the timers of the
-    /// unread messages before it, unseen.
+    /// whole chat as read. While the chat counts unread messages, a newer one
+    /// of yours is viewed too, as a scheduled one that went out comes unread.
+    /// In Saved Messages it always is, or a reminder after many notes would
+    /// be out of sight as they open. One with reactions you haven't seen
+    /// isn't, as that would read them. A message that mentions you, answers yours, or
+    /// is yours with reactions you haven't seen, is read once the cursor is
+    /// on it, or its album, with nothing over the chat, as Telegram's apps read it once
+    /// it's on screen, and the chat up to it; not in a secret chat, where
+    /// that would start the timers of the unread messages before it, unseen.
     fn mark_seen(&mut self) {
         let Some(chat_id) = self.open.as_ref().map(|o| o.chat_id) else {
             return;
         };
         let watching = self.watching(chat_id);
-        let mention = self.mention_seen();
+        let unread = self.seen_unread();
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let newest = open.messages.iter().rev().find(|(_, m)| !m.outgoing);
-        if watching
-            && let Some((&id, _)) = newest
-            && id > open.seen
-        {
-            open.seen = id;
-            // Viewing it reads its mention too.
-            open.set_mention_read(id);
-            self.tg.view_messages(open.chat_id, open.topic, vec![id]);
+        // Saved Messages always. Elsewhere a scheduled one that went out
+        // counts as unread, in a forum's row, not its topic's.
+        let reads_yours =
+            self.chats.is_saved(chat_id) || self.chats.get(chat_id).is_some_and(|c| c.unread > 0);
+        let yours = |m: &Msg| reads_yours && m.state == SendState::Sent && !m.unread_reactions;
+        let latest = || open.messages.iter().rev();
+        let theirs = latest()
+            .find(|(_, m)| !m.outgoing)
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen);
+        let yours = latest()
+            .take_while(|(_, m)| m.outgoing)
+            .find(|(_, m)| yours(m))
+            .map(|(&id, _)| id)
+            .filter(|&id| id > open.seen.max(open.seen_yours));
+        // Theirs too when yours is newer: a mention on it is read only by
+        // viewing it.
+        let newest: Vec<i64> = theirs.into_iter().chain(yours).collect();
+        if watching && let Some(&last) = newest.last() {
+            newest.iter().for_each(|&id| open.viewed(id));
+            self.tg.view_messages(open.chat_id, open.topic, newest);
             // Read, their self-destruct timers start.
-            open.start_timers(false, id, SystemTime::now());
+            open.start_timers(false, last, SystemTime::now());
         }
-        if let Some(id) = mention {
-            open.set_mention_read(id);
-            open.seen = open.seen.max(id);
-            self.tg.view_messages(open.chat_id, open.topic, vec![id]);
+        // Unless one was it, just viewed.
+        let unread: Vec<i64> = unread
+            .into_iter()
+            .filter(|id| open.messages.get(id).is_some_and(Msg::read_by_seeing))
+            .collect();
+        if !unread.is_empty() {
+            unread.iter().for_each(|&id| open.viewed(id));
+            self.tg.view_messages(open.chat_id, open.topic, unread);
         }
     }
 
-    /// The message under the cursor, when it mentions you unseen and is in
-    /// front of you: the keys are in the chat, with nothing over it, and
-    /// it's not a secret chat (see [`App::mark_seen`]).
-    fn mention_seen(&self) -> Option<i64> {
-        let open = self.open.as_ref()?;
-        if !self.looking_at(open.chat_id)
-            || self.busy()
-            || self.focus != Focus::Messages
-            || self.chats.is_secret(open.chat_id)
-        {
-            return None;
+    /// The messages of the bubble under the cursor (an album's every
+    /// photo) with something on them unread that seeing reads
+    /// ([`Msg::read_by_seeing`]), when it's in front of you: the keys are
+    /// in the chat, with nothing over it, and it's not a secret chat (see
+    /// [`App::mark_seen`]). Following the newest, the cursor is on it.
+    fn seen_unread(&self) -> Vec<i64> {
+        match &self.open {
+            Some(open)
+                if self.looking_at(open.chat_id)
+                    && !self.busy()
+                    && self.focus == Focus::Messages
+                    // Else the cursor only passes on its way to the first
+                    // unread message.
+                    && open.unread_after.is_none()
+                    && !self.chats.is_secret(open.chat_id) =>
+            {
+                open.read_by_seeing()
+            }
+            _ => Vec::new(),
         }
-        let id = open.cursor_id()?;
-        let msg = open.messages.get(&id)?;
-        (msg.mention && !msg.unplayed && !msg.outgoing && msg.state == SendState::Sent)
-            .then_some(id)
     }
 
     /// How long since the last key, by whichever clock says longer: the
@@ -4790,7 +5323,7 @@ impl App {
             && self
                 .open
                 .as_ref()
-                .is_some_and(|o| o.at_newest && o.selected.is_none())
+                .is_some_and(|o| o.at_newest && o.selected.is_none() && !o.finding_unread())
     }
 
     /// The chat's messages are in front of the user, wherever the cursor
@@ -5377,17 +5910,40 @@ impl App {
             return;
         };
         let chat_id = forum.chat_id;
-        // Viewing a message that mentions you reads the mention.
-        if !self
+        // Viewing a message reads its mention.
+        let Some(chat) = self
             .chats
             .get(chat_id)
-            .is_some_and(|c| c.unread > 0 && c.mentions == 0)
-        {
+            .filter(|c| c.unread > 0 && c.mentions == 0)
+        else {
             return;
-        }
-        if let Some(up_to) = forum.recount(self.chats.read_inbox(chat_id)) {
+        };
+        if let Some(up_to) = forum.recount(self.chats.read_inbox(chat_id), chat.reactions) {
             self.read_up_to(chat_id, None, up_to);
         }
+    }
+
+    /// How many unseen mentions TDLib counts in a chat; none in a forum
+    /// means none in its topics.
+    fn set_mentions(&mut self, chat_id: i64, count: i32) {
+        self.chats.set_mentions(chat_id, count);
+        if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id)
+            && count == 0
+        {
+            forum.mentions_seen();
+        }
+        self.recount_forum_of(chat_id);
+    }
+
+    /// As [`App::set_mentions`], for unseen reactions to your messages.
+    fn set_reactions(&mut self, chat_id: i64, count: i32) {
+        self.chats.set_reactions(chat_id, count);
+        if let Some(forum) = self.forum.as_mut().filter(|f| f.chat_id == chat_id)
+            && count == 0
+        {
+            forum.reactions_seen();
+        }
+        self.recount_forum_of(chat_id);
     }
 
     /// [`App::recount_read_forum`], if `chat_id` is the forum open.
@@ -5438,7 +5994,7 @@ impl App {
             .as_mut()
             .filter(|o| o.chat_id == chat_id && o.topic == topic)
         {
-            open.seen = open.seen.max(newest);
+            open.viewed(newest);
             open.start_timers(false, newest, SystemTime::now());
         }
     }
@@ -5506,8 +6062,7 @@ impl App {
         let Some((chat_id, _)) = self.open_secret_chat() else {
             return;
         };
-        if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
+        if self.refused(chat_id, What::ANY) {
             return;
         }
         self.timer_menu = Some(TimerMenu::new(chat_id, self.chats.auto_delete(chat_id)));
@@ -5527,8 +6082,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('l') => {
                 let (chat_id, seconds) = (menu.chat_id, menu.choices[menu.selected]);
                 self.timer_menu = None;
-                if let Some(why) = self.cant_send(chat_id) {
-                    self.status = Some(why);
+                if self.refused(chat_id, What::ANY) {
                     return;
                 }
                 // Only if it changes: setting it again would send the chat a
@@ -5609,6 +6163,7 @@ impl App {
         self.selected = None;
         self.open = None;
         self.forum = None;
+        self.sending_scheduled.clear();
         // A read agreed to by the old account mustn't go on in the next.
         self.read_forum = None;
         self.focus = Focus::Chats;
@@ -5672,7 +6227,12 @@ impl App {
         };
         if let Some(&id) = search.results.get(index) {
             search.current = Some(index);
-            self.jump_to_message(Pane::Chat, id);
+            // `from:` alone lights no word.
+            let light = match search.ask.words.clone() {
+                words if words.is_empty() => Light::Bubble(words),
+                words => Light::Match(words),
+            };
+            self.land(Pane::Chat, id, light);
         } else if !search.done {
             search.wanted = Some(index);
             if !search.loading {
@@ -5708,12 +6268,15 @@ impl App {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
+        open.mentions_asked = None;
         open.unread_after = None;
         if open.messages.contains_key(&id) {
             open.selected = Some(id);
-            // A jump still loading elsewhere would move the cursor away.
+            // A jump still loading elsewhere would move the cursor away. It
+            // may have taken the place of a page of more.
             if matches!(open.loading, Some(Page::Around(_))) {
                 open.loading = None;
+                self.load_more_if_few(pane);
             }
             return;
         }
@@ -5727,20 +6290,23 @@ impl App {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
+        open.mentions_asked = None;
         open.unread_after = None;
         open.selected = None;
-        // A page around an older message on its way would take the view
-        // away again.
-        if open.at_newest && !matches!(open.loading, Some(Page::Around(_))) {
-            return;
+        let there = match open.loading {
+            // It would take the view away again.
+            Some(Page::Around(_)) => false,
+            Some(Page::Latest) => true,
+            _ => open.at_newest,
+        };
+        if !there {
+            open.unload();
         }
-        open.messages.clear();
-        open.scroll = None;
-        open.layout = None;
-        open.at_newest = true;
-        open.all_loaded = false;
-        open.loading = None;
-        self.load_older_messages(pane);
+        // Following it already, there's no page to wait for.
+        open.to_newest = !there || open.loading == Some(Page::Latest);
+        if !there {
+            self.load(pane, Page::Latest);
+        }
     }
 
     fn open_selected_chat(&mut self) {
@@ -5758,12 +6324,27 @@ impl App {
         self.enter_chat(chat_id);
     }
 
-    /// Where the cursor is: the open chat, and the message it's on.
+    /// Where the cursor is: the open chat, and the message it's on, unless
+    /// it only passes there on its way to the first unread one.
     fn here(&self) -> Option<Jump> {
         self.open.as_ref().map(|o| Jump {
             chat_id: o.chat_id,
             topic: o.topic,
-            message_id: o.selected,
+            message_id: o.selected.filter(|_| o.unread_after.is_none()),
+            opening: self.opening(),
+        })
+    }
+
+    /// Whether the open chat isn't at a message yet, on its way to its first
+    /// unread one (or stopped short of it by a refused page) or a jump's:
+    /// some may be unread that nobody saw. Not on its way to the newest, as
+    /// after `G`, or following it.
+    fn opening(&self) -> bool {
+        self.open.as_ref().is_none_or(|o| {
+            let to_newest = o.at_newest || o.loading == Some(Page::Latest);
+            let nowhere = o.messages.is_empty() && !to_newest;
+            o.unread_after.is_some()
+                || o.selected.is_none() && (nowhere || self.topic_undescribed())
         })
     }
 
@@ -5798,7 +6379,20 @@ impl App {
                     // the newest if there's none: what came in since you
                     // left isn't read unseen.
                     None if entered => {}
-                    None => self.jump_to_newest(Pane::Chat),
+                    None => {
+                        let open = self.open.as_ref().filter(|_| to.opening);
+                        match open.and_then(|o| self.read_before_unread(o)) {
+                            Some(read) => self.show_unread(read),
+                            None => {
+                                self.jump_to_newest(Pane::Chat);
+                                // Back, not on: what came since isn't read
+                                // where the page leaves it out.
+                                if let Some(open) = self.open.as_mut() {
+                                    open.to_newest = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             None if back => self.status = Some(lang::t("Nothing to go back to").into()),
@@ -5850,7 +6444,7 @@ impl App {
         }
         self.leave_chat();
         // TDLib only sends some updates (e.g. for channels) while a chat is open.
-        self.tg.open_chat(chat_id);
+        self.open_in_tdlib(chat_id);
         self.chats.opened(chat_id);
         if marked {
             self.unmark_unread(chat_id);
@@ -5864,6 +6458,17 @@ impl App {
             open.open_at_unread(self.chats.read_inbox(chat_id));
         }
         self.show_messages(open);
+    }
+
+    /// Opens a chat in TDLib, and asks what else decides what you may send
+    /// in it.
+    fn open_in_tdlib(&self, chat_id: i64) {
+        self.tg.open_chat(chat_id);
+        if let Some(chat) = self.chats.get(chat_id).filter(|c| !c.is_channel)
+            && let Some(Peer::Supergroup(id)) = chat.peer
+        {
+            self.tg.boosts(id);
+        }
     }
 
     /// Shows a forum's topics in a pane of their own, the keys there, to
@@ -5880,7 +6485,7 @@ impl App {
         }
         self.leave_chat();
         // Topics are only kept up to date while the forum is open.
-        self.tg.open_chat(chat_id);
+        self.open_in_tdlib(chat_id);
         self.chats.opened(chat_id);
         if marked {
             self.unmark_unread(chat_id);
@@ -5951,7 +6556,7 @@ impl App {
         let Some(open) = self.open.as_mut().filter(|o| {
             o.unread_line.is_none()
                 && o.selected.is_none()
-                && o.seen == 0
+                && o.seen.max(o.seen_yours) == 0
                 && !matches!(o.loading, Some(Page::Around(_)))
         }) else {
             return;
@@ -5964,21 +6569,17 @@ impl App {
         else {
             return;
         };
+        // As if just opened: were its page refused, what's loaded would be
+        // read on from, and those before it unseen.
+        open.unload();
         open.open_at_unread(read);
-        match open.first_page() {
-            Page::Latest => {}
-            page => self.load(Pane::Chat, page),
-        }
+        let page = open.first_page();
+        self.load(Pane::Chat, page);
     }
 
     /// Enter on a topic in the pane.
     fn open_selected_topic(&mut self) {
-        // The one selected may not be loaded yet: one opened from a link.
-        let id = self
-            .forum
-            .as_ref()
-            .and_then(|f| f.current().map(|t| t.id).or(f.selected));
-        if let Some(id) = id {
+        if let Some(id) = self.forum.as_ref().and_then(Forum::current_id) {
             self.open_topic(id);
         }
     }
@@ -6036,6 +6637,7 @@ impl App {
         self.settings_menu = None;
         self.picker = None;
         self.global_search = None;
+        self.mute_menu = None;
     }
 
     /// Closes the popups about the open chat and its messages, and the
@@ -6054,6 +6656,7 @@ impl App {
         self.button_menu = None;
         self.pin_menu = None;
         self.pinned_menu = None;
+        self.scheduled_menu = None;
         self.media_menu = None;
         self.timer_menu = None;
         self.key_view = None;
@@ -6122,9 +6725,9 @@ impl App {
         };
         if let Some(draft) = draft.cloned() {
             open.composer.insert_str(&draft.text);
-            if let Some(id) = draft.reply_to {
-                open.draft_reply = Some(id);
-                self.tg.draft_reply(open.chat_id, open.topic, id);
+            if let Some(reply) = &draft.reply_to {
+                open.draft_reply = Some(reply.clone());
+                self.tg.draft_reply(open.chat_id, open.topic, reply.id);
             }
             open.draft = (draft.text, draft.reply_to);
         }
@@ -6331,15 +6934,18 @@ impl App {
         };
         // Enter goes to the message; `l` does too in the list, where it
         // has no cell to the right to move to.
-        if matches!(key.code, KeyCode::Enter) || (matches!(key.code, KeyCode::Char('l')) && !grid) {
+        if key.code == KeyCode::Enter
+            || (key.code == KeyCode::Char('l') && !grid && !with_ctrl_or_alt(key))
+        {
             let id = menu.current().map(|r| r.id);
+            let words = std::mem::take(&mut menu.ask.words);
             self.media_menu = None;
             if let Some(id) = id {
                 // Ctrl-o comes back.
                 if let Some(here) = self.here() {
                     self.jumps.leave(here);
                 }
-                self.jump_to_message(Pane::Chat, id);
+                self.land(Pane::Chat, id, Light::Bubble(words));
             }
             return;
         }
@@ -6371,7 +6977,7 @@ impl App {
             KeyCode::Char('h') if !grid => self.media_menu = None,
             // As `O` on its message: downloaded first if need be, then
             // shown in the file manager.
-            KeyCode::Char('O') => {
+            KeyCode::Char('O') if !with_ctrl_or_alt(key) => {
                 let file_id = menu.current().and_then(|r| r.file_id);
                 match file_id {
                     Some(id) if self.revealing.insert(id) => {
@@ -6407,7 +7013,7 @@ impl App {
                     if let Some(here) = self.here() {
                         self.jumps.leave(here);
                     }
-                    self.jump_to_message(Pane::Chat, id);
+                    self.land(Pane::Chat, id, Light::Bubble(String::new()));
                 }
             }
             // The list follows once TDLib says it's unpinned.
@@ -6417,6 +7023,236 @@ impl App {
                 }
             }
             KeyCode::Esc | KeyCode::Char('q' | 'h') => self.pinned_menu = None,
+            _ => {}
+        }
+    }
+
+    /// `:scheduled`: the messages waiting to be sent in the open chat, or in
+    /// all of a forum, to cancel one or send it now.
+    fn open_scheduled_menu(&mut self) {
+        if self.refused_in_comments(Command::Scheduled) {
+            return;
+        }
+        let open = self.open.as_ref().map(|o| o.chat_id);
+        let Some(chat_id) = open.or(self.forum.as_ref().map(|f| f.chat_id)) else {
+            self.status = Some(lang::t("Open a chat to see its scheduled messages").into());
+            return;
+        };
+        if self.chats.is_secret(chat_id) {
+            self.status = Some(lang::t("Messages can't be scheduled in secret chats").into());
+            return;
+        }
+        if self.chats.read_only(chat_id) {
+            self.status = Some(lang::t("Only the channel's admins post in it").into());
+            return;
+        }
+        self.scheduled_menu = Some(schedule::ScheduledMenu::new(chat_id));
+        self.ask_scheduled();
+    }
+
+    /// Asks for the list `:scheduled` shows, again whenever it may have
+    /// changed: only the answer to the latest question counts.
+    fn ask_scheduled(&mut self) {
+        let Some(menu) = self.scheduled_menu.as_mut() else {
+            return;
+        };
+        self.scheduled_asked = self.scheduled_asked.wrapping_add(1);
+        menu.asked(self.scheduled_asked);
+        self.tg.scheduled_messages(menu.chat_id, menu.request);
+    }
+
+    /// A message of chat `chat_id` was scheduled, or one scheduled got its
+    /// real id or was refused: the list up for that chat is asked for again.
+    fn scheduled_changed(&mut self, chat_id: i64) {
+        if self
+            .scheduled_menu
+            .as_ref()
+            .is_some_and(|m| m.chat_id == chat_id)
+        {
+            self.ask_scheduled();
+        }
+    }
+
+    /// Messages `ids` of chat `chat_id` changed or went: if the list shows
+    /// one, it's asked for again, and until it comes nothing is done with
+    /// that one, whose row may not say what `y` would act on.
+    fn scheduled_touched(&mut self, chat_id: i64, ids: &[i64]) {
+        let menu = self.scheduled_menu.as_mut();
+        let Some(menu) = menu.filter(|m| m.chat_id == chat_id) else {
+            return;
+        };
+        if menu.touch(ids) {
+            self.ask_scheduled();
+            self.check_scheduled_confirm();
+        }
+    }
+
+    /// TDLib answered `y` to send scheduled message `message_id` now, or
+    /// couldn't: it and those going with it take keys again, once the list
+    /// says what's left.
+    fn on_scheduled_sent(&mut self, chat_id: i64, message_id: i64) {
+        let sent =
+            |(chat, row): &(i64, schedule::Scheduled)| (*chat, row.id) == (chat_id, message_id);
+        let Some(i) = self.sending_scheduled.iter().position(sent) else {
+            return;
+        };
+        let (_, row) = self.sending_scheduled.remove(i);
+        if self.sending_scheduled.is_empty() && self.status.as_deref() == Some(lang::t("Sending…"))
+        {
+            self.status = None;
+        }
+        let menu = self.scheduled_menu.as_mut();
+        if let Some(menu) = menu.filter(|m| m.chat_id == chat_id) {
+            menu.touch(&menu.ids_going(&row));
+            // Even with none listed yet: that answer may be from before.
+            self.ask_scheduled();
+        }
+    }
+
+    /// Closes a `Confirm` about a scheduled message that no longer holds
+    /// ([`Confirmed::still_scheduled`]), saying why.
+    fn check_scheduled_confirm(&mut self) {
+        let menu = self.scheduled_menu.as_ref();
+        let stale = |c: &mut Confirm| !c.action.still_scheduled(menu);
+        let Some(mut confirm) = self.confirm.take_if(stale) else {
+            return;
+        };
+        let asked = confirm.action.scheduled();
+        let same = asked.is_some_and(|(chat, row)| menu.is_some_and(|m| m.still_lists(chat, row)));
+        self.status = Some(match same {
+            true => lang::t("More would go out with it now: press Enter again").into(),
+            false => {
+                lang::t("That scheduled message was sent, cancelled or changed meanwhile").into()
+            }
+        });
+    }
+
+    /// TDLib's answer to `:scheduled`, kept only if it's the latest asked
+    /// for the popup still up.
+    fn on_scheduled(&mut self, chat_id: i64, request: u32, messages: Result<Vec<Message>, String>) {
+        let Some(menu) =
+            (self.scheduled_menu.as_mut()).filter(|m| (m.chat_id, m.request) == (chat_id, request))
+        else {
+            return;
+        };
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(why) => {
+                if !menu.refused() {
+                    self.scheduled_menu = None;
+                }
+                self.confirm.take_if(|c| c.action.scheduled().is_some());
+                self.status = Some(lang::f(
+                    "Couldn't list the scheduled messages: {why}",
+                    &[("why", &why)],
+                ));
+                return;
+            }
+        };
+        // A forum's all together: TDLib drops the topic of scheduled messages.
+        let rows = messages
+            .into_iter()
+            .filter_map(schedule::Scheduled::of)
+            .collect();
+        if menu.set(rows) {
+            self.ask_scheduled();
+        } else if self.status.as_deref().is_some_and(|s| {
+            s == lang::t("The list is loading again: press y in a moment")
+                || s == lang::t("The list is loading again: try in a moment")
+        }) {
+            self.status = None;
+        }
+        self.check_scheduled_confirm();
+    }
+
+    /// The `:scheduled` popup takes all keys while it's up: `d` cancels the
+    /// message under the cursor and Enter sends it now, each asking first.
+    fn on_scheduled_key(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(menu) = self.scheduled_menu.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up => menu.move_by(-1),
+            KeyCode::Char('g') => menu.move_by(isize::MIN),
+            KeyCode::Char('G') => menu.move_by(isize::MAX),
+            KeyCode::Char('d') if ctrl => menu.move_by(HALF_PAGE),
+            KeyCode::Char('u') if ctrl => menu.move_by(-HALF_PAGE),
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
+            KeyCode::Enter | KeyCode::Char('d') => {
+                let Some(row) = menu.current().cloned() else {
+                    return;
+                };
+                let chat_id = menu.chat_id;
+                let going = |(chat, sent): &(i64, schedule::Scheduled)| {
+                    *chat == chat_id && menu.ids_going(sent).contains(&row.id)
+                };
+                if self.sending_scheduled.iter().any(going) {
+                    self.status = Some(lang::t("Sending…").into());
+                    return;
+                }
+                if !menu.still_lists(chat_id, &row) {
+                    // The last one asked for may have been refused.
+                    if !menu.waiting {
+                        self.ask_scheduled();
+                    }
+                    self.status =
+                        Some(lang::t("The list is loading again: try in a moment").into());
+                    return;
+                }
+                let when = match row.state {
+                    SendState::Failed { .. } => lang::t("This message wasn't sent").into(),
+                    _ => lang::f(
+                        "Scheduled: {when}",
+                        &[("when", &row.when(&chrono::Local::now()))],
+                    ),
+                };
+                let mut lines = vec![row.snippet.clone(), when];
+                let along = menu.goes_along(&row);
+                let (title, action) = if key.code == KeyCode::Enter {
+                    // TDLib sends now only what Telegram has.
+                    let why = match row.state {
+                        SendState::Sent => None,
+                        SendState::Pending => Some(lang::t("It's still on its way to Telegram")),
+                        SendState::Failed { .. } => Some(lang::t("This message wasn't sent")),
+                    };
+                    if let Some(why) = why {
+                        self.status = Some(why.into());
+                        return;
+                    }
+                    if self.refused(chat_id, What::EVERY) {
+                        return;
+                    }
+                    lines.push(lang::t("It goes out now instead.").into());
+                    if row.repeats {
+                        let next = lang::t("It repeats: Telegram then schedules the next one.");
+                        lines.push(next.into());
+                    }
+                    lines.extend(along.iter().map(|l| l.to_string()));
+                    (
+                        lang::t("Send this scheduled message now?"),
+                        Confirmed::SendScheduled {
+                            chat_id,
+                            row,
+                            along,
+                        },
+                    )
+                } else {
+                    lines.push(lang::t("It's deleted without being sent.").into());
+                    if row.repeats {
+                        lines.push(lang::t("It repeats: every later one is cancelled too.").into());
+                    }
+                    (
+                        lang::t("Cancel this scheduled message?"),
+                        Confirmed::CancelScheduled { chat_id, row },
+                    )
+                };
+                if self.chats.is_forum(chat_id) {
+                    lines.push(lang::t("It may be for any topic of this forum.").into());
+                }
+                self.confirm = Some(Confirm::new(title, lines, action));
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.scheduled_menu = None,
             _ => {}
         }
     }
@@ -6627,9 +7463,7 @@ impl App {
         if !can_retry {
             let said = lang::t("Telegram won't take this message again: `d` deletes it");
             self.status = Some(said.into());
-        } else if let Some(why) = self.cant_send(chat_id) {
-            self.status = Some(why);
-        } else {
+        } else if !self.refused(chat_id, What::EVERY) {
             self.tg.resend(chat_id, ids);
         }
         true
@@ -6638,26 +7472,72 @@ impl App {
     /// `r`: answer the message under the cursor. Goes straight to Insert mode,
     /// keeping whatever was already typed.
     fn reply_to_selected(&mut self) {
+        if let Some(id) = self.focused().and_then(OpenChat::cursor_id) {
+            self.reply_to(id, None);
+        }
+    }
+
+    /// Answers message `id` of the pane with the keys, quoting part of it if
+    /// given, in Insert mode. Returns whether it could.
+    fn reply_to(&mut self, id: i64, quote: Option<crate::tg::Quote>) -> bool {
+        if let Some(chat_id) = self.focused().map(|o| o.chat_id)
+            && self.refused(chat_id, What::WRITTEN)
+        {
+            return false;
+        }
         // Its draft and reply come back, and the new reply replaces that one.
         self.end_edit();
         let writing = self.writing();
         let Some(open) = self.focused_mut() else {
-            return;
+            return false;
         };
-        let Some((&id, msg)) = open
-            .cursor_id()
-            .and_then(|id| open.messages.get_key_value(&id))
-        else {
-            return;
+        let Some(msg) = open.messages.get(&id) else {
+            return false;
         };
         if matches!(msg.state, SendState::Failed { .. }) {
             self.status = Some(lang::t("Can't reply to a message that wasn't sent").into());
-            return;
+            return false;
         }
-        open.reply = Some(Replied::new(id, msg));
+        open.reply = Some(Replied::quoting(id, msg, quote));
         // The draft's reply, still being fetched, can't come back over it.
         open.draft_reply = None;
         self.focus = writing;
+        true
+    }
+
+    /// `r` in the `v` popup: answers its message, quoting what's selected.
+    /// A part Telegram takes no quote of ([`crate::messages::Msg::quote`]),
+    /// or one in a secret chat, which takes none, is answered whole, which
+    /// the status bar says.
+    fn reply_quoting_selection(&mut self) {
+        let Some(select) = self.text_select.as_ref() else {
+            return;
+        };
+        let secret = self.chats.is_secret(select.chat_id);
+        let Some(msg) = (self.focused())
+            .filter(|o| o.chat_id == select.chat_id)
+            .and_then(|o| o.messages.get(&select.message_id))
+        else {
+            // The popup stays: its text can still be copied.
+            self.status = Some(lang::t("That message isn't loaded any more").into());
+            return;
+        };
+        let quote = match select.selected_range() {
+            None => Ok(None),
+            Some(_) if secret => {
+                Err(lang::t("Secret chats take no quotes: replying without a quote").into())
+            }
+            Some(range) => msg.quote(range),
+        };
+        let id = select.message_id;
+        let quote = quote.unwrap_or_else(|why| {
+            self.status = Some(why);
+            None
+        });
+        // One that wasn't sent takes no reply, but can still be copied.
+        if self.reply_to(id, quote) {
+            self.text_select = None;
+        }
     }
 
     /// `e`: edits the message under the cursor in the composer, once TDLib
@@ -6942,9 +7822,9 @@ impl App {
     }
 
     /// The reaction popup takes all keys while it's up. In the grid, `h/j/k/l`
-    /// move; after `/`, keys type the search and the arrows move, Ctrl-c or
-    /// Esc ends it, and other letters with Ctrl than Ctrl-n/p and Ctrl-u/w
-    /// do nothing.
+    /// move; after `/`, keys type the search and the arrows move, and Ctrl-c
+    /// or Esc ends it. Letters with Ctrl do nothing, except Ctrl-n/p and, in
+    /// the search, Ctrl-u/w; in the grid, nor do letters with Alt.
     fn on_react_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(menu) = self.react_menu.as_mut() else {
             return;
@@ -6977,6 +7857,8 @@ impl App {
                     menu.edit_query(|q| q.push(c));
                 }
             }
+            // `X` takes your reactions back.
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('h') => menu.move_by(-1),
             KeyCode::Char('l') => menu.move_by(1),
             KeyCode::Char('k') => menu.move_by(-row),
@@ -7079,7 +7961,7 @@ impl App {
 
     /// Enter in the button popup: does what the button under the cursor
     /// does, and closes the popup. One greyed out, which tuigram can't press,
-    /// says why, and the popup stays.
+    /// or whose words can't be sent here says why, and the popup stays.
     fn press_button(&mut self) {
         let Some(menu) = &self.button_menu else {
             return;
@@ -7092,6 +7974,9 @@ impl App {
             return;
         }
         let (chat_id, message_id) = (menu.chat_id, menu.message_id);
+        if matches!(button.press, Press::Send(_)) && self.refused(chat_id, &[What::Text]) {
+            return;
+        }
         self.button_menu = None;
         let Some(here) = self.pane_showing(chat_id) else {
             return;
@@ -7154,7 +8039,7 @@ impl App {
                 // In a group it answers the bot's message, as Telegram's
                 // apps do, so the bot knows whose buttons they were.
                 let private = self.chats.get(chat_id).is_some_and(|c| c.is_private);
-                let reply_to = (!private).then_some(message_id);
+                let reply_to = (!private).then(|| Reply::to(message_id));
                 let topic = self.pane(here).and_then(|o| o.destination().1);
                 self.tg.send_plain(chat_id, topic, text, reply_to);
                 self.jump_to_newest(here);
@@ -7481,9 +8366,57 @@ impl App {
         }
     }
 
+    /// When to draw again for what moves in the panes open.
+    pub fn next_frame(&mut self, now: Instant) -> Option<Instant> {
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let open: Vec<i64> = (self.open.iter().chain(comments))
+            .map(|o| o.chat_id)
+            .collect();
+        self.motion.next_frame(now, &open)
+    }
+
+    /// [`App::jump_to_message`], with the message in the middle of the pane
+    /// and `light` on it for a moment.
+    fn land(&mut self, pane: Pane, id: i64, light: Light) {
+        self.jump_to_message(pane, id);
+        if let Some(open) = self.pane_mut(pane) {
+            open.landed = Some(Landed::new(id, light));
+        }
+        self.load_round_landed(pane, true, true);
+    }
+
+    /// Loads history on whichever side of the message landed on has too
+    /// little to put it in the middle, one page at a time. The `older` or
+    /// `newer` side only if so: not one just refused.
+    fn load_round_landed(&mut self, pane: Pane, older: bool, newer: bool) {
+        let Some(open) = self.pane(pane) else {
+            return;
+        };
+        let Some(id) = (open.landed.as_ref().map(|l| l.id))
+            .filter(|id| open.selected == Some(*id) && open.messages.contains_key(id))
+        else {
+            return;
+        };
+        let before = open.messages.range(..id).count();
+        let after = open.messages.len() - before - 1;
+        let room = LANDING_ROOM.max(usize::from(self.mouse.history.height) / 2);
+        if older && before < room {
+            self.load_older_messages(pane);
+        }
+        if newer && after < room {
+            self.load_newer_messages(pane);
+        }
+    }
+
     /// Enter in the picker: forwards there, or opens it, looking it up
-    /// first if it's a username, a link or a contact with no chat yet.
+    /// first if it's a username, a link or a contact with no chat yet. Where
+    /// nothing can be forwarded it says why, and the picker stays.
     fn pick_chat(&mut self) {
+        // It stays up, to pick another.
+        if let Some(why) = self.forward_refused() {
+            self.status = Some(why);
+            return;
+        }
         let Some(picker) = self.picker.as_ref() else {
             return;
         };
@@ -7499,10 +8432,7 @@ impl App {
                     from, message_ids, ..
                 },
                 Choice::Chat(to),
-            ) => match self.cant_send(to) {
-                Some(why) => self.status = Some(why),
-                None => self.tg.forward(to, from, message_ids),
-            },
+            ) => self.tg.forward(to, from, message_ids),
             (Purpose::Forward { .. }, _) => {}
             (Purpose::Open, Choice::Chat(id)) => self.open_chat(id),
             (Purpose::Open, Choice::User(user_id)) => {
@@ -7637,7 +8567,11 @@ impl App {
             self.status = Some(lang::t("An edit can't change a message into a sticker").into());
             return;
         }
-        self.stickers = Some(StickerPanel::new(open.chat_id));
+        let chat_id = open.chat_id;
+        if self.refused(chat_id, &[What::Extra]) {
+            return;
+        }
+        self.stickers = Some(StickerPanel::new(chat_id));
         self.tg.stickers(Source::Recent);
         self.tg.stickers(Source::Favorites);
         self.tg.sticker_sets();
@@ -7739,16 +8673,16 @@ impl App {
         let Some(sticker) = panel.current().cloned() else {
             return;
         };
-        if let Some(why) = self.cant_send(panel.chat_id) {
-            self.status = Some(why);
+        let chat_id = panel.chat_id;
+        if self.refused(chat_id, &[What::Extra]) {
             return;
         }
         let (reading, here) = (self.reading(), self.focused_pane());
         let here = pane_of(&mut self.open, &mut self.comments, here);
-        let Some(open) = here.filter(|o| o.chat_id == panel.chat_id) else {
+        let Some(open) = here.filter(|o| o.chat_id == chat_id) else {
             return;
         };
-        let reply_to = open.reply.take().map(|r| r.id);
+        let reply_to = open.reply.take().map(|r| r.reply());
         let (chat_id, topic) = open.destination();
         self.tg.send_sticker(chat_id, topic, &sticker, reply_to);
         self.stickers = None;
@@ -7775,12 +8709,76 @@ impl App {
                         chat_id: open.chat_id,
                         topic: open.topic,
                         message_id: Some(from),
+                        opening: false,
                     });
                 }
-                self.jump_to_message(pane, to);
+                self.land(pane, to, Light::Bubble(String::new()));
             }
             Err(why) => self.status = Some(why.into()),
         }
+    }
+
+    /// The last message read before the unread ones in `open`: where
+    /// "Unread messages" shows, or if there were none when it opened, or
+    /// TDLib hadn't said, where they start now. `None` with none unread.
+    fn read_before_unread(&self, open: &OpenChat) -> Option<i64> {
+        open.unread_line
+            .or_else(|| self.read_with_unread_after(open))
+    }
+
+    /// The last message read in `open` as TDLib has it now, with unread
+    /// ones after it: "Unread messages" may show before some read since.
+    fn read_with_unread_after(&self, open: &OpenChat) -> Option<i64> {
+        // TDLib counts none for a post's comments.
+        if open.thread.is_some() {
+            return None;
+        }
+        // Its count may be from before what was seen here just now.
+        if let Some(topic) = open.topic {
+            let topic = (self.forum.as_ref()).and_then(|f| f.get(topic));
+            return topic
+                .filter(|t| t.unread > 0)
+                .map(|t| t.read_inbox().max(open.seen));
+        }
+        let chat = self.chats.get(open.chat_id)?;
+        let read = self.chats.read_inbox(open.chat_id).max(open.seen);
+        // Nor does it have what just came yet. It counts none in Saved
+        // Messages, nor in a group you only look at: nothing's read there.
+        let counts = read > 0 && !self.chats.is_saved(open.chat_id);
+        let uncounted = counts && open.came.range(read + 1..).next().is_some();
+        (chat.unread > 0 || uncounted).then_some(read)
+    }
+
+    /// All that `pane` had loaded was deleted. With the cursor `on_one`, it
+    /// opens anew: following the newest instead, the next to come would be
+    /// read, and those before it unseen. Following already, it shows what
+    /// came before.
+    fn emptied(&mut self, pane: Pane, on_one: bool) {
+        let read = self.pane(pane).and_then(|o| self.read_with_unread_after(o));
+        let Some(open) = self.pane_mut(pane) else {
+            return;
+        };
+        if !on_one {
+            // An older page on its way has nothing left to join up with.
+            if !matches!(open.loading, Some(Page::Latest | Page::Around(_))) {
+                // `G`'s page was refused, or came already: this isn't it.
+                open.to_newest = false;
+                self.load(pane, Page::Latest);
+            }
+            return;
+        }
+        open.unload();
+        // The cursor had left the newest again since `G`.
+        open.to_newest = false;
+        // A jump on its way still lands.
+        if matches!(open.loading, Some(Page::Around(_))) {
+            return;
+        }
+        if let Some(read) = read {
+            open.open_at_unread(read);
+        }
+        let page = open.first_page();
+        self.load(pane, page);
     }
 
     /// `gu`: to the first unread message, where "Unread messages" shows,
@@ -7790,95 +8788,204 @@ impl App {
         let Some(open) = self.open.as_ref() else {
             return;
         };
-        let unread_now = match open.topic {
-            Some(topic) => self
-                .forum
-                .as_ref()
-                .and_then(|f| f.get(topic))
-                .filter(|t| t.unread > 0)
-                .map(|t| t.read_inbox()),
-            None => self
-                .chats
-                .get(open.chat_id)
-                .filter(|c| c.unread > 0)
-                .map(|_| self.chats.read_inbox(open.chat_id)),
-        };
-        let Some(read) = open.unread_line.or(unread_now) else {
+        let Some(read) = self.read_before_unread(open) else {
             self.status = Some(lang::t("No unread messages").into());
             return;
         };
-        // Just opened, and already on its way there.
-        if open.unread_after == Some(read) && matches!(open.loading, Some(Page::Around(_))) {
+        // Just opened, or `gu` again, and already on its way there.
+        let around = matches!(open.loading, Some(Page::Around(_)));
+        let further = open.loading.is_some() && (open.unread_is_newer() || open.unread_is_older());
+        if open.unread_after == Some(read) && (around || further) {
             return;
         }
         if let Some(here) = self.here() {
             self.jumps.leave(here);
         }
+        self.show_unread(read);
+    }
+
+    /// Puts the cursor on the first unread message after `read`, loading
+    /// the history around it if needed.
+    fn show_unread(&mut self, read: i64) {
         let Some(open) = self.open.as_mut() else {
             return;
         };
         open.unread_after = Some(read);
         if open.unread_loaded(read) {
-            // A jump still loading elsewhere would move the cursor away.
-            if matches!(open.loading, Some(Page::Around(_))) {
+            // A jump still loading elsewhere would move the cursor away. It
+            // may have taken the place of a page of more.
+            let called_off = matches!(open.loading, Some(Page::Around(_)));
+            if called_off {
                 open.loading = None;
             }
             open.go_to_unread();
+            if open.unread_is_newer() {
+                self.load_newer_messages(Pane::Chat);
+                return;
+            }
             open.unread_after = None;
+            // All of them were deleted since.
+            if open.newest_id().is_none_or(|id| id <= read) {
+                self.jump_to_newest(Pane::Chat);
+            }
+            if called_off {
+                self.load_more_if_few(Pane::Chat);
+            }
             return;
         }
         // The page replaces the loaded messages when it arrives, and the
-        // cursor goes to the first unread one in it. With nothing read yet,
-        // from the first message.
-        self.load(Pane::Chat, Page::Around(read.max(1)));
+        // cursor goes to the first unread one in it.
+        let page = open.first_page();
+        self.load(Pane::Chat, page);
     }
 
-    /// `gm` (`older`): to the oldest message that mentions you, or answers
-    /// one of yours, that you haven't seen; seeing it there reads it (see
-    /// [`App::mark_seen`]), so `gm` again goes on to the next. Once you've
-    /// seen them all, to the one before the cursor, so `gm` goes back
-    /// through them; `gM` to the one after it. TDLib is asked which they
-    /// are.
-    fn go_to_mention(&mut self, older: bool) {
-        let unread = self.unread_mentions() > 0;
+    /// `gm` (`key` is its `m`): to the oldest message that mentions you, or
+    /// answers one of yours, that you haven't seen; seeing it there reads it
+    /// (see [`App::mark_seen`]), so `gm` again goes on to the next. Once
+    /// you've seen them all, to the one before the cursor, so `gm` goes back
+    /// through them; `gM` to the one after it. `ge` and `gE` go the same way
+    /// through messages of yours others reacted to. TDLib is asked which
+    /// they are. Coming from the chat list or the topics (`entering`), the
+    /// message the cursor is on is one to go to: only from there, up.
+    fn go_to_mention(&mut self, key: char, entering: bool) {
+        let (reactions, mentions) = self.unseen();
+        // A topic TDLib hasn't described yet may have some unseen.
+        let unknown = self.topic_undescribed();
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        let from = open.cursor_id().unwrap_or(0);
-        let ask = match (older, unread) {
-            (true, true) => Mentions::Unread,
-            (true, false) => Mentions::Before(from),
-            // On the newest, following new ones: none can be newer.
-            (false, _) if open.selected.is_none() && open.at_newest => {
-                self.status = Some(lang::t("No newer mentions").into());
-                return;
-            }
-            (false, _) => Mentions::After(from),
+        // The last key counts, whether or not it asks anything.
+        open.mentions_asked = None;
+        open.mentions_entering = entering;
+        let at = open.cursor_bound_for();
+        let after = open.mentions_after().unwrap_or(0);
+        let ask = match key {
+            'm' if mentions > 0 || unknown => Mentions::Unread,
+            'm' => Mentions::Before(open.mentions_before()),
+            'M' => Mentions::After(after),
+            'e' if reactions > 0 || unknown => Mentions::Reactions,
+            'e' => Mentions::ReactedBefore(open.mentions_before()),
+            _ => Mentions::ReactedAfter(after),
+        };
+        let reacted = matches!(ask, Mentions::ReactedBefore(_) | Mentions::ReactedAfter(_));
+        // Secret chats have no reactions, and TDLib refuses to look for them.
+        if reacted && self.chats.is_secret(open.chat_id) {
+            self.status = Some(none_found(Mentions::ReactedBefore(0)).into());
+            return;
+        }
+        // On the newest, following new ones, or with none loaded yet: there's
+        // nothing newer to go to.
+        let newer = matches!(ask, Mentions::After(_) | Mentions::ReactedAfter(_));
+        let on_newest = open.selected.is_none() && open.at_newest && at == open.cursor_id();
+        if newer && (on_newest || at.is_none()) {
+            self.status = Some(none_found(ask).into());
+            return;
+        }
+        self.ask_mentions(ask);
+    }
+
+    /// The open topic is one TDLib hasn't described yet, as one opened from
+    /// a link: what it has unread, and unseen, isn't known.
+    fn topic_undescribed(&self) -> bool {
+        let topic = self.open.as_ref().and_then(|o| o.topic);
+        topic.is_some_and(|t| self.forum.as_ref().is_none_or(|f| f.get(t).is_none()))
+    }
+
+    /// What `gm`, `ge` and the like still wait for, and where the open chat
+    /// is meanwhile.
+    fn mention_awaited(&self) -> Option<(MentionAwaited, MessageView)> {
+        let open = self.open.as_ref()?;
+        let view = (open.selected, open.wheeled, open.scroll, open.loading);
+        Some(((open.place(), open.mentions_asked?), view))
+    }
+
+    /// You moved in the chat while `gm`, `ge` or the like was on its way:
+    /// its answer mustn't take the cursor from where you went.
+    fn drop_mention_if_moved(&mut self, before: Option<(MentionAwaited, MessageView)>) {
+        let now = self.mention_awaited();
+        if let (Some((was, from)), Some((ask, to))) = (before, now)
+            && was == ask
+            && from != to
+            && let Some(open) = self.open.as_mut()
+        {
+            open.mentions_asked = None;
+        }
+    }
+
+    /// `gm` or `ge` (`key`) on a forum in the chat list opened its topics:
+    /// says it goes to a topic's messages from there.
+    fn say_in_topics(&mut self, key: char) {
+        let said = match key {
+            'm' => lang::t("Press gm on a topic to go to its mentions"),
+            _ => lang::t("Press ge on a topic to go to its reactions"),
+        };
+        self.status = Some(said.into());
+    }
+
+    /// Asks TDLib for the open chat's, or topic's, messages `ask` names,
+    /// which [`App::on_mentions`] goes to.
+    fn ask_mentions(&mut self, ask: Mentions) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Some(me) = self.chats.my_id() else {
+            self.status = Some(lang::t("Your account isn't known yet").into());
+            return;
         };
         open.mentions_asked = Some(ask);
         let general = self.forum.as_ref().map_or(topics::GENERAL, |f| f.general());
-        self.tg.mentions(open.chat_id, open.topic, general, ask);
+        self.tg.mentions(open.chat_id, open.topic, general, me, ask);
     }
 
     /// Messages in the open chat, or topic, that mention you or answer
     /// yours, unseen: what `gm` goes through.
     pub fn unread_mentions(&self) -> i32 {
+        self.unseen().1
+    }
+
+    /// Messages of yours in the open chat, or topic, with reactions you
+    /// haven't seen: what `ge` goes through.
+    pub fn unread_reactions(&self) -> i32 {
+        self.unseen().0
+    }
+
+    /// The open topic's, or else the open chat's, unseen reactions and
+    /// mentions.
+    fn unseen(&self) -> (i32, i32) {
         let Some(open) = &self.open else {
-            return 0;
+            return (0, 0);
         };
+        let chat = self.chats.get(open.chat_id);
         match open.topic {
             Some(topic) => self
                 .forum
                 .as_ref()
                 .and_then(|f| f.get(topic))
-                .map_or(0, |t| t.mentions),
-            None => self.chats.get(open.chat_id).map_or(0, |c| c.mentions),
+                .map_or((0, 0), |t| t.unseen(chat)),
+            None => chat.map_or((0, 0), |c| (c.reactions, c.mentions)),
         }
     }
 
-    /// TDLib's answer for `gm` or `gM`: the cursor goes to the mention it
-    /// asked for, unless the keys went elsewhere meanwhile. Ctrl-o comes
-    /// back.
+    /// `ge` or `gE` found nothing as far as it looks from the cursor, with
+    /// more messages of yours past that: says so, if it's still awaited.
+    fn on_mentions_cut(&mut self, place: (i64, Option<i32>), ask: Mentions) {
+        let open = self.open.as_mut().filter(|o| o.place() == place);
+        let Some(open) = open.filter(|o| o.mentions_asked == Some(ask)) else {
+            return;
+        };
+        open.mentions_asked = None;
+        if !self.busy() && self.focus == Focus::Messages {
+            let far = crate::tg::REACTED_WITHIN.to_string();
+            self.status = Some(lang::f(
+                "No reactions on the nearest {count} of your messages",
+                &[("count", &far)],
+            ));
+        }
+    }
+
+    /// TDLib's answer for `gm`, `gM`, `ge` or `gE`: the cursor goes to the
+    /// message it asked for, unless the keys went elsewhere meanwhile.
+    /// Ctrl-o comes back.
     fn on_mentions(&mut self, place: (i64, Option<i32>), ask: Mentions, ids: Option<Vec<i64>>) {
         let Some(open) = self
             .open
@@ -7892,23 +8999,60 @@ impl App {
         let Some(ids) = ids else {
             return;
         };
+        // Telegram may still list one seen as it was asked: the others first.
+        let unseen = |id: &i64| {
+            open.messages.get(id).is_none_or(|m| match ask {
+                Mentions::Unread => m.mention,
+                Mentions::Reactions => m.unread_reactions,
+                _ => true,
+            })
+        };
+        let left: Vec<i64> = ids.iter().copied().filter(unseen).collect();
+        let to = ask.pick(&left).or(ask.pick(&ids));
+        // A count its topic still has is an old one, or newer than this.
+        if ids.is_empty()
+            && let Some(topic) = place.1
+            && match ask {
+                Mentions::Unread => self.unread_mentions() > 0,
+                Mentions::Reactions => self.unread_reactions() > 0,
+                _ => false,
+            }
+        {
+            self.ask_topic(topic);
+        }
         if self.busy() || self.focus != Focus::Messages {
             return;
         }
-        let Some(to) = ask.pick(&ids) else {
-            let said = match ask {
-                Mentions::Unread => lang::t("No unread mentions"),
-                Mentions::Before(0) => lang::t("Nobody mentioned you here"),
-                Mentions::Before(_) => lang::t("No older mentions"),
-                Mentions::After(_) => lang::t("No newer mentions"),
-            };
-            self.status = Some(said.into());
+        let Some(to) = to else {
+            // None unseen, whatever was counted: on to the seen ones.
+            let from = self.open.as_ref().map_or(0, |o| o.mentions_before());
+            match ask {
+                Mentions::Unread => self.ask_mentions(Mentions::Before(from)),
+                Mentions::Reactions => self.ask_mentions(Mentions::ReactedBefore(from)),
+                _ => self.status = Some(none_found(ask).into()),
+            }
             return;
         };
-        if let Some(here) = self.here() {
+        let opening = self.opening();
+        // There already, it stays as it is: following new messages, if it was.
+        let there = !opening && self.open.as_ref().is_some_and(|o| o.cursor_is_at(to));
+        if !opening
+            && !there
+            && let Some(here) = self.here()
+        {
             self.jumps.leave(here);
         }
-        self.jump_to_message(Pane::Chat, to);
+        // What's loaded may be from before TDLib said it's unseen, and seeing
+        // it must read it.
+        let msg = self.open.as_mut().and_then(|o| o.messages.get_mut(&to));
+        match (ask, msg) {
+            (Mentions::Unread, Some(msg)) => msg.mention = true,
+            (Mentions::Reactions, Some(msg)) => msg.unread_reactions = true,
+            _ => {}
+        }
+        if !there {
+            self.jump_to_message(Pane::Chat, to);
+        }
     }
 
     /// `I` or `:info`: what the chat under the cursor is, or the one open,
@@ -8295,10 +9439,7 @@ impl App {
         };
         // Ctrl-o, out of habit for going back, isn't `o`, which hands the
         // photo to another app.
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -8603,10 +9744,7 @@ impl App {
         let Some(view) = self.video_view.as_mut() else {
             return;
         };
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if with_ctrl_or_alt(key) {
             return;
         }
         match key.code {
@@ -8909,8 +10047,10 @@ impl App {
             || self.button_menu.is_some()
             || self.pin_menu.is_some()
             || self.pinned_menu.is_some()
+            || self.scheduled_menu.is_some()
             || self.media_menu.is_some()
             || self.timer_menu.is_some()
+            || self.mute_menu.is_some()
             || self.key_view.is_some()
             || self.photo_view.is_some()
             || self.video_view.is_some()
@@ -8958,6 +10098,22 @@ impl App {
                     .as_ref()
                     .is_some_and(|c| c.shown.elapsed() >= CONFIRM_GRACE && !c.cut) =>
             {
+                self.check_scheduled_confirm();
+                // It stays up until it can go or `n` drops it: a recording
+                // can't be made again.
+                if let Some(why) = self.confirm_refused() {
+                    self.status = Some(why);
+                    return;
+                }
+                // The list on its way may have more that would go out with it.
+                let sends = |c: &Confirm| matches!(c.action, Confirmed::SendScheduled { .. });
+                if self.confirm.as_ref().is_some_and(sends)
+                    && self.scheduled_menu.as_ref().is_some_and(|m| m.waiting)
+                {
+                    self.status =
+                        Some(lang::t("The list is loading again: press y in a moment").into());
+                    return;
+                }
                 if let Some(confirm) = self.confirm.take() {
                     match confirm.action {
                         Confirmed::OpenFile(path) => {
@@ -9027,6 +10183,14 @@ impl App {
                             let since = SystemTime::now();
                             self.opening_web_app = Some(since);
                             self.tg.open_web_app(chat_id, topic, bot, url, since);
+                        }
+                        Confirmed::CancelScheduled { chat_id, row } => {
+                            self.tg.delete_message(chat_id, row.id, true)
+                        }
+                        Confirmed::SendScheduled { chat_id, row, .. } => {
+                            self.tg.send_scheduled_now(chat_id, row.id);
+                            self.sending_scheduled.push((chat_id, row));
+                            self.status = Some(lang::t("Sending…").into());
                         }
                     }
                 }
@@ -9138,6 +10302,33 @@ impl App {
     /// comments beside it, which are messages of the discussion group.
     fn shown_of(&mut self, chat_id: i64) -> impl Iterator<Item = &mut OpenChat> {
         self.shown().filter(move |o| o.chat_id == chat_id)
+    }
+
+    /// Your message `old_id` was sent, or failed, and is `message` now. The
+    /// pane it's in takes it even if it didn't know it was sending: TDLib's
+    /// pages leave those out in a forum's General topic, opened again.
+    fn replace_shown(&mut self, old_id: i64, message: tdlib_rs::types::Message) {
+        let chat_id = message.chat_id;
+        let thread = crate::comments::thread_of(&message);
+        let in_comments = (self.comments.as_ref()).is_some_and(|c| c.takes(chat_id, thread));
+        let forum = self.forum.as_ref().filter(|f| f.chat_id == chat_id);
+        let topic = forum.map(|f| f.topic_of(&message));
+        for open in self.shown_of(chat_id) {
+            let here = match open.thread {
+                Some(_) => in_comments,
+                None => !in_comments && (open.topic.is_none() || open.topic == topic),
+            };
+            // A scheduled one is in no history yet.
+            let known = open.replace(old_id, &message);
+            if !known && here && message.scheduling_state.is_none() {
+                open.put(message.clone());
+            }
+        }
+        for pane in [Pane::Chat, Pane::Comments] {
+            if self.pane(pane).is_some_and(|o| o.chat_id == chat_id) {
+                self.load_missed(pane);
+            }
+        }
     }
 
     /// What the replies shown answer, where it isn't loaded: asked of TDLib
@@ -9294,7 +10485,7 @@ impl App {
                     if let Some(kept) = kept {
                         self.tg.close_chat(kept);
                     }
-                    self.tg.open_chat(group);
+                    self.open_in_tdlib(group);
                 }
                 self.load(Pane::Comments, Page::Latest);
             }
@@ -9322,10 +10513,10 @@ impl App {
             open.as_files = unsent.as_files && !open.attachments.is_empty();
             // Answering it again only if it's still there, and nothing else was picked.
             if open.reply.is_none()
-                && let Some(id) = unsent.reply_to
-                && let Some(msg) = open.messages.get(&id)
+                && let Some(reply) = unsent.reply_to
+                && let Some(msg) = open.messages.get(&reply.id)
             {
-                open.reply = Some(Replied::new(id, msg));
+                open.reply = Some(Replied::quoting(reply.id, msg, reply.quote));
             }
         });
         let given = given.is_some();
@@ -9351,7 +10542,9 @@ impl App {
         let photo = self.photo_view.as_mut();
         let video = self.video_view.as_mut();
         let inline = self.inline_video.as_mut();
+        let scheduled = self.confirm.as_mut().and_then(|c| c.action.scheduled());
         let open = [
+            scheduled.map(|(chat, row)| (chat, &mut row.id)),
             select.map(|s| (s.chat_id, &mut s.message_id)),
             photo.map(|p| (p.chat_id, &mut p.message_id)),
             video.map(|v| (v.chat_id, &mut v.message_id)),
@@ -9362,11 +10555,14 @@ impl App {
                 *message = id;
             }
         }
+        if let Some(menu) = self.scheduled_menu.as_mut() {
+            menu.renumber(chat_id, old_id, id);
+        }
     }
 
     /// `v`: the text of the message under the cursor in a popup, to select
-    /// part of it with vim's motions and copy that. In an album, the photo
-    /// sent with the caption, as for `e`.
+    /// part of it with vim's motions and copy that, or reply quoting it. In
+    /// an album, the photo sent with the caption, as for `e`.
     fn open_text_select(&mut self) {
         let Some(open) = self.focused_mut() else {
             return;
@@ -9389,7 +10585,8 @@ impl App {
     }
 
     /// The `v` popup: vim's motions move the cursor, `v` starts or drops a
-    /// selection, and `y` copies it and closes the popup.
+    /// selection, `y` copies it and closes the popup, and `r` replies
+    /// quoting it.
     fn on_select_key(&mut self, key: KeyEvent, ctrl: bool) {
         let Some(select) = self.text_select.as_mut() else {
             return;
@@ -9399,7 +10596,7 @@ impl App {
             return;
         }
         match key.code {
-            _ if ctrl => {}
+            KeyCode::Char(_) if with_ctrl_or_alt(key) => {}
             KeyCode::Char('v') => select.toggle(),
             KeyCode::Esc if select.selecting() => select.cancel(),
             KeyCode::Esc | KeyCode::Char('q') => self.text_select = None,
@@ -9412,6 +10609,7 @@ impl App {
                     self.status = Some(lang::t("Nothing selected: v starts a selection").into())
                 }
             },
+            KeyCode::Char('r') => self.reply_quoting_selection(),
             _ => {}
         }
     }
@@ -9526,7 +10724,10 @@ impl App {
                 self.status = Some(lang::t("Files can't be added to an edit").into());
                 false
             }
-            Some(_) => true,
+            Some(open) => {
+                let chat_id = open.chat_id;
+                !self.refused(chat_id, What::ATTACHED)
+            }
         }
     }
 
@@ -9538,6 +10739,8 @@ impl App {
         if !self.can_attach() {
             return 0;
         }
+        // Where only photos go, nothing else can be made one.
+        let no_files = (self.focused()).and_then(|o| self.cant_send(o.chat_id, &[What::File]));
         let (writing, here) = (self.writing(), self.focused_pane());
         let Some(open) = pane_of(&mut self.open, &mut self.comments, here) else {
             return 0;
@@ -9545,6 +10748,9 @@ impl App {
         let mut added = 0;
         for path in paths {
             match self.clipboard.attachment(&path) {
+                Ok(file) if no_files.is_some() && file.sent_as(false) == attach::Kind::File => {
+                    self.status = no_files.clone();
+                }
                 Ok(attachment) => {
                     open.attachments.push(attachment);
                     added += 1;
@@ -9562,12 +10768,32 @@ impl App {
 
     /// A paste into the chat (Cmd-V, or files dropped on the window). Paths
     /// to files are attached, which Ctrl-z undoes; other text is typed in
-    /// Insert mode. While editing, it's all text.
+    /// Insert mode. While editing, it's all text, as paths are while you
+    /// write where one of them can't go, not even a photo as a file, which
+    /// the status bar says.
     fn on_paste(&mut self, text: String) {
         let editing = self.focused().is_some_and(|o| o.editing.is_some());
         if !editing && let Some(paths) = attach::pasted_paths(&text) {
-            self.attach(paths, Some(text));
-            return;
+            let writing = self.focused().filter(|_| self.focus.is_insert());
+            let why = writing.and_then(|open| {
+                // Where files go, so does a photo, with Ctrl-t.
+                let no_files = self.cant_send(open.chat_id, &[What::File])?;
+                let neither = self.cant_send(open.chat_id, What::ATTACHED);
+                neither.or_else(|| {
+                    let mut files =
+                        (paths.iter()).filter_map(|path| self.clipboard.attachment(path).ok());
+                    files
+                        .any(|file| file.sent_as(false) == attach::Kind::File)
+                        .then_some(no_files)
+                })
+            });
+            if why.is_none() {
+                self.attach(paths, Some(text));
+                return;
+            }
+            self.status = why;
+            // Nor is a path sent to Telegram as a sticker search.
+            self.stickers = None;
         }
         // In a secret chat, a paste meant for the message isn't sent to
         // Telegram's servers as a sticker search: it goes in the message.
@@ -9602,6 +10828,10 @@ impl App {
         let Some(open) = self.focused() else {
             return;
         };
+        let (chat_id, editing) = (open.chat_id, open.editing.is_some());
+        if !editing && self.refused(chat_id, What::WRITTEN) {
+            return;
+        }
         // Over SSH the system clipboard is the other computer's. The
         // terminal's own paste brings the user's, as a bracketed paste.
         if self.clipboard.remote {
@@ -9611,8 +10841,10 @@ impl App {
             );
             return;
         }
-        self.clipboard.paste(open.destination());
-        self.pasting = true;
+        if let Some(place) = self.focused().map(OpenChat::destination) {
+            self.clipboard.paste(place);
+            self.pasting = true;
+        }
     }
 
     fn on_pasted(&mut self, pasted: Pasted) {
@@ -9654,6 +10886,12 @@ impl App {
                 self.attach(vec![path], None);
             }
             Ok(Paste::Text(text)) => {
+                // You may have been muted while it was read.
+                let open = self.focused().filter(|o| o.editing.is_none());
+                let chat_id = open.map(|o| o.chat_id);
+                if chat_id.is_some_and(|id| self.refused(id, What::WRITTEN)) {
+                    return;
+                }
                 self.focus = self.writing();
                 self.on_paste(text);
             }
@@ -10010,8 +11248,8 @@ impl App {
         }
     }
 
-    /// The page before the oldest message loaded in `pane`, or its newest
-    /// page with none loaded, as one that failed.
+    /// The page before the oldest message loaded in `pane`, or its first
+    /// page with none loaded: that one failed, or they were deleted.
     fn load_older_messages(&mut self, pane: Pane) {
         let Some(open) = self.pane_mut(pane) else {
             return;
@@ -10019,12 +11257,12 @@ impl App {
         if open.loading.is_some() || open.all_loaded {
             return;
         }
-        let page = open.oldest_id().map_or(Page::Latest, Page::Older);
+        let page = (open.oldest_id()).map_or_else(|| open.first_page(), Page::Older);
         self.load(pane, page);
     }
 
-    /// Only needed after jumping to an old message, or once too many came
-    /// in to take them all.
+    /// The page after the newest message loaded in `pane`, unless those
+    /// loaded reach the chat's newest.
     fn load_newer_messages(&mut self, pane: Pane) {
         let Some(open) = self.pane_mut(pane) else {
             return;
@@ -10038,26 +11276,48 @@ impl App {
         self.load(pane, Page::Newer(newest));
     }
 
+    /// With few messages loaded in `pane`, the page before them, or the one
+    /// after if nothing's before.
+    fn load_more_if_few(&mut self, pane: Pane) {
+        if (self.pane(pane)).is_some_and(|open| open.messages.len() < MIN_LOADED) {
+            self.load_older_messages(pane);
+            self.load_newer_messages(pane);
+        }
+    }
+
     /// Asks for `page` of what `pane` shows, which the answer is then kept
     /// for ([`App::on_history`]).
     fn load(&mut self, pane: Pane, page: Page) {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
+        // In place of a chat's first page, only what has arrived is loaded.
+        let first = open.loading == Some(Page::Latest) || open.messages.is_empty();
+        if matches!(page, Page::Around(_)) {
+            open.to_newest = false;
+            if first {
+                open.unload();
+            }
+        }
         open.loading = Some(page);
-        let (chat_id, topic) = open.destination();
-        self.tg.load_history(chat_id, topic, page, HISTORY_PAGE);
+        open.other_side = false;
+        let place = open.destination();
+        self.history_asked = self.history_asked.wrapping_add(1);
+        let asked = self.history_asked;
+        if let Some(open) = self.pane_mut(pane) {
+            open.asked = asked;
+        }
+        self.tg.load_history(place, page, asked, HISTORY_PAGE);
     }
 
     fn move_message_cursor(&mut self, pane: Pane, delta: isize) {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
-        // Moved by hand: no page loading later takes the cursor away.
-        open.unread_after = None;
+        open.moved_by_hand();
         // `G` goes to the real newest message, not the newest loaded one.
-        if delta == isize::MAX && (!open.at_newest || matches!(open.loading, Some(Page::Around(_))))
-        {
+        let elsewhere = !open.at_newest || matches!(open.loading, Some(Page::Around(_)));
+        if delta == isize::MAX && (elsewhere || open.finding_unread()) {
             self.jump_to_newest(pane);
             return;
         }
@@ -10080,8 +11340,7 @@ impl App {
         let Some(open) = self.pane_mut(pane) else {
             return;
         };
-        // Moved by hand: no page loading later takes the cursor away.
-        open.unread_after = None;
+        open.moved_by_hand();
         let Some((top, bottom)) = open.scroll_lines(lines) else {
             return;
         };
@@ -10188,15 +11447,72 @@ impl App {
         self.tg.pin_chat(self.chats.shown(), chat_id, !pinned);
     }
 
-    /// `m` in the list: mutes the selected chat for good, or unmutes it, on
-    /// Telegram.
+    /// Before each frame: the list as it is now, the cursor on a chat in it.
+    fn follow_the_list(&mut self) {
+        self.chats.refresh();
+        if self
+            .selected
+            .is_none_or(|id| !self.chats.ids().contains(&id))
+        {
+            self.selected = self.chats.ids().first().copied();
+        }
+    }
+
+    /// `m` in the list: unmutes the selected chat, or asks how long to
+    /// mute it for, on Telegram.
     fn toggle_mute(&mut self) {
         let Some(chat_id) = self.selected else {
             return;
         };
-        let mute = !self.chats.muted(chat_id);
-        if let Some(settings) = self.chats.with_mute(chat_id, mute) {
-            self.tg.set_notifications(chat_id, settings);
+        // TDLib refuses it.
+        if self.chats.is_saved(chat_id) {
+            self.status = Some(lang::t("Notifications of Saved Messages can't be changed").into());
+        } else if self.chats.muted(chat_id) {
+            self.mute(chat_id, 0);
+        } else {
+            self.mute_menu = Some(MuteMenu::new(chat_id));
+        }
+    }
+
+    /// Mutes a chat for `mute_for` seconds; 0 unmutes it. TDLib then sends
+    /// `updateChatNotificationSettings`, and again once the mute runs out.
+    fn mute(&mut self, chat_id: i64, mute_for: i32) {
+        let Some(settings) = self.chats.with_mute(chat_id, mute_for) else {
+            return;
+        };
+        self.tg.set_notifications(chat_id, settings.clone());
+        // Kept at once, so `m` again before TDLib answers undoes this one.
+        self.chats.set_notifications(chat_id, settings);
+        if mute_for > 0 && mute_for != crate::chats::MUTE_FOREVER {
+            let now = chrono::Local::now();
+            let when = schedule::describe(now.timestamp() as i32 + mute_for, &now);
+            let chat = one_line(self.chats.title(chat_id).unwrap_or_default());
+            let words = lang::f(
+                "Muted until {when}: {chat}",
+                &[("when", &when), ("chat", &chat)],
+            );
+            self.status = Some(words);
+        }
+    }
+
+    /// The `m` popup takes all keys while it's up.
+    fn on_mute_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.mute_menu.as_mut() else {
+            return;
+        };
+        let last = MUTE_FOR.len() - 1;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => menu.selected = (menu.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Char('g') => menu.selected = 0,
+            KeyCode::Char('G') => menu.selected = last,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let (chat_id, mute_for) = menu.choice();
+                self.mute_menu = None;
+                self.mute(chat_id, mute_for);
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'h') => self.mute_menu = None,
+            _ => {}
         }
     }
 
@@ -10275,8 +11591,7 @@ impl App {
                 Some(lang::t("Polls go to groups, channels, bots and Saved Messages").into());
             return;
         }
-        if self.chats.read_only(open.chat_id) {
-            self.status = Some(lang::t("Only the channel's admins post in it").into());
+        if self.refused(open.chat_id, &[What::Poll]) {
             return;
         }
         self.open_poll_prompt(PollStep::Question, PollDraft::default());
@@ -10305,7 +11620,12 @@ impl App {
         let next = match step {
             PollStep::Question => draft.set_question(query),
             PollStep::Answer => draft.add_answer(query),
-            PollStep::Flags => match PollFlags::parse(query, channel) {
+            PollStep::Flags => match PollFlags::parse(query, channel).and_then(|flags| {
+                // You may have been muted while you typed it.
+                let open = self.open.as_ref();
+                let why = open.and_then(|o| self.cant_send(o.chat_id, &[What::Poll]));
+                why.map_or(Ok(flags), Err)
+            }) {
                 Ok(flags) => {
                     if let Some(open) = &self.open {
                         self.tg.send_poll(
@@ -10834,6 +12154,17 @@ fn login_screen(step: LoginStep) -> Screen {
     Screen::Login(Box::new(Login::new(step)))
 }
 
+/// Telegram didn't take what `message`, which wasn't sent, quotes.
+fn quote_refused(message: &Message) -> bool {
+    matches!(&message.sending_state,
+        Some(tdlib_rs::enums::MessageSendingState::Failed(f)) if f.need_another_reply_quote)
+}
+
+/// A reply's quote was dropped, as its message was edited.
+fn quote_dropped() -> String {
+    lang::t("The message you're quoting changed: replying without a quote").into()
+}
+
 /// [`App::pane_mut`], borrowing only these fields of the app, so the
 /// others can be used alongside.
 fn pane_of<'a>(
@@ -10851,6 +12182,18 @@ pub fn new_composer() -> TextArea<'static> {
     let mut composer = TextArea::default();
     composer.set_cursor_line_style(Style::default());
     composer
+}
+
+/// What the status bar says when there's no message `ask` could go to.
+fn none_found(ask: Mentions) -> &'static str {
+    match ask {
+        Mentions::Unread | Mentions::Before(0) => lang::t("Nobody mentioned you here"),
+        Mentions::Before(_) => lang::t("No older mentions"),
+        Mentions::After(_) => lang::t("No newer mentions"),
+        Mentions::Reactions | Mentions::ReactedBefore(0) => lang::t("Nobody reacted to you here"),
+        Mentions::ReactedBefore(_) => lang::t("No older reactions"),
+        Mentions::ReactedAfter(_) => lang::t("No newer reactions"),
+    }
 }
 
 /// Where the code went, to end "Telegram sent a code …".
@@ -11080,7 +12423,7 @@ mod tests {
             "h goes to the chat, on the left"
         );
         // Wide enough for every hint.
-        let status = screen_of(&mut app, 340).pop().unwrap();
+        let status = screen_of(&mut app, 360).pop().unwrap();
         assert!(
             status.contains("l back") && !status.contains("h back"),
             "{status}"
@@ -11347,8 +12690,13 @@ mod tests {
         let menu = app.react_menu.as_ref().expect("still up");
         assert_eq!(menu.query.as_deref(), Some("e"));
         assert_eq!(menu.selected, 0, "not moved");
-        // Out of the search, its keys work as before.
+        // Out of the search too; there its keys work as before without Ctrl.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('X'), ctrl_shift);
+        press(&mut app, KeyCode::Char('X'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        let menu = app.react_menu.as_ref().expect("still up");
+        assert_eq!(menu.selected, 0, "not moved");
         press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.react_menu.is_none());
     }
@@ -13215,6 +14563,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Older(1),
+            asked: app.history_asked,
             messages: Some(Vec::new()),
         });
         let comments = app.comments.as_mut().unwrap();
@@ -13292,6 +14641,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Latest,
+            asked: app.history_asked,
             messages: Some(comments),
         });
         (channel, post)
@@ -13299,16 +14649,21 @@ mod tests {
 
     /// A comment in thread 9 of group -500 answering message `to` there.
     fn comment_to(id: i64, to: i64, text: &str) -> tdlib_rs::types::Message {
+        answer(-500, id, to, text)
+    }
+
+    /// Message `id` of a chat, answering message `to` there.
+    fn answer(chat_id: i64, id: i64, to: i64, text: &str) -> tdlib_rs::types::Message {
         use tdlib_rs::{enums, types};
         types::Message {
             reply_to: Some(enums::MessageReplyTo::Message(
                 types::MessageReplyToMessage {
-                    chat_id: -500,
+                    chat_id,
                     message_id: to,
                     ..Default::default()
                 },
             )),
-            ..tdlib_text(-500, id, text)
+            ..tdlib_text(chat_id, id, text)
         }
     }
 
@@ -13684,16 +15039,17 @@ mod tests {
             message_id: post,
             thread: Ok((-500, 9)),
         });
-        let failed = |page| TgEvent::History {
+        let failed = |app: &App, page| TgEvent::History {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page,
+            asked: app.history_asked,
             messages: None,
         };
         // Writing one meanwhile, which can still be sent.
         press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
-        app.on_tg(failed(Page::Latest));
+        app.on_tg(failed(&app, Page::Latest));
         assert_eq!(app.focus, Focus::CommentInput, "the keys stay in their box");
         let comments = app.comments.as_ref().expect("still up");
         assert_eq!(comments.open.composer.lines(), ["o"]);
@@ -13707,7 +15063,7 @@ mod tests {
         // An older page that fails leaves them up, to be asked for again.
         open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
         app.comments.as_mut().unwrap().open.loading = Some(Page::Older(1));
-        app.on_tg(failed(Page::Older(1)));
+        app.on_tg(failed(&app, Page::Older(1)));
         let comments = app.comments.as_ref().expect("still up");
         assert_eq!(comments.open.loading, None);
     }
@@ -13829,6 +15185,7 @@ mod tests {
             chat_id: -500,
             topic: Some(Topic::Thread(9)),
             page: Page::Older(5),
+            asked: app.history_asked,
             messages: Some(Vec::new()),
         });
         assert_eq!(loading(&app), None, "none older");
@@ -14230,7 +15587,7 @@ mod tests {
     fn a_message_telegram_refuses_goes_back_where_it_was_written() {
         let mut app = test_app("refused");
         let chat = app.open.as_ref().unwrap().chat_id;
-        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "message here")]);
         let refused = |chat_id, topic, text: &str| TgEvent::Refused {
             chat_id,
             topic,
@@ -14284,7 +15641,14 @@ mod tests {
             }),
             why: "CHAT_SEND_MEDIA_FORBIDDEN".into(),
         };
-        app.on_tg(files(Some(1)));
+        let quote = crate::tg::Quote {
+            text: crate::tg::plain("message".into()),
+            position: 0,
+        };
+        app.on_tg(files(Some(Reply {
+            id: 1,
+            quote: Some(quote.clone()),
+        })));
         let comments = &app.comments.as_ref().unwrap().open;
         assert_eq!(in_comments(&app), "the caption");
         let names: Vec<&str> = comments
@@ -14295,15 +15659,15 @@ mod tests {
         assert_eq!(names, ["tuigram-test-refused.txt"]);
         assert!(comments.as_files, "as Ctrl-t had them");
         assert_eq!(
-            comments.reply.as_ref().map(|r| r.id),
-            Some(1),
-            "answering what it did"
+            comments.reply.as_ref().map(|r| (r.id, r.quote.clone())),
+            Some((1, Some(quote))),
+            "answering what it did, quoting what it quoted"
         );
         // A reply to a message no longer there is dropped.
         let comments = &mut app.comments.as_mut().unwrap().open;
         (comments.composer, comments.attachments) = (new_composer(), Vec::new());
         comments.reply = None;
-        app.on_tg(files(Some(77)));
+        app.on_tg(files(Some(Reply::to(77))));
         let comments = &app.comments.as_ref().unwrap().open;
         assert_eq!(in_comments(&app), "the caption");
         assert!(comments.reply.is_none());
@@ -14856,7 +16220,7 @@ mod tests {
         open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
         screen_rows(&mut app, 100);
         assert!(app.comments_popup());
-        let moving = |app: &mut App| app.motion.next_frame(Instant::now(), None).is_some();
+        let moving = |app: &mut App| app.next_frame(Instant::now()).is_some();
         assert!(!moving(&mut app), "as their pane, nothing fades");
         press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         screen_rows(&mut app, 100);
@@ -15318,9 +16682,18 @@ mod tests {
         crate::tg::quiet();
         let mut app = test_app("drafts-elsewhere");
         let (here, other) = two_chats(&app);
-        // Written on the phone while the chat is open here.
+        // Written on the phone while the chat is open here, quoting part
+        // of message 7.
+        let quote = crate::tg::Quote {
+            text: crate::tg::plain("the old station".into()),
+            position: 8,
+        };
+        let reply = Reply {
+            id: 7,
+            quote: Some(quote.clone()),
+        };
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(reply.clone())));
         app.open_chat(other);
         assert_eq!(draft_text(&app, here), Some("from my phone"));
         // Opened again, it's in the composer, answering its message once
@@ -15331,10 +16704,37 @@ mod tests {
             "from my phone"
         );
         let open = app.open.as_ref().unwrap();
-        assert_eq!((open.draft_reply, open.reply.is_none()), (Some(7), true));
+        assert_eq!(
+            (open.draft_reply.clone(), open.reply.is_none()),
+            (Some(reply.clone()), true)
+        );
         // Left before the answer came, it still answers it.
         app.open_chat(other);
-        assert_eq!(app.chats.draft(here).and_then(|d| d.reply_to), Some(7));
+        assert_eq!(
+            app.chats.draft(here).and_then(|d| d.reply_to.clone()),
+            Some(reply)
+        );
+        // Once it comes, the bar shows the part quoted.
+        app.open_chat(here);
+        let answered = tdlib_text(here, 7, "meet at the old station at five");
+        app.on_draft_reply((here, None), 7, Some(answered));
+        let shown = app.open.as_ref().unwrap().reply.as_ref().expect("shown");
+        assert_eq!(shown.quote, Some(quote));
+        assert_eq!(shown.line(), "the old station");
+        assert_eq!(app.status, None);
+
+        // Edited while the chat was closed: the words are no longer there.
+        app.open_chat(other);
+        app.open_chat(here);
+        let edited = tdlib_text(here, 7, "meet at the new station at five");
+        app.on_draft_reply((here, None), 7, Some(edited));
+        let open = app.open.as_ref().unwrap();
+        let shown = open.reply.as_ref().expect("still a reply");
+        assert_eq!((shown.id, shown.quote.as_ref()), (7, None));
+        assert!(shown.unquoted, "the bar says so");
+        assert_eq!(open.written(), open.draft, "nobody touched the draft");
+        let status = app.status.take().expect("says so");
+        assert!(status.contains("without a quote"), "{status}");
     }
 
     #[test]
@@ -15344,14 +16744,14 @@ mod tests {
         let none = KeyModifiers::NONE;
         let (here, other) = two_chats(&app);
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(Reply::to(7))));
         app.open_chat(other);
         app.open_chat(here);
         app.focus = Focus::Messages;
         // `r` on another message while message 7 is still being fetched,
         // then that reply cancelled: nothing shows over the composer.
         let open = app.open.as_mut().unwrap();
-        assert_eq!(open.draft_reply, Some(7));
+        assert_eq!(open.draft_reply, Some(Reply::to(7)));
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         let another = 2;
         open.selected = Some(another);
@@ -15368,17 +16768,17 @@ mod tests {
         // next message won't once it comes.
         app.open_chat(other);
         app.chats
-            .keep_draft(here, Draft::new("from my phone", Some(7)));
+            .keep_draft(here, Draft::new("from my phone", Some(Reply::to(7))));
         app.open_chat(here);
         let open = app.open.as_mut().unwrap();
-        assert_eq!(open.draft_reply, Some(7));
+        assert_eq!(open.draft_reply, Some(Reply::to(7)));
         assert_eq!(open.take_reply(), None);
         assert_eq!(open.draft_reply, None);
         // A reply that's shown is sent.
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         open.selected = Some(2);
         press(&mut app, KeyCode::Char('r'), none);
-        assert_eq!(app.open.as_mut().unwrap().take_reply(), Some(2));
+        assert_eq!(app.open.as_mut().unwrap().take_reply(), Some(Reply::to(2)));
     }
 
     #[test]
@@ -15405,6 +16805,7 @@ mod tests {
             chat_id,
             topic: None,
             message_id,
+            opening: false,
         };
         let mut jumps = Jumps::default();
         jumps.leave(at(1, None));
@@ -15562,8 +16963,14 @@ mod tests {
             .keys()
             .copied()
             .collect();
-        app.open.as_mut().unwrap().loading = Some(Page::Around(1));
+        // The page it was opening with says nothing: nobody jumped.
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.unread_line) = (Some(Page::Around(1)), Some(0));
+        app.status = None;
         app.on_history((chat, topic), Page::Around(1), Some(Vec::new()));
+        assert_eq!(app.status, None);
+        app.open.as_mut().unwrap().loading = Some(Page::Around(77));
+        app.on_history((chat, topic), Page::Around(77), Some(Vec::new()));
         let after: Vec<i64> = app
             .open
             .as_ref()
@@ -15573,6 +16980,7 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(before, after);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
         assert_eq!(
             app.status.as_deref(),
             Some("That message isn't in this topic")
@@ -16841,6 +18249,7 @@ mod tests {
             chat_id: other,
             topic: None,
             message_id: None,
+            opening: false,
         };
         app.jumps.leave(elsewhere);
         for key in ['o', 'i'] {
@@ -17248,6 +18657,764 @@ mod tests {
         );
     }
 
+    /// Message `at` of 60 in another chat, saying `text` among one-line
+    /// others, landed on: its page has come.
+    fn gone_to(tag: &str, at: i64, text: &str) -> App {
+        let mut app = test_app(tag);
+        let there = tdlib_text(another_chat(&app), 1000 + at, text);
+        app.enter_chat(there.chat_id);
+        app.focus = Focus::Messages;
+        app.land(Pane::Chat, there.id, Light::Bubble("tokyo".into()));
+        its_page_comes(&mut app, there);
+        app
+    }
+
+    /// A chat that isn't open, nor a forum or Saved Messages.
+    fn another_chat(app: &App) -> i64 {
+        let open = app.open.as_ref().unwrap().chat_id;
+        (app.chats.ids().iter().copied())
+            .find(|&id| id != open && !app.chats.is_forum(id) && !app.chats.is_saved(id))
+            .unwrap()
+    }
+
+    /// The page round `there`, gone to among 1001 to 1060, comes after a
+    /// frame drawn while it was on its way.
+    fn its_page_comes(app: &mut App, there: tdlib_rs::types::Message) {
+        screen(app);
+        let (chat_id, id) = (there.chat_id, there.id);
+        let mut page = page_of(chat_id, 1001..=1060).unwrap();
+        page[id as usize - 1001] = there;
+        app.on_history((chat_id, None), Page::Around(id), Some(page));
+    }
+
+    /// The rows inside the history's border, and what's lit in the search
+    /// color.
+    fn history_and_lit(app: &mut App) -> (Vec<String>, String) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let pane = app.mouse.history;
+        let rows = (pane.y + 1..pane.bottom() - 1)
+            .map(|y| {
+                (pane.x..pane.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let lit = (buf.content().iter())
+            .filter(|c| c.bg == app.colors.search)
+            .map(|c| c.symbol())
+            .collect();
+        (rows, lit)
+    }
+
+    /// The history row "Tokyo" is on, and how many rows there are.
+    fn tokyo_row(app: &mut App) -> (usize, usize) {
+        let (rows, _) = history_and_lit(app);
+        let at = rows.iter().position(|r| r.contains("Tokyo"));
+        (at.unwrap_or_else(|| panic!("{rows:#?}")), rows.len())
+    }
+
+    #[test]
+    fn a_message_landed_on_stays_in_the_middle_until_the_view_moves() {
+        let mut app = gone_to("landed-middle", 30, "Landing in Tokyo at nine");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+
+        // The wheel scrolls from there, rather than being pulled back.
+        app.open.as_mut().unwrap().scroll_lines(3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+
+        // The next message is in view already, so a key moves only the cursor.
+        let mut app = gone_to("landed-middle-key", 30, "Landing in Tokyo at nine");
+        let (at, _) = tokyo_row(&mut app);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(tokyo_row(&mut app).0, at);
+        assert!(app.open.as_ref().unwrap().landed.is_none());
+    }
+
+    #[test]
+    fn a_message_landed_on_in_an_album_is_the_one_in_the_middle() {
+        // Photos share a bubble, here taller than the pane; files, here in
+        // an album that isn't, have one each.
+        for (photos, first) in [(true, 1001), (false, 1040)] {
+            let mut app = gone_to("landed-album", 45, "");
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in open
+                .messages
+                .range_mut(first..=1045 + 5 * i64::from(photos))
+            {
+                msg.album = 7;
+                msg.preview = photos.then_some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+            }
+            screen(&mut app);
+            let (rows, _) = history_and_lit(&mut app);
+            let open = app.open.as_ref().unwrap();
+            let spans = &open.layout.as_ref().unwrap().spans;
+            let span = |id| *spans.iter().find(|(m, ..)| *m == id).unwrap();
+            let album = span(1045).2 - span(first).1;
+            assert_eq!(album > rows.len(), photos, "{album} rows");
+            let anchor = open.scroll.unwrap();
+            let top = span(anchor.msg_id).1 + anchor.offset;
+            let (_, start, end) = span(1045);
+            let middle = ((start + end) / 2).checked_sub(top).unwrap();
+            assert!(middle.abs_diff(rows.len() / 2) <= 2, "row {middle}");
+        }
+    }
+
+    #[test]
+    fn a_message_to_land_on_that_could_not_be_loaded_leaves_the_view_alone() {
+        let mut app = gone_to("landed-refused-far", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 5, Light::Bubble(String::new()));
+        app.on_history((chat_id, None), Page::Around(5), None);
+        history_and_lit(&mut app);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, None);
+        assert_eq!(open.selected, Some(1030));
+        assert!(open.landed.is_none());
+    }
+
+    #[test]
+    fn lines_pasted_into_the_picker_stay_apart_however_the_terminal_ends_them() {
+        for pasted in ["trip\nplans", "trip\rplans", "trip\r\nplans"] {
+            let mut app = test_app("picker-lines");
+            press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+            app.on_terminal_event(Event::Paste(pasted.into()));
+            assert_eq!(app.picker.as_ref().unwrap().query, "trip plans");
+        }
+    }
+
+    #[test]
+    fn ctrl_o_to_a_chat_left_while_it_was_opening_reads_nothing_unseen() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("jump-while-opening");
+            let chat_id = place.0;
+            app.chats.set_unread(chat_id, 200);
+            app.chats.set_read_inbox(chat_id, 1300);
+            let mut open = OpenChat::new(chat_id);
+            open.open_at_unread(1300);
+            app.show_messages(open);
+            app.on_history(place, Page::Around(1300), None);
+            if by_gu {
+                app.go_to_unread();
+            } else {
+                let here = app.here().unwrap();
+                app.jumps.leave(here);
+                app.land(Pane::Chat, 400, Light::Bubble(String::new()));
+                app.on_history(place, Page::Around(400), page_of(chat_id, 380..=440));
+            }
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+            assert_eq!(
+                app.open.as_ref().unwrap().loading,
+                Some(Page::Around(1300)),
+                "back to the first unread one, gu: {by_gu}"
+            );
+            app.on_history(place, Page::Around(1300), page_of(chat_id, 1290..=1340));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.seen), (Some(1301), 0));
+        }
+    }
+
+    #[test]
+    fn ctrl_o_to_where_you_followed_the_newest_goes_to_the_newest() {
+        let (mut app, place) = just_opened("jump-from-newest");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        // Where "Unread messages" shows, all read since.
+        app.open.as_mut().unwrap().unread_line = Some(1030);
+        let here = app.here().unwrap();
+        app.jumps.leave(here);
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.open.as_mut().unwrap().seen = 1060;
+        // Again before its page lands, too.
+        for key in ['o', 'i', 'o'] {
+            press(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let want = match key {
+                'o' => Page::Latest,
+                _ => Page::Around(400),
+            };
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(want));
+        }
+        // A newest page that begins past "Unread messages" is it all the
+        // same, with TDLib's count still from before they were read, too.
+        app.chats.set_unread(place.0, 30);
+        app.on_history(place, Page::Latest, page_of(place.0, 1041..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.newest_id(), open.selected), (Some(1060), None));
+    }
+
+    #[test]
+    fn moving_in_a_chat_with_nothing_loaded_yet_does_not_get_it_read_unseen() {
+        for wheel in [false, true] {
+            // Refused, or with nothing read yet and its page on its way.
+            for read in [1300, 0] {
+                let (mut app, place) = just_opened("moved-while-empty");
+                let mut open = OpenChat::new(place.0);
+                open.open_at_unread(read);
+                app.show_messages(open);
+                if read > 0 {
+                    app.on_history(place, Page::Around(read), None);
+                }
+                match wheel {
+                    true => app.wheel_messages(Pane::Chat, 3),
+                    false => app.move_message_cursor(Pane::Chat, 1),
+                }
+                comes(&mut app, 2000);
+                let open = app.open.as_ref().unwrap();
+                let first = open.loading.unwrap();
+                let page = match read {
+                    0 => 1301..=1400,
+                    _ => 1290..=1390,
+                };
+                assert_eq!(first, open.first_page(), "wheel: {wheel}");
+                app.on_history(place, first, page_of(place.0, page));
+                app.mark_seen();
+                let open = app.open.as_ref().unwrap();
+                assert_eq!((open.selected, open.seen), (Some(1301), 0), "{read}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_chat_following_the_newest_isnt_opening_while_one_it_missed_loads() {
+        let (mut app, place) = just_opened("following-missed");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.unread_line, open.at_newest) = (Some(1030), false);
+        open.loading = Some(Page::Newer(1060));
+        assert!(!app.here().unwrap().opening);
+        app.open.as_mut().unwrap().loading = None;
+        assert!(!app.here().unwrap().opening, "nor once it's refused");
+    }
+
+    #[test]
+    fn a_chat_never_read_opens_at_its_very_first_message() {
+        let (mut app, place) = just_opened("never-read");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(0);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Around(1)));
+        app.on_history(place, Page::Around(1), page_of(place.0, 101..=125));
+        assert_eq!(loading(&app), Some(Page::Older(101)));
+        app.on_history(place, Page::Older(101), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.at_newest), (Some(101), false));
+    }
+
+    /// A chat whose last message read is 100, just opened with none unread:
+    /// a jump failed, and 200, 300 and 400 came before anything loaded.
+    fn came_after_a_failed_jump(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 50);
+        app.on_history(place, Page::Around(50), None);
+        for id in [200, 300, 400] {
+            comes(&mut app, id);
+        }
+        app.chats.set_unread(place.0, 3);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        (app, place)
+    }
+
+    #[test]
+    fn what_came_after_a_failed_jump_is_not_read_when_the_page_leaves_some_out() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump");
+        // TDLib may answer with only the last one.
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.seen, open.loading), (0, Some(Page::Around(100))));
+        let mut page = page_of(place.0, 100..=100).unwrap();
+        for id in [200, 300, 400] {
+            page.extend(page_of(place.0, id..=id).unwrap());
+        }
+        app.on_history(place, Page::Around(100), Some(page));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(200), 0));
+
+        // Back with Ctrl-o to where the newest was followed.
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump-back");
+        app.jumps.leave(Jump {
+            chat_id: place.0,
+            topic: None,
+            message_id: None,
+            opening: false,
+        });
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // `G` asks for the newest, whatever is before it.
+        let (mut app, place) = came_after_a_failed_jump("came-after-jump-g");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 400);
+    }
+
+    #[test]
+    fn what_came_after_a_failed_jump_is_not_read_after_an_empty_page_either() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)));
+
+        let (mut app, place) = came_after_a_failed_jump("came-after-empty-g");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Latest), "`G` asked for the newest");
+    }
+
+    #[test]
+    fn once_the_only_unread_message_is_deleted_the_newest_is_followed() {
+        let (mut app, place) = just_opened("only-unread-deleted");
+        let last = tdlib_text(place.0, 100, "read");
+        app.chats.set_last_message(place.0, Some(&last), &[]);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 61..=100));
+        let open = app.open.as_ref().unwrap();
+        let now = (open.selected, open.at_newest, open.unread_after);
+        assert_eq!(now, (None, true, None));
+    }
+
+    #[test]
+    fn a_page_that_ends_where_you_read_to_goes_on_to_the_newer_ones() {
+        let (mut app, place) = just_opened("ends-where-read");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 51..=100));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), page_of(place.0, 101..=150));
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(101));
+    }
+
+    #[test]
+    fn a_failed_first_jump_opens_past_what_was_read_since_unread_messages_showed() {
+        let (mut app, place) = just_opened("line-older-than-read");
+        app.open.as_mut().unwrap().unread_line = Some(50);
+        app.chats.set_unread(place.0, 3);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 20);
+        app.on_history(place, Page::Around(20), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)));
+    }
+
+    #[test]
+    fn a_click_on_a_message_is_where_you_went_not_the_first_unread_one() {
+        let (mut app, place) = just_opened("click-while-opening");
+        app.on_history(place, Page::Latest, page_of(place.0, 61..=100));
+        // With a page on its way to it, or not.
+        for loading in [None, Some(Page::Older(61)), Some(Page::Around(10))] {
+            let open = app.open.as_mut().unwrap();
+            (open.unread_after, open.loading) = (Some(10), loading);
+            app.click_message(Pane::Chat, 80);
+            if let Some(page) = loading {
+                app.on_history(place, page, page_of(place.0, 10..=60));
+            }
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.unread_after), (Some(80), None));
+        }
+    }
+
+    #[test]
+    fn a_refused_page_on_the_way_to_the_first_unread_message_reads_nothing() {
+        let on_the_way = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            (app, place)
+        };
+        // Moved down to the newest meanwhile, the cursor goes back up.
+        let (mut app, place) = on_the_way("way-refused");
+        app.move_message_cursor(Pane::Chat, 1000);
+        app.on_history(place, Page::Older(251), None);
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(251), 0));
+
+        // Moved elsewhere, it stays there.
+        let (mut app, place) = on_the_way("way-refused-moved");
+        app.move_message_cursor(Pane::Chat, 20);
+        app.on_history(place, Page::Older(251), None);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(271));
+
+        // A newer page refused, the older ones still load, moved or not.
+        for moved in [0, 3] {
+            let (mut app, place) = just_opened("way-newer-refused");
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            // Left out of the page, which was put together before it came.
+            comes(&mut app, 301);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            let loading = |app: &App| app.open.as_ref().unwrap().loading;
+            assert_eq!(loading(&app), Some(Page::Newer(300)));
+            for _ in 0..moved {
+                press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            }
+            app.on_history(place, Page::Newer(300), None);
+            assert_eq!(loading(&app), Some(Page::Older(251)), "moved {moved}");
+            assert!(app.open.as_ref().unwrap().finding_unread());
+            // Refused as well, it stops there, and the cursor is yours.
+            app.on_history(place, Page::Older(251), None);
+            let at = app.here().unwrap().message_id;
+            assert_eq!(at, (moved > 0).then_some(254), "moved {moved}");
+        }
+
+        // The other way round: moved once the older ones were refused.
+        let (mut app, place) = just_opened("way-both-refused");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 200..=205));
+        app.on_history(place, Page::Older(200), None);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(app.here().unwrap().message_id, None, "still on its way");
+        app.on_history(place, Page::Newer(205), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        assert_eq!(app.here().unwrap().message_id, Some(201));
+    }
+
+    #[test]
+    fn a_newest_page_after_a_failed_jump_is_used_if_it_leaves_nothing_out() {
+        let (mut app, place) = came_after_a_failed_jump("came-after-whole");
+        let mut page = page_of(place.0, 61..=100).unwrap();
+        for id in [200, 300, 400] {
+            page.extend(page_of(place.0, id..=id).unwrap());
+        }
+        app.on_history(place, Page::Latest, Some(page));
+        assert_eq!(app.open.as_ref().unwrap().messages.len(), 43);
+    }
+
+    #[test]
+    fn a_chat_counted_unread_only_once_open_still_opens_at_its_first_unread_message() {
+        let (mut app, place) = just_opened("counted-late");
+        app.chats.set_read_inbox(place.0, 100);
+        app.chats.set_unread(place.0, 3);
+        app.on_history(place, Page::Latest, page_of(place.0, 361..=400));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Around(100)));
+    }
+
+    #[test]
+    fn a_jump_that_fails_after_g_takes_back_that_you_asked_for_the_newest() {
+        let (mut app, place) = just_opened("g-then-jump");
+        app.jump_to_newest(Pane::Chat);
+        app.chats.set_read_inbox(place.0, 100);
+        app.jump_to_message(Pane::Chat, 50);
+        app.on_history(place, Page::Around(50), None);
+        comes(&mut app, 400);
+        app.chats.set_unread(place.0, 3);
+        app.on_history(place, Page::Latest, page_of(place.0, 400..=400));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.seen, open.loading), (0, Some(Page::Around(100))));
+    }
+
+    #[test]
+    fn a_short_chat_loads_older_messages_though_the_newer_ones_are_refused() {
+        let (mut app, place) = just_opened("newer-refused");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        app.on_history(place, Page::Around(100), page_of(place.0, 99..=100));
+        assert_eq!(loading(&app), Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), Some(Page::Older(99)));
+        // Not one after the other for as long as both are refused.
+        app.on_history(place, Page::Older(99), None);
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn with_what_was_loaded_deleted_a_refused_page_reads_nothing_unseen() {
+        let (mut app, place) = just_opened("deleted-and-refused");
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 96..=100));
+        let open = app.open.as_mut().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(100)));
+        open.messages.clear();
+        app.on_history(place, Page::Newer(100), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(100)), "not the newest page");
+    }
+
+    #[test]
+    fn a_cursor_moved_while_a_refused_page_loaded_is_where_you_are() {
+        // `j` on the way to the first unread message, or no key.
+        for (moved, here) in [(3, (Some(254), false)), (0, (None, true))] {
+            let (mut app, place) = just_opened("moved-and-refused");
+            app.chats.set_unread(place.0, 200);
+            app.chats.set_read_inbox(place.0, 100);
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+            for _ in 0..moved {
+                press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            }
+            assert!(app.here().unwrap().opening, "still on its way");
+            app.on_history(place, Page::Older(251), None);
+            let jump = app.here().unwrap();
+            assert_eq!((jump.message_id, jump.opening), here, "moved {moved}");
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "nothing read");
+        }
+    }
+
+    #[test]
+    fn a_chat_emptied_as_it_opens_isnt_asked_for_without_end() {
+        let (mut app, place) = just_opened("emptied");
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), Some(Vec::new()));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Latest));
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn the_first_unread_message_is_looked_for_in_older_pages_too() {
+        let (mut app, place) = just_opened("unread-is-older");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), Some(Vec::new()));
+        let mut oldest = 251;
+        app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+        // Left now, Ctrl-o comes back to the first unread message.
+        let here = app.here().unwrap();
+        assert!(here.opening && here.message_id.is_none());
+        while oldest > 101 {
+            // Pressed again on the way, `gu` changes nothing.
+            app.go_to_unread();
+            let loading = app.open.as_ref().unwrap().loading;
+            assert_eq!(loading, Some(Page::Older(oldest)));
+            app.on_history(
+                place,
+                Page::Older(oldest),
+                page_of(place.0, oldest - 50..=oldest - 1),
+            );
+            oldest -= 50;
+        }
+        // Keys and the wheel reach the newest, but read nothing: those
+        // before it aren't loaded yet.
+        app.move_message_cursor(Pane::Chat, 1000);
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+        // Nothing says yet that it's the first.
+        app.on_history(place, Page::Older(101), page_of(place.0, 99..=100));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.loading), (Some(101), None));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // `G` on the way goes to the newest, as you asked for it.
+        let (mut app, place) = just_opened("unread-is-older-g");
+        app.chats.set_unread(place.0, 200);
+        app.chats.set_read_inbox(place.0, 100);
+        app.open.as_mut().unwrap().open_at_unread(100);
+        app.on_history(place, Page::Latest, page_of(place.0, 251..=300));
+        assert!(app.open.as_ref().unwrap().finding_unread());
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        app.mark_seen();
+        app.on_history(place, Page::Older(251), page_of(place.0, 201..=250));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (None, 300));
+    }
+
+    #[test]
+    fn a_refused_side_is_made_up_for_after_a_jump_or_a_new_message_too() {
+        let short = |tag| {
+            let (mut app, place) = just_opened(tag);
+            let mut open = OpenChat::new(place.0);
+            open.open_at_unread(100);
+            app.show_messages(open);
+            app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+            app.on_history(place, Page::Older(100), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Newer(105)));
+            (app, place)
+        };
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+
+        // The page asked for in its place is dropped for a jump.
+        let (mut app, place) = short("side-jump");
+        app.jump_to_message(Pane::Chat, 50);
+        app.jump_to_message(Pane::Chat, 102);
+        assert_eq!(loading(&app), Some(Page::Older(100)));
+        app.on_history(place, Page::Older(100), None);
+        assert_eq!(loading(&app), Some(Page::Newer(105)));
+
+        // One that comes while the older side is asked for in place of the
+        // newer one still has the newer one asked for again.
+        let (mut app, place) = just_opened("side-missed");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 99..=100));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), Some(Page::Older(99)));
+        app.miss(Pane::Chat, tdlib_text(place.0, 200, "new"));
+        app.on_history(place, Page::Older(99), None);
+        assert_eq!(loading(&app), Some(Page::Newer(100)));
+        app.on_history(place, Page::Newer(100), None);
+        assert_eq!(loading(&app), None);
+    }
+
+    #[test]
+    fn with_all_that_was_loaded_deleted_what_comes_next_reads_nothing_unseen() {
+        let gone_to_newest = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_unread(place.0, 250);
+            app.chats.set_read_inbox(place.0, 100);
+            let newest = tdlib_text(place.0, 350, "newest");
+            app.chats.set_last_message(place.0, Some(&newest), &[]);
+            app.jump_to_message(Pane::Chat, 350);
+            app.on_history(place, Page::Around(350), page_of(place.0, 350..=350));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.at_newest), (Some(350), true));
+            (app, place)
+        };
+        let (mut app, place) = gone_to_newest("all-deleted");
+        app.on_tg(deleted(place.0, vec![350]));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Around(100)))
+        );
+        comes(&mut app, 351);
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 0);
+
+        // None unread when they went, but some come before the page does,
+        // which leaves them out: not taken, though `G` was pressed before.
+        let (mut app, place) = gone_to_newest("all-deleted-after-g");
+        app.chats.set_unread(place.0, 0);
+        app.open.as_mut().unwrap().to_newest = true;
+        app.on_tg(deleted(place.0, vec![350]));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.chats.set_unread(place.0, 40);
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.messages.len(), open.loading),
+            (0, Some(Page::Around(350)))
+        );
+
+        // Nor before TDLib counts them as unread, a moment after they come.
+        let (mut app, place) = gone_to_newest("all-deleted-uncounted");
+        app.chats.set_unread(place.0, 0);
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_tg(deleted(place.0, vec![350]));
+        for id in 351..=390 {
+            comes(&mut app, id);
+        }
+        // The last to come gone again, those before it still are.
+        app.on_tg(deleted(place.0, vec![390]));
+        app.on_history(place, Page::Latest, page_of(place.0, 387..=389));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+
+        // `G` before the first page is in goes for that page, though what
+        // came meanwhile is deleted. Refused, the next page isn't `G`'s.
+        for (refused, taken) in [(false, 3), (true, 0)] {
+            let (mut app, place) = just_opened("deleted-before-gs-page");
+            comes(&mut app, 351);
+            app.jump_to_newest(Pane::Chat);
+            if refused {
+                app.on_history(place, Page::Latest, None);
+            }
+            app.on_tg(deleted(place.0, vec![351]));
+            app.chats.set_unread(place.0, 5);
+            app.chats.set_read_inbox(place.0, 350);
+            app.on_history(place, Page::Latest, page_of(place.0, 355..=357));
+            assert_eq!(app.open.as_ref().unwrap().messages.len(), taken);
+        }
+
+        // Following the newest, what came before them shows.
+        let (mut app, place) = just_opened("all-deleted-following");
+        app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        app.on_tg(deleted(place.0, (301..=350).collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        // Refused, it isn't asked for again by a deletion elsewhere.
+        app.on_history(place, Page::Latest, None);
+        app.on_tg(deleted(place.0, vec![7]));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+
+        // Nor is an older page on its way waited for: with one of yours sent
+        // since, it would seem to have nothing older.
+        let (mut app, place) = just_opened("all-deleted-older-loading");
+        app.on_history(place, Page::Latest, page_of(place.0, 341..=350));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Older(341)));
+        app.on_tg(deleted(place.0, (341..=350).collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+
+        // Nor does a `G` before that, there already or not, let what came
+        // unread since be left out.
+        for there in [true, false] {
+            let (mut app, place) = just_opened("all-deleted-following-g");
+            if there {
+                app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+            }
+            app.jump_to_newest(Pane::Chat);
+            if !there {
+                app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+            }
+            app.on_tg(deleted(place.0, (301..=350).collect()));
+            app.chats.set_unread(place.0, 40);
+            app.chats.set_read_inbox(place.0, 350);
+            app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+        }
+
+        // A jump on its way goes on.
+        let (mut app, place) = gone_to_newest("all-deleted-jumping");
+        app.jump_to_message(Pane::Chat, 200);
+        app.on_tg(deleted(place.0, vec![350]));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Around(200)))
+        );
+    }
+
     #[test]
     fn enter_on_a_message_found_in_a_forum_opens_its_topic() {
         let mut app = test_app("search-everywhere-forum");
@@ -17327,6 +19494,1697 @@ mod tests {
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.global_search.is_none(), "Ctrl-c closes it");
         assert!(app.quit_deadline.is_none(), "without quitting");
+    }
+
+    #[test]
+    fn with_the_newer_side_refused_the_older_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-newer-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 97);
+        app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+        app.load_newer_messages(Pane::Chat);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(97, Light::Match("message".into())));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Newer(140)));
+        app.on_history(place, Page::Newer(140), None);
+        assert_eq!(loading(&app), Some(Page::Older(95)));
+        app.on_history(place, Page::Older(95), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
+    }
+
+    #[test]
+    fn a_short_chat_loads_newer_messages_though_the_older_ones_are_refused() {
+        let (mut app, place) = just_opened("older-refused");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(100);
+        app.show_messages(open);
+        app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+        app.on_history(place, Page::Older(100), None);
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Newer(105)));
+    }
+
+    #[test]
+    fn a_message_that_fails_in_an_empty_chat_shows() {
+        let (mut app, place) = just_opened("fails-in-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        is_refused(&mut app, 900, 900);
+        assert!(loaded(&app, 900));
+    }
+
+    #[test]
+    fn a_short_page_of_a_chat_never_read_is_filled_up_from_the_newer_side() {
+        let (mut app, place) = just_opened("never-read-short");
+        let mut open = OpenChat::new(place.0);
+        open.open_at_unread(0);
+        app.show_messages(open);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        app.on_history(place, Page::Around(1), page_of(place.0, 101..=105));
+        app.on_history(place, Page::Older(101), Some(Vec::new()));
+        assert_eq!(loading(&app), Some(Page::Newer(105)));
+        app.on_history(place, Page::Newer(105), page_of(place.0, 106..=150));
+        assert_eq!(loading(&app), None);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(101));
+    }
+
+    #[test]
+    fn a_refused_gu_leaves_the_view_where_it_is_when_an_older_page_comes() {
+        let (mut app, place) = just_opened("refused-gu");
+        app.on_history(place, Page::Latest, page_of(place.0, 1041..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.unread_line) = (None, Some(500));
+        app.go_to_unread();
+        app.on_history(place, Page::Around(500), None);
+        app.on_history(place, Page::Older(1041), page_of(place.0, 941..=1040));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.messages.len(), open.selected), (120, None));
+    }
+
+    #[test]
+    fn with_the_older_side_refused_the_newer_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 400);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(400, Light::Match("message".into())));
+        app.on_history(place, Page::Around(400), page_of(place.0, 395..=405));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Older(395)));
+        app.on_history(place, Page::Older(395), None);
+        assert_eq!(loading(&app), Some(Page::Newer(405)));
+        app.on_history(place, Page::Newer(405), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
+    }
+
+    #[test]
+    fn a_page_asked_for_on_an_earlier_visit_is_dropped() {
+        let (mut app, place) = just_opened("earlier-visit");
+        app.show_messages(OpenChat::new(place.0));
+        let before = app.history_asked;
+        app.show_messages(OpenChat::new(place.0));
+        for (asked, taken) in [(before, 0), (app.history_asked, 40)] {
+            app.on_tg(TgEvent::History {
+                chat_id: place.0,
+                topic: None,
+                page: Page::Latest,
+                asked,
+                messages: page_of(place.0, 1001..=1040),
+            });
+            assert_eq!(app.open.as_ref().unwrap().messages.len(), taken);
+        }
+    }
+
+    #[test]
+    fn the_first_unread_message_is_looked_for_past_your_own() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("past-your-own");
+            let mut open = OpenChat::new(place.0);
+            open.open_at_unread(1000);
+            app.show_messages(open);
+            let mut page = page_of(place.0, 976..=1025).unwrap();
+            for message in page.iter_mut().filter(|m| m.id > 1000) {
+                message.is_outgoing = true;
+            }
+            app.on_history(place, Page::Around(1000), Some(page));
+            let newer = Some(Page::Newer(1025));
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            if by_gu {
+                let open = app.open.as_mut().unwrap();
+                (open.loading, open.selected) = (None, Some(990));
+                open.moved_by_hand();
+                app.go_to_unread();
+                assert_eq!(app.open.as_ref().unwrap().loading, newer);
+                // Again meanwhile: Ctrl-o still goes to where it was pressed.
+                app.go_to_unread();
+                assert_eq!(app.jumps.back.last().unwrap().message_id, Some(990));
+            }
+            // The cursor only passes your message, so its reactions stay.
+            let yours = app.open.as_mut().unwrap().messages.get_mut(&1025);
+            yours.unwrap().unread_reactions = true;
+            app.focus = Focus::Messages;
+            assert!(app.seen_unread().is_empty());
+            // An older page first, refused.
+            app.open.as_mut().unwrap().loading = Some(Page::Older(976));
+            app.on_history(place, Page::Older(976), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            // That one refused too, it's asked for again as a message comes.
+            app.on_history(place, Page::Newer(1025), None);
+            assert_eq!(app.open.as_ref().unwrap().loading, None);
+            comes(&mut app, 1070);
+            assert_eq!(app.open.as_ref().unwrap().loading, newer);
+            app.open.as_mut().unwrap().missed = 0;
+            app.on_history(place, Page::Newer(1025), page_of(place.0, 1026..=1060));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.unread_after), (Some(1026), None));
+        }
+    }
+
+    #[test]
+    fn an_old_message_that_fails_doesnt_stand_alone_in_a_chat_not_loaded() {
+        let (mut app, place) = just_opened("fails-alone");
+        app.on_history(place, Page::Latest, None);
+        is_refused(&mut app, 900, 900);
+        assert!(app.open.as_ref().unwrap().messages.is_empty());
+        // Nor once it's known, and fails again under another id.
+        is_refused(&mut app, 900, 901);
+        assert!(app.open.as_ref().unwrap().messages.is_empty());
+        app.load(Pane::Chat, Page::Latest);
+        app.on_history(place, Page::Latest, page_of(place.0, 850..=899));
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&901));
+
+        // One that was shown alone stays, whatever its new id.
+        let (mut app, place) = just_opened("fails-shown-alone");
+        app.on_history(place, Page::Latest, None);
+        let sending = tdlib_rs::enums::MessageSendingState::Pending(Default::default());
+        let mut yours = tdlib_text(place.0, 900, "on its way");
+        (yours.is_outgoing, yours.sending_state) = (true, Some(sending));
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours,
+        }));
+        is_refused(&mut app, 900, 903);
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&903));
+    }
+
+    #[test]
+    fn a_jump_called_off_by_a_click_leaves_the_rest_of_a_short_page_to_load() {
+        let (mut app, place) = just_opened("click-short");
+        app.on_history(place, Page::Latest, page_of(place.0, 96..=100));
+        app.jump_to_message(Pane::Chat, 20);
+        app.click_message(Pane::Chat, 98);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.selected, open.loading),
+            (Some(98), Some(Page::Older(96)))
+        );
+
+        // With nothing older, the newer ones, and after a refusal or `gu`.
+        for then in ["click", "refused", "gu"] {
+            let (mut app, place) = just_opened("click-short-newer");
+            app.open.as_mut().unwrap().open_at_unread(100);
+            app.load(Pane::Chat, Page::Around(100));
+            app.on_history(place, Page::Around(100), page_of(place.0, 100..=105));
+            app.on_history(place, Page::Older(100), Some(Vec::new()));
+            app.click_message(Pane::Chat, 102);
+            app.jump_to_message(Pane::Chat, 500);
+            match then {
+                "click" => app.click_message(Pane::Chat, 102),
+                "refused" => app.on_history(place, Page::Around(500), None),
+                _ => app.show_unread(100),
+            }
+            let loading = app.open.as_ref().unwrap().loading;
+            assert_eq!(loading, Some(Page::Newer(105)), "{then}");
+        }
+    }
+
+    #[test]
+    fn with_the_unread_messages_deleted_since_gu_goes_to_the_newest() {
+        let (mut app, place) = just_opened("unread-deleted");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.unread_line, open.selected) = (Some(1060), Some(1020));
+        app.go_to_unread();
+        assert_eq!(app.open.as_ref().unwrap().selected, None);
+    }
+
+    #[test]
+    fn a_jump_that_fails_in_a_chat_just_opened_opens_it_as_usual() {
+        let mut app = test_app("landed-lost");
+        let forum = (app.chats.ids().iter().copied())
+            .find(|&id| app.chats.is_forum(id))
+            .unwrap();
+        app.enter_chat(forum);
+        app.enter_topic(app.forum.as_ref().unwrap().general());
+        app.land(Pane::Chat, 400, Light::Bubble(String::new()));
+        let place = app.open.as_ref().unwrap().destination();
+
+        // The message isn't in General after all.
+        let others = vec![tdlib_text(forum, 390, "filler")];
+        app.on_history(place, Page::Around(400), Some(others));
+        assert!(app.status.is_some(), "it says so");
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_topic_described_while_a_jump_loads_reads_none_unseen_when_it_fails() {
+        // Refused, or without the message.
+        for answer in [None, Some(Vec::new())] {
+            let (mut app, place) = just_opened("described-while-jumping");
+            let place = (place.0, Some(Topic::Forum(5)));
+            let mut open = OpenChat::new(place.0);
+            open.topic = Some(5);
+            app.show_messages(open);
+            app.on_history(place, Page::Latest, page_of(place.0, 51..=100));
+            app.jump_to_message(Pane::Chat, 5);
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 10,
+                ..topic(5, "Rust", 9, 20)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            app.topic_known();
+            app.on_history(place, Page::Around(5), answer);
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.seen, open.loading), (0, Some(Page::Around(10))));
+        }
+    }
+
+    /// A chat just opened with a jump to message 400, on its way, five
+    /// messages after 300 unread as TDLib counts them meanwhile: a private
+    /// chat, or a topic it hadn't described yet.
+    fn jumping_with_unread(tag: &str, in_topic: bool) -> App {
+        let mut app = test_app(tag);
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let mut open = OpenChat::new(chat_id);
+        open.topic = in_topic.then_some(5);
+        app.open = Some(open);
+        app.forum = in_topic.then(|| Forum::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        if in_topic {
+            let forum = app.forum.as_mut().unwrap();
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 300,
+                ..topic(5, "Rust", 9, 5)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.topic_known();
+        } else {
+            app.chats.set_unread(chat_id, 5);
+            app.chats.set_read_inbox(chat_id, 300);
+        }
+        assert_eq!(
+            app.open.as_ref().unwrap().loading,
+            Some(Page::Around(400)),
+            "the jump goes first"
+        );
+        app
+    }
+
+    #[test]
+    fn a_topic_described_late_whose_unread_page_is_refused_reads_none_unseen() {
+        // The newest page reaches back to the first unread one, or not.
+        for read in [80, 10] {
+            let (mut app, place) = just_opened("described-late-refused");
+            let place = (place.0, Some(Topic::Forum(5)));
+            let mut open = OpenChat::new(place.0);
+            open.topic = Some(5);
+            app.show_messages(open);
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            app.on_history(place, Page::Latest, page_of(place.0, 51..=100));
+            let described = ForumTopic {
+                last_read_inbox_message_id: read,
+                ..topic(5, "Rust", 9, 20)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            app.topic_known();
+            app.on_history(place, Page::Around(read), None);
+            for _ in 0..60 {
+                app.move_message_cursor(Pane::Chat, 1);
+            }
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.loading, open.seen), (None, 0));
+            // Asked for again as the next one comes.
+            let mut message = tdlib_text(place.0, 101, "just came");
+            message.topic_id = Some(tdlib_rs::enums::MessageTopic::Forum(
+                tdlib_rs::types::MessageTopicForum { forum_topic_id: 5 },
+            ));
+            app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+                message,
+            }));
+            let page = page_of(place.0, read - 5..=read + 20);
+            app.on_history(place, Page::Around(read), page);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.seen), (Some(read + 1), 0));
+        }
+    }
+
+    #[test]
+    fn a_jump_that_fails_reads_no_unread_message_unseen() {
+        for (in_topic, answer) in [(false, None), (false, Some(vec![])), (true, None)] {
+            let mut app = jumping_with_unread("jump-failed-unread", in_topic);
+            let place = app.open.as_ref().unwrap().destination();
+            app.on_history(place, Page::Around(400), answer.clone());
+            let which = (in_topic, answer);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Around(300)), "{which:?}");
+            let unread = (290..=340).map(|id| tdlib_text(place.0, id, "filler"));
+            app.on_history(place, Page::Around(300), Some(unread.collect()));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.seen, 0, "{which:?}");
+            assert_eq!(open.selected, Some(301), "{which:?}");
+            // As it is once the cursor gets to the newest.
+            let open = app.open.as_mut().unwrap();
+            (open.selected, open.at_newest) = (None, true);
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 340, "{which:?}");
+        }
+
+        // Refused there too, it isn't asked over again.
+        let mut app = jumping_with_unread("jump-failed-twice", true);
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Around(300), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+    }
+
+    #[test]
+    fn a_jump_to_the_deleted_message_you_read_to_opens_at_the_unread_ones() {
+        let mut app = jumping_with_unread("jump-read-to", true);
+        let place = app.open.as_ref().unwrap().destination();
+        app.jump_to_message(Pane::Chat, 300);
+        let page = (301..=340).chain(260..=290);
+        let page = page.map(|id| tdlib_text(place.0, id, "filler")).collect();
+        app.on_history(place, Page::Around(300), Some(page));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.seen), (Some(301), 0));
+    }
+
+    #[test]
+    fn a_message_that_comes_while_a_jump_loads_isnt_left_alone_in_the_chat() {
+        let mut app = gone_to("jump-arrival", 30, "Landing in Tokyo at nine");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.open = Some(OpenChat::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        let arrived = tdlib_text(chat_id, 2000, "hello");
+        app.on_tg(TgEvent::Update(Box::new(Update::NewMessage(
+            tdlib_rs::types::UpdateNewMessage { message: arrived },
+        ))));
+        app.on_history((chat_id, None), Page::Around(400), None);
+        let open = app.open.as_ref().unwrap();
+        assert!(open.messages.is_empty());
+        assert!(open.loading.is_some(), "its first page comes instead");
+    }
+
+    /// Message `id`, someone else's, comes in the chat `app` has open.
+    fn comes(app: &mut App, id: i64) {
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let message = tdlib_text(chat_id, id, "just came");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message,
+        }));
+    }
+
+    #[test]
+    fn a_message_a_page_is_too_old_to_have_is_loaded_before_anything_is_read() {
+        // After a jump that failed, and opening where nothing was read yet.
+        for jumped in [true, false] {
+            let mut app = test_app("missed-by-a-page");
+            app.focus = Focus::Messages;
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            app.chats.set_unread(chat_id, 0);
+            app.chats.set_read_inbox(chat_id, 1060);
+            let mut open = OpenChat::new(chat_id);
+            if !jumped {
+                open.open_at_unread(0);
+                open.loading = Some(Page::Latest);
+            }
+            app.open = Some(open);
+            let place = (chat_id, None);
+            if jumped {
+                app.jump_to_message(Pane::Chat, 400);
+                app.on_history(place, Page::Around(400), None);
+            }
+            assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+            comes(&mut app, 2000);
+            let page = (1001..=1060).map(|id| tdlib_text(chat_id, id, "filler"));
+            app.on_history(place, Page::Latest, Some(page.collect()));
+            // The cursor was taken to the newest one loaded.
+            let open = app.open.as_mut().unwrap();
+            (open.selected, open.unread_after) = (None, None);
+            comes(&mut app, 2001);
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.seen, 0, "2000 isn't on screen, jumped: {jumped}");
+            assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+            // Refused, what comes next has it asked for again.
+            app.on_history(place, Page::Newer(1060), None);
+            comes(&mut app, 2001);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+            let page = [2000, 2001].map(|id| tdlib_text(chat_id, id, "just came"));
+            app.on_history(place, Page::Newer(1060), Some(page.into()));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(2001)), "are there more?");
+            app.on_history(place, Page::Newer(2001), Some(Vec::new()));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert!(open.messages.contains_key(&2000));
+            assert_eq!((open.at_newest, open.seen), (true, 2001));
+        }
+    }
+
+    /// The messages chat `chat_id` has with ids in `ids`, as TDLib gives them.
+    fn page_of(
+        chat_id: i64,
+        ids: std::ops::RangeInclusive<i64>,
+    ) -> Option<Vec<tdlib_rs::types::Message>> {
+        Some(ids.map(|id| tdlib_text(chat_id, id, "filler")).collect())
+    }
+
+    /// A chat with none unread, just opened, its first page on its way.
+    fn just_opened(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let mut app = test_app(tag);
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 0);
+        app.show_messages(OpenChat::new(chat_id));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        (app, (chat_id, None))
+    }
+
+    /// A chat with messages 1 to 60 loaded, the cursor on 50, which answers
+    /// 20, "Landing in Tokyo at nine", yours if `mine`. Animations are on.
+    fn answering_far_up(tag: &str, mine: bool) -> App {
+        let (mut app, place) = just_opened(tag);
+        app.settings.animations = true;
+        app.motion = Default::default();
+        let mut page = page_of(place.0, 1..=60).unwrap();
+        page[19] = tdlib_text(place.0, 20, "Landing in Tokyo at nine");
+        page[19].is_outgoing = mine;
+        page[49] = answer(place.0, 50, 20, "at last");
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().selected = Some(50);
+        screen(&mut app);
+        app
+    }
+
+    /// "Tokyo" far down a text taller than the pane.
+    fn tall_tokyo(above: usize) -> String {
+        format!("{}Tokyo{}", "above\n".repeat(above), "\nbelow".repeat(70))
+    }
+
+    /// A spoiler over `range`.
+    fn spoiler(range: std::ops::Range<usize>) -> crate::messages::Styled {
+        crate::messages::Styled {
+            range,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_message_taller_than_the_pane_shows_the_first_match_in_plain_sight() {
+        let mut app = gone_to("lands-tall", 30, &format!("tokyo\n{}", tall_tokyo(70)));
+        let open = app.open.as_mut().unwrap();
+        // The view would tell what it hides.
+        open.messages.get_mut(&1030).unwrap().styles = vec![spoiler(0..5)];
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        app.open.as_mut().unwrap().reveal_spoilers(1030);
+        assert_eq!(tokyo_row(&mut app).0, at, "shown, it leaves the view there");
+
+        // With none, it's shown from its top.
+        let text = format!("First{}", "\nbelow".repeat(90));
+        let mut app = gone_to("lands-tall-top", 30, &text);
+        let (rows, _) = history_and_lit(&mut app);
+        let first = rows.iter().position(|r| r.contains("First"));
+        assert!(first.is_some_and(|at| at <= 2), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_tall_message_edited_keeps_its_match_in_the_middle() {
+        let mut app = gone_to("lands-edited", 30, &tall_tokyo(70));
+        let (at, _) = tokyo_row(&mut app);
+        for above in [120, 40] {
+            let open = app.open.as_mut().unwrap();
+            let edited = tdlib_text(open.chat_id, 1030, &tall_tokyo(above));
+            open.set_content(1030, &edited.content);
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+        }
+    }
+
+    #[test]
+    fn a_match_in_a_tall_caption_is_found_under_its_photo_or_its_album() {
+        for album in [0, 7] {
+            let mut app = gone_to("lands-caption", 30, &tall_tokyo(70));
+            let open = app.open.as_mut().unwrap();
+            // The caption goes under the album's last photo.
+            for id in 1030..=1030 + i64::from(album != 0) {
+                let msg = open.messages.get_mut(&id).unwrap();
+                msg.album = album;
+                msg.preview = Some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+                if id != 1030 {
+                    msg.text.clear();
+                    msg.source_text.clear();
+                }
+            }
+            let (at, height) = tokyo_row(&mut app);
+            assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        }
+    }
+
+    #[test]
+    fn nothing_glows_with_animations_off_or_where_the_bubble_is_the_background() {
+        let moves = |mine: bool, change: fn(&mut App)| {
+            let mut app = answering_far_up("lands-still", mine);
+            change(&mut app);
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        assert!(moves(true, |_| {}) && moves(false, |_| {}));
+        assert!(!moves(true, |app| app.settings.animations = false));
+        let own_flat: fn(&mut App) = |app| app.colors.own_bubble = app.colors.bg;
+        assert!(!moves(true, own_flat) && moves(false, own_flat));
+    }
+
+    #[test]
+    fn what_has_no_bubble_does_not_glow() {
+        use ratatui_image::picker::ProtocolType;
+        let lands = |look: Option<crate::messages::Look>, protocol: ProtocolType| {
+            let mut app = answering_far_up("lands-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            let open = app.open.as_mut().unwrap();
+            let msg = open.messages.get_mut(&20).unwrap();
+            match look {
+                Some(look) => {
+                    msg.preview = Some(crate::messages::Preview {
+                        file_id: 1,
+                        width: 512,
+                        height: 512,
+                        thumbnail: None,
+                        look,
+                    })
+                }
+                None => msg.service = Some(crate::service::Service::Did("joined".into())),
+            }
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        use crate::messages::Look;
+        assert!(!lands(None, ProtocolType::Kitty), "a service message");
+        assert!(!lands(Some(Look::Sticker), ProtocolType::Halfblocks));
+        assert!(!lands(Some(Look::Emoji), ProtocolType::Kitty));
+        assert!(lands(Some(Look::Emoji), ProtocolType::Halfblocks), "text");
+        assert!(lands(Some(Look::Photo), ProtocolType::Kitty));
+
+        // Nor as it comes in.
+        use tdlib_rs::{enums::MessageContent, enums::StickerFormat, types};
+        let arrives = |content: MessageContent, protocol: ProtocolType| {
+            let mut app = answering_far_up("comes-bare", false);
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            app.images = Images::new(picker, unbounded_channel().0);
+            app.open.as_mut().unwrap().selected = None;
+            screen(&mut app);
+            let mut message = tdlib_text(app.open.as_ref().unwrap().chat_id, 61, "");
+            message.content = content;
+            app.on_update(Update::NewMessage(types::UpdateNewMessage { message }));
+            assert!(app.open.as_ref().unwrap().messages.contains_key(&61));
+            app.next_frame(Instant::now()).is_some()
+        };
+        let title = MessageContent::MessageChatChangeTitle(types::MessageChatChangeTitle {
+            title: "Rust news".into(),
+        });
+        assert!(!arrives(title, ProtocolType::Kitty));
+        let sticker = crate::messages::tests::sticker(StickerFormat::Webp, None);
+        assert!(!arrives(sticker.clone(), ProtocolType::Halfblocks));
+        let MessageContent::MessageSticker(thumbs_up) = sticker else {
+            unreachable!();
+        };
+        let emoji = MessageContent::MessageAnimatedEmoji(types::MessageAnimatedEmoji {
+            animated_emoji: types::AnimatedEmoji {
+                sticker: Some(thumbs_up.sticker),
+                sticker_width: 512,
+                sticker_height: 512,
+                fitzpatrick_type: 0,
+                sound: None,
+            },
+            emoji: "👍".into(),
+        });
+        assert!(!arrives(emoji.clone(), ProtocolType::Kitty));
+        assert!(arrives(emoji, ProtocolType::Halfblocks), "text");
+    }
+
+    #[test]
+    fn what_a_search_lights_no_word_in_glows() {
+        // A row of the media browser: its word is what a tall one shows.
+        let mut app = answering_far_up("lands-media", false);
+        let open = app.open.as_mut().unwrap();
+        let tall = tdlib_text(open.chat_id, 20, &tall_tokyo(70));
+        open.messages.insert(20, tall.into());
+        let query = "has:photo tokyo";
+        let ask = crate::search::parse(query).unwrap();
+        let mut menu = crate::search::MediaMenu::new(query.into(), ask);
+        menu.rows = vec![crate::search::MediaRow {
+            id: 20,
+            label: "Photo".into(),
+            sender: Sender::User(7),
+            outgoing: false,
+            date: 0,
+            file_id: None,
+            downloaded: false,
+            preview: None,
+            round: false,
+        }];
+        menu.done = true;
+        app.media_menu = Some(menu);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // `/` with nothing but filters.
+        let mut app = answering_far_up("lands-filter", false);
+        let ask = crate::search::parse("from:me").unwrap();
+        let mut search = MessageSearch::new("from:me".into(), ask);
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.open.as_mut().unwrap().search = Some(search);
+        app.go_to_match(0);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+    }
+
+    /// The background behind "Tokyo" in the history.
+    fn behind_tokyo(app: &mut App) -> Color {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let (buf, pane) = (terminal.backend().buffer(), app.mouse.history);
+        let cells =
+            (pane.y..pane.bottom()).flat_map(|y| (pane.x..pane.right()).map(move |x| (x, y)));
+        let starts = |&(x, y): &(u16, u16)| {
+            let word = (0..5).map(|i| buf.cell((x + i, y)).map_or("", |c| c.symbol()));
+            word.collect::<String>() == "Tokyo"
+        };
+        buf[cells.into_iter().find(starts).unwrap()].bg
+    }
+
+    #[test]
+    fn a_reply_and_a_pin_go_to_the_middle_and_their_bubble_glows() {
+        for mine in [false, true] {
+            for pin in [false, true] {
+                let mut app = answering_far_up("lands-glowing", mine);
+                let own = match mine {
+                    true => app.colors.own_bubble,
+                    false => app.colors.other_bubble,
+                };
+                if pin {
+                    let open = app.open.as_mut().unwrap();
+                    // Not "Tokyo" in the bar at the top too.
+                    open.pinned = vec![crate::pins::Pinned::new(20, &open.messages[&19])];
+                }
+                press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+                press(
+                    &mut app,
+                    KeyCode::Char(if pin { 'p' } else { 'd' }),
+                    KeyModifiers::NONE,
+                );
+                if pin {
+                    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                }
+                assert_eq!(app.open.as_ref().unwrap().selected, Some(20));
+                assert_ne!(behind_tokyo(&mut app), own, "glowing");
+                assert!(app.next_frame(Instant::now()).is_some());
+                let (at, height) = tokyo_row(&mut app);
+                assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+                std::thread::sleep(motion::GLOW + motion::FRAME);
+                assert_eq!(behind_tokyo(&mut app), own, "over, and not again");
+                assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_goes_to_the_middle_lit_as_before_and_nothing_glows() {
+        let mut app = answering_far_up("lands-match", false);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        for c in "tokyo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let search = app.open.as_mut().unwrap().search.as_mut().unwrap();
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.go_to_match(0);
+        assert_eq!(behind_tokyo(&mut app), app.colors.search);
+        assert!(app.next_frame(Instant::now()).is_none(), "nothing moves");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // Far down a message taller than the pane, the word is what's there.
+        let tall = format!("{}Tokyo{}", "above\n".repeat(70), "\nbelow".repeat(70));
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let open = app.open.as_mut().unwrap();
+        open.messages
+            .insert(20, tdlib_text(chat_id, 20, &tall).into());
+        app.go_to_match(0);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn a_comment_gone_to_glows_until_its_done() {
+        let mut app = test_app("comment-glows");
+        app.settings.animations = true;
+        open_comments_of_first(
+            &mut app,
+            vec![
+                tdlib_text(-500, 20, "Landing"),
+                comment_to(21, 20, "at last"),
+            ],
+        );
+        app.comments.as_mut().unwrap().open.selected = Some(21);
+        screen(&mut app);
+        app.motion = Default::default();
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(app.comments.as_ref().unwrap().open.selected, Some(20));
+        screen(&mut app);
+        let now = Instant::now();
+        assert!(app.next_frame(now).is_some(), "drawn as it fades");
+        assert_eq!(app.motion.glowing(-500, now).len(), 1);
+    }
+
+    #[test]
+    fn g_reads_nothing_until_the_newest_messages_are_loaded() {
+        // Its page put together before a message that came, or refused.
+        for refused in [false, true] {
+            let (mut app, place) = just_opened("g-missed");
+            app.jump_to_message(Pane::Chat, 400);
+            app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+            comes(&mut app, 2000);
+            press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+            comes(&mut app, 2001);
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "on its way");
+            if refused {
+                app.on_history(place, Page::Latest, None);
+                comes(&mut app, 2002);
+                let open = app.open.as_ref().unwrap();
+                assert_eq!(open.loading, Some(Page::Latest));
+            } else {
+                app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+                let open = app.open.as_ref().unwrap();
+                assert_eq!(open.loading, Some(Page::Newer(1060)));
+            }
+            app.mark_seen();
+            assert_eq!(app.open.as_ref().unwrap().seen, 0, "refused: {refused}");
+        }
+
+        // With its page here, the newest is read.
+        let (mut app, place) = just_opened("g-reads");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        app.mark_seen();
+        assert_eq!(app.open.as_ref().unwrap().seen, 1060);
+    }
+
+    #[test]
+    fn a_page_that_replaces_a_message_that_came_does_not_forget_it() {
+        let (mut app, place) = just_opened("around-missed");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let last = tdlib_text(place.0, 1060, "filler");
+        app.chats.set_last_message(place.0, Some(&last), &[]);
+        app.jump_to_message(Pane::Chat, 990);
+        comes(&mut app, 2000);
+        app.on_history(place, Page::Around(990), page_of(place.0, 970..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert!(!open.at_newest, "2000 is to come");
+        assert_eq!(open.loading, Some(Page::Newer(1060)));
+    }
+
+    #[test]
+    fn what_comes_before_a_chats_first_page_isnt_left_alone_by_a_jump() {
+        for by_gu in [false, true] {
+            let (mut app, place) = just_opened("jump-before-page");
+            comes(&mut app, 2000);
+            let target = if by_gu {
+                app.open.as_mut().unwrap().unread_line = Some(1500);
+                app.go_to_unread();
+                1500
+            } else {
+                app.jump_to_message(Pane::Chat, 400);
+                400
+            };
+            app.on_history(place, Page::Around(target), None);
+            let open = app.open.as_ref().unwrap();
+            assert!(open.messages.is_empty(), "gu: {by_gu}");
+            assert_eq!((open.at_newest, open.missed), (false, 2000));
+        }
+    }
+
+    #[test]
+    fn an_empty_newest_page_from_before_a_message_came_is_asked_for_again() {
+        let (mut app, place) = just_opened("empty-missed");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        comes(&mut app, 2000);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.on_history(place, Page::Latest, page_of(place.0, 2000..=2000));
+        let open = app.open.as_ref().unwrap();
+        assert!(open.at_newest && open.messages.contains_key(&2000));
+    }
+
+    #[test]
+    fn what_came_while_an_older_page_made_up_for_a_refused_one_loads_after_it() {
+        for came in [true, false] {
+            let (mut app, place) = just_opened("came-while-older");
+            app.jump_to_message(Pane::Chat, 97);
+            app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+            app.jump_to_newest(Pane::Chat);
+            comes(&mut app, 400);
+            app.on_history(place, Page::Latest, page_of(place.0, 341..=350));
+            app.on_history(place, Page::Newer(350), None);
+            let loading = |app: &App| app.open.as_ref().unwrap().loading;
+            assert_eq!(loading(&app), Some(Page::Older(341)));
+            if came {
+                comes(&mut app, 401);
+            }
+            app.on_history(place, Page::Older(341), page_of(place.0, 301..=340));
+            assert_eq!(loading(&app), came.then_some(Page::Newer(350)));
+        }
+    }
+
+    #[test]
+    fn what_just_came_is_unread_before_tdlib_counts_it() {
+        let unread_from = |app: &App| app.read_with_unread_after(app.open.as_ref().unwrap());
+        let in_old_history = |tag| {
+            let (mut app, place) = just_opened(tag);
+            app.chats.set_read_inbox(place.0, 350);
+            app.jump_to_message(Pane::Chat, 97);
+            app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+            assert_eq!(unread_from(&app), None);
+            comes(&mut app, 351);
+            (app, place)
+        };
+        let (mut app, place) = in_old_history("came-uncounted");
+        assert_eq!(unread_from(&app), Some(350));
+        // Yours, from another device, isn't.
+        app.on_tg(deleted(place.0, vec![351]));
+        let mut yours = tdlib_text(place.0, 352, "from my phone");
+        yours.is_outgoing = true;
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours,
+        }));
+        assert_eq!(unread_from(&app), None);
+        comes(&mut app, 351);
+        // Seen here, before TDLib says it's read.
+        app.open.as_mut().unwrap().seen = 351;
+        assert_eq!(unread_from(&app), None);
+
+        // TDLib's count has them all.
+        let (mut app, place) = in_old_history("came-counted");
+        let counted = tdlib_rs::types::UpdateChatReadInbox {
+            chat_id: place.0,
+            last_read_inbox_message_id: 350,
+            unread_count: 0,
+        };
+        app.on_update(Update::ChatReadInbox(counted));
+        assert_eq!(unread_from(&app), None);
+
+        // Shown under a jump on its way, unwatched, then dropped by Ctrl-o.
+        let (mut app, place) = just_opened("came-shown");
+        app.chats.set_read_inbox(place.0, 350);
+        app.on_history(place, Page::Latest, page_of(place.0, 301..=350));
+        let here = app.here().unwrap();
+        app.jumps.leave(here);
+        app.jump_to_message(Pane::Chat, 97);
+        for id in 351..=390 {
+            comes(&mut app, id);
+        }
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.on_history(place, Page::Latest, page_of(place.0, 388..=390));
+        app.mark_seen();
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.seen), (Some(Page::Around(350)), 0));
+
+        // Deleted since.
+        let (mut app, place) = in_old_history("came-deleted");
+        app.on_tg(deleted(place.0, vec![351]));
+        assert_eq!(unread_from(&app), None);
+
+        // A group opened from a link, that you're not in, counts none.
+        let (mut app, place) = in_old_history("came-not-joined");
+        app.chats.set_read_inbox(place.0, 0);
+        assert_eq!(unread_from(&app), None);
+
+        // Read elsewhere.
+        let (mut app, place) = in_old_history("came-read-elsewhere");
+        app.chats.set_read_inbox(place.0, 351);
+        assert_eq!(unread_from(&app), None);
+
+        // What you forward to Saved Messages comes as someone else's.
+        let (mut app, place) = in_old_history("came-saved");
+        app.chats.set_my_id(place.0);
+        assert_eq!(unread_from(&app), None);
+
+        // A topic counts its own at once, so none is unread here once the
+        // whole forum was read elsewhere.
+        let (mut app, place) = in_old_history("came-topic");
+        app.open.as_mut().unwrap().topic = Some(5);
+        for (unread, from) in [(0, None), (1, Some(10))] {
+            let mut forum = Forum::new(place.0);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 10,
+                ..topic(5, "Rust", 9, unread)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            assert_eq!(unread_from(&app), from);
+        }
+    }
+
+    #[test]
+    fn a_jump_refused_while_newer_messages_loaded_has_them_loaded_again() {
+        let (mut app, place) = just_opened("jump-over-newer");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.loading) = (false, Some(Page::Newer(1060)));
+        app.jump_to_message(Pane::Chat, 500);
+        app.on_history(place, Page::Around(500), None);
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Newer(1060)));
+        app.on_history(place, Page::Newer(1060), None);
+        assert_eq!(loading(&app), None, "not over and over");
+    }
+
+    /// Your message `id`, sent or still sending.
+    fn yours(chat_id: i64, id: i64, sending: bool) -> tdlib_rs::types::Message {
+        use tdlib_rs::{enums, types};
+        types::Message {
+            is_outgoing: true,
+            sending_state: sending.then(|| enums::MessageSendingState::Pending(Default::default())),
+            ..tdlib_text(chat_id, id, "from me")
+        }
+    }
+
+    #[test]
+    fn a_message_sent_from_old_history_shows_though_the_pages_leave_it_out() {
+        use tdlib_rs::types;
+        let sent = |app: &mut App, chat_id| {
+            app.on_update(Update::MessageSendSucceeded(
+                types::UpdateMessageSendSucceeded {
+                    message: yours(chat_id, 1070, false),
+                    old_message_id: 1061,
+                },
+            ));
+        };
+        for sent_first in [false, true] {
+            let (mut app, place) = just_opened("sent-from-old");
+            app.jump_to_message(Pane::Chat, 400);
+            app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+            app.jump_to_newest(Pane::Chat);
+            app.on_update(Update::NewMessage(types::UpdateNewMessage {
+                message: yours(place.0, 1061, true),
+            }));
+            comes(&mut app, 1065);
+            if sent_first {
+                sent(&mut app, place.0);
+            }
+            // From before yours was sent, as TDLib's of General are.
+            app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+            assert_eq!(
+                app.open.as_ref().unwrap().loading,
+                Some(Page::Newer(1060)),
+                "1065 is to come"
+            );
+            let mut rest = page_of(place.0, 1065..=1065).unwrap();
+            if sent_first {
+                rest.push(yours(place.0, 1070, false));
+            }
+            let last = rest.last().unwrap().id;
+            app.on_history(place, Page::Newer(1060), Some(rest));
+            app.on_history(place, Page::Newer(last), Some(Vec::new()));
+            let has = |app: &App, id| app.open.as_ref().unwrap().messages.contains_key(&id);
+            assert!(app.open.as_ref().unwrap().at_newest);
+            if !sent_first {
+                assert!(has(&app, 1061), "it's still sending");
+                sent(&mut app, place.0);
+            }
+            assert!(has(&app, 1070) && !has(&app, 1061), "{sent_first}");
+        }
+    }
+
+    #[test]
+    fn a_message_sent_while_the_newest_page_loads_is_loaded_with_them() {
+        use tdlib_rs::types;
+        let (mut app, place) = just_opened("sent-meanwhile");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.jump_to_newest(Pane::Chat);
+        app.on_update(Update::NewMessage(types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        comes(&mut app, 1065);
+        app.on_update(Update::MessageSendSucceeded(
+            types::UpdateMessageSendSucceeded {
+                message: yours(place.0, 1070, false),
+                old_message_id: 1061,
+            },
+        ));
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1065));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(1065)), "1070 isn't in it");
+    }
+
+    #[test]
+    fn an_old_message_still_sending_joins_only_once_its_part_of_the_chat_is_loaded() {
+        let (mut app, place) = just_opened("unsent-old");
+        app.jump_to_message(Pane::Chat, 400);
+        let mut old = page_of(place.0, 380..=440).unwrap();
+        old.retain(|m| m.id != 410);
+        old.push(yours(place.0, 410, true));
+        app.on_history(place, Page::Around(400), Some(old));
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.oldest_id(), Some(1001), "no gap");
+        assert!(open.at_newest);
+
+        app.load(Pane::Chat, Page::Older(1001));
+        app.on_history(place, Page::Older(1001), page_of(place.0, 401..=409));
+        let has = |app: &App, id| app.open.as_ref().unwrap().messages.contains_key(&id);
+        assert!(has(&app, 410));
+
+        // Sent at last while the newest messages show, it's one of them.
+        let open = app.open.as_mut().unwrap();
+        open.unload();
+        app.load(Pane::Chat, Page::Latest);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        // Failed, it stays where it was.
+        is_refused(&mut app, 410, 411);
+        assert_eq!(app.open.as_ref().unwrap().oldest_id(), Some(1001));
+        is_sent(&mut app, 411, 1070);
+        assert!(has(&app, 1070));
+    }
+
+    /// Your message `old`, still sending in the chat open, is sent as `id`.
+    fn is_sent(app: &mut App, old: i64, id: i64) {
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: yours(chat_id, id, false),
+                old_message_id: old,
+            },
+        ));
+    }
+
+    /// Whether the chat open has message `id` loaded.
+    fn loaded(app: &App, id: i64) -> bool {
+        app.open.as_ref().unwrap().messages.contains_key(&id)
+    }
+
+    /// Messages 1031 to 1091 loaded, yours 1061 among them still sending,
+    /// with newer ones than those in the chat.
+    fn sending_among_old(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        app.jump_to_message(Pane::Chat, 1040);
+        let mut page = page_of(place.0, 1031..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Around(1040), Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        (app, place)
+    }
+
+    #[test]
+    fn a_message_sent_past_those_loaded_does_not_get_the_ones_between_read_unseen() {
+        for on_its_way in [false, true] {
+            let (mut app, place) = sending_among_old("sent-past");
+            app.open.as_mut().unwrap().selected = Some(1061);
+            if on_its_way {
+                app.load(Pane::Chat, Page::Newer(1091));
+            }
+            is_sent(&mut app, 1061, 1300);
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.newest_id(), Some(1091), "1092 to 1299 aren't loaded");
+            assert_eq!(open.selected, Some(1062), "next to where it was");
+            if !on_its_way {
+                app.load(Pane::Chat, Page::Newer(1091));
+            }
+            app.on_history(place, Page::Newer(1091), page_of(place.0, 1092..=1150));
+            assert!(!app.open.as_ref().unwrap().at_newest, "{on_its_way}");
+            app.open.as_mut().unwrap().loading = None;
+            app.load(Pane::Chat, Page::Newer(1150));
+            app.on_history(place, Page::Newer(1150), page_of(place.0, 1151..=1300));
+            assert!(loaded(&app, 1299) && loaded(&app, 1300));
+        }
+    }
+
+    #[test]
+    fn a_message_that_fails_under_an_id_past_those_loaded_waits_for_the_ones_between() {
+        // Right after its own, among those loaded, and at the chat's end.
+        for (id, stays) in [(1062, true), (1063, true), (1300, false)] {
+            let (mut app, place) = sending_among_old("fails-past");
+            // As TDLib counts: the one after it isn't a message of theirs.
+            app.open.as_mut().unwrap().messages.remove(&id);
+            is_refused(&mut app, 1061, id);
+            assert_eq!(loaded(&app, id), stays);
+            app.load(Pane::Chat, Page::Newer(1091));
+            app.on_history(place, Page::Newer(1091), page_of(place.0, 1092..=1150));
+            assert!(!app.open.as_ref().unwrap().at_newest, "{id}");
+        }
+    }
+
+    #[test]
+    fn an_unsent_message_before_all_others_of_a_chat_joins_them() {
+        let (mut app, place) = just_opened("unsent-first");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours(place.0, 5, true),
+        }));
+        app.on_history(place, Page::Latest, page_of(place.0, 10..=12));
+        assert!(!loaded(&app, 5), "there may be some between");
+        app.on_history(place, Page::Older(10), Some(Vec::new()));
+        assert!(loaded(&app, 5));
+    }
+
+    #[test]
+    fn a_message_sent_before_the_first_page_lands_outlives_a_page_without_it() {
+        let (mut app, place) = just_opened("sent-before-page");
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        let mut page = page_of(place.0, 1001..=1065).unwrap();
+        page.retain(|m| m.id != 1061);
+        app.on_history(place, Page::Latest, Some(page));
+        assert!(loaded(&app, 1061));
+        is_sent(&mut app, 1061, 1070);
+        assert!(loaded(&app, 1070) && !loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_message_sent_shows_only_in_its_topic_though_nothing_there_knew_of_it() {
+        use tdlib_rs::{enums, types};
+        let (mut app, place) = just_opened("sent-reopened");
+        let chat_id = place.0;
+        app.on_history(place, Page::Latest, page_of(chat_id, 1001..=1060));
+        app.forum = Some(Forum::new(chat_id));
+        app.open.as_mut().unwrap().topic = Some(crate::topics::GENERAL);
+        let in_topic = |id, topic: Option<i32>| types::Message {
+            topic_id: topic.map(|forum_topic_id| {
+                enums::MessageTopic::Forum(types::MessageTopicForum { forum_topic_id })
+            }),
+            ..yours(chat_id, id, false)
+        };
+        let sent = |message| {
+            Update::MessageSendSucceeded(types::UpdateMessageSendSucceeded {
+                message,
+                old_message_id: 900,
+            })
+        };
+        app.on_update(sent(in_topic(1070, Some(77))));
+        assert!(!loaded(&app, 1070), "another topic's");
+        let mut later = in_topic(1071, None);
+        later.scheduling_state = Some(enums::MessageSchedulingState::SendWhenOnline);
+        app.on_update(sent(later));
+        assert!(!loaded(&app, 1071), "it's only scheduled");
+        app.on_update(sent(in_topic(1072, None)));
+        assert!(loaded(&app, 1072));
+    }
+
+    /// Your message `old`, still sending in the chat open, fails as `id`.
+    fn is_refused(app: &mut App, old: i64, id: i64) {
+        use tdlib_rs::{enums, types};
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let failed = types::MessageSendingStateFailed {
+            error: Default::default(),
+            can_retry: true,
+            need_another_sender: false,
+            need_another_reply_quote: false,
+            need_drop_reply: false,
+            required_paid_message_star_count: 0,
+            retry_after: 0.0,
+        };
+        app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+            message: types::Message {
+                sending_state: Some(enums::MessageSendingState::Failed(failed)),
+                ..yours(chat_id, id, true)
+            },
+            old_message_id: old,
+            error: Default::default(),
+        }));
+    }
+
+    #[test]
+    fn a_reply_put_away_during_an_edit_follows_the_message_it_answers() {
+        let (mut app, _) = sending_among_old("stashed-reply");
+        let open = app.open.as_mut().unwrap();
+        open.editing = Some(crate::messages::Editing {
+            id: 1040,
+            snippet: String::new(),
+            original: String::new(),
+            editable: open.messages[&1040].editable,
+            draft: String::new(),
+            reply: Some(Replied::new(1061, &open.messages[&1061])),
+            attachments: Vec::new(),
+        });
+        is_sent(&mut app, 1061, 1070);
+        let open = app.open.as_mut().unwrap();
+        let answers = |o: &OpenChat| o.editing.as_ref().unwrap().reply.as_ref().map(|r| r.id);
+        assert_eq!(answers(open), Some(1070));
+        open.remove(&[1040]);
+        assert_eq!(answers(open), Some(1070), "another one deleted");
+        open.remove(&[1070]);
+        assert_eq!(answers(open), None);
+    }
+
+    #[test]
+    fn a_message_that_fails_keeps_its_place_and_the_cursor() {
+        let (mut app, place) = just_opened("fails-in-place");
+        app.jump_to_message(Pane::Chat, 1040);
+        let mut page = page_of(place.0, 1001..=1060).unwrap();
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Around(1040), Some(page));
+        app.open.as_mut().unwrap().selected = Some(1061);
+        is_refused(&mut app, 1061, 1062);
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(1062));
+        assert!(loaded(&app, 1062) && !loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_failed_message_trimmed_as_others_come_is_there_again_further_up() {
+        let (mut app, place) = just_opened("unsent-trimmed");
+        let mut page = page_of(place.0, 1001..=1060).unwrap();
+        page.push(yours(place.0, 1061, true));
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        for id in 2000..3100 {
+            comes(&mut app, id);
+        }
+        assert!(!loaded(&app, 1061), "only the newest stay");
+        let oldest = app.open.as_ref().unwrap().oldest_id().unwrap();
+        app.load(Pane::Chat, Page::Older(oldest));
+        app.on_history(place, Page::Older(oldest), page_of(place.0, 1001..=1060));
+        assert!(loaded(&app, 1061));
+    }
+
+    #[test]
+    fn a_message_sent_after_the_newest_page_was_refused_has_it_asked_for_again() {
+        let (mut app, place) = sending_among_old("sent-after-refused");
+        app.jump_to_newest(Pane::Chat);
+        app.on_history(place, Page::Latest, None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        is_sent(&mut app, 1061, 1300);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_comment_sent_after_the_newest_page_was_refused_has_it_asked_for_again() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comment-after-refused");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        let loading = |app: &App| app.comments.as_ref().unwrap().open.loading;
+        let sent = |app: &mut App, id| {
+            let message = types::Message {
+                topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                    message_thread_id: 9,
+                })),
+                ..yours(-500, id, false)
+            };
+            app.on_update(Update::MessageSendSucceeded(
+                types::UpdateMessageSendSucceeded {
+                    message,
+                    old_message_id: 900,
+                },
+            ));
+        };
+        app.comments.as_mut().unwrap().open.loading = None;
+        sent(&mut app, 1070);
+        assert_eq!(loading(&app), None, "it shows the newest already");
+
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        comments.unload();
+        sent(&mut app, 1071);
+        assert_eq!(loading(&app), Some(Page::Latest));
+    }
+
+    #[test]
+    fn nothing_is_asked_for_after_sending_in_an_empty_chat_already_loaded() {
+        let (mut app, place) = just_opened("send-in-empty");
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        let open = app.open.as_mut().unwrap();
+        (open.loading, open.all_loaded) = (None, true);
+        // Scheduled, it's in no history: the chat stays empty.
+        let mut later = yours(place.0, 1070, false);
+        later.scheduling_state = Some(tdlib_rs::enums::MessageSchedulingState::SendWhenOnline);
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: later,
+                old_message_id: 900,
+            },
+        ));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+    }
+
+    /// 2500 messages loaded up to the newest, yours 3400 still sending.
+    fn long_stretch(tag: &str) -> (App, (i64, Option<Topic>)) {
+        let (mut app, place) = just_opened(tag);
+        let mut page = page_of(place.0, 1001..=3500).unwrap();
+        page.retain(|m| m.id != 3400);
+        page.push(yours(place.0, 3400, true));
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().loading = None;
+        (app, place)
+    }
+
+    #[test]
+    fn the_cursor_stays_on_a_message_that_fails_or_is_sent_among_very_many() {
+        for fails in [true, false] {
+            let (mut app, _) = long_stretch("cursor-among-many");
+            app.open.as_mut().unwrap().selected = Some(3400);
+            let id = if fails { 3401 } else { 3600 };
+            match fails {
+                true => is_refused(&mut app, 3400, id),
+                false => is_sent(&mut app, 3400, id),
+            }
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(id), "{fails}");
+            assert!(loaded(&app, id));
+        }
+    }
+
+    #[test]
+    fn what_is_trimmed_past_the_cursor_is_loaded_again_with_yours_still_sending() {
+        let (mut app, place) = long_stretch("trimmed-past-cursor");
+        app.open.as_mut().unwrap().selected = Some(1500);
+        comes(&mut app, 3501);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.at_newest, open.missed), (false, 3501));
+        assert!(!loaded(&app, 3400));
+        app.jump_to_newest(Pane::Chat);
+        let mut page = page_of(place.0, 3300..=3501).unwrap();
+        page.retain(|m| m.id != 3400);
+        app.on_history(place, Page::Latest, Some(page));
+        assert!(app.open.as_ref().unwrap().at_newest && loaded(&app, 3400));
+    }
+
+    #[test]
+    fn a_message_that_fails_before_all_others_of_a_chat_stays_with_them() {
+        let (mut app, place) = just_opened("fails-first");
+        app.on_history(place, Page::Latest, page_of(place.0, 10..=12));
+        app.on_history(place, Page::Older(10), Some(Vec::new()));
+        // Not known here, as in General opened again.
+        is_refused(&mut app, 5, 6);
+        assert!(loaded(&app, 6));
+    }
+
+    #[test]
+    fn the_page_says_better_than_what_was_kept_how_a_message_is() {
+        let (mut app, place) = sending_among_old("unsent-page-wins");
+        app.jump_to_newest(Pane::Chat);
+        let mut page = page_of(place.0, 1001..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        page.push(tdlib_rs::types::Message {
+            is_outgoing: true,
+            ..tdlib_text(place.0, 1061, "as TDLib has it")
+        });
+        app.on_history(place, Page::Latest, Some(page));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.messages[&1061].text, "as TDLib has it");
+    }
+
+    #[test]
+    fn a_comment_sent_shows_only_in_the_comments_and_a_message_of_the_group_only_there() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("sent-comment-pane");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        // The discussion group itself is the chat open.
+        let mut group = OpenChat::new(-500);
+        group.add_page(Page::Latest, Vec::new());
+        app.open = Some(group);
+        let sent = |id, thread: Option<i64>| {
+            Update::MessageSendSucceeded(types::UpdateMessageSendSucceeded {
+                message: types::Message {
+                    topic_id: thread.map(|message_thread_id| {
+                        enums::MessageTopic::Thread(types::MessageTopicThread { message_thread_id })
+                    }),
+                    ..yours(-500, id, false)
+                },
+                old_message_id: 900,
+            })
+        };
+        let in_comments =
+            |app: &App, id| (app.comments.as_ref().unwrap().open.messages).contains_key(&id);
+        app.on_update(sent(1070, Some(9)));
+        assert!(in_comments(&app, 1070) && !loaded(&app, 1070));
+        app.on_update(sent(1071, None));
+        assert!(!in_comments(&app, 1071) && loaded(&app, 1071));
+    }
+
+    #[test]
+    fn a_message_kept_while_it_sends_follows_its_content_and_replies_follow_its_id() {
+        let (mut app, place) = sending_among_old("unsent-content");
+        let open = app.open.as_mut().unwrap();
+        open.reply = Some(Replied::new(1061, &open.messages[&1061]));
+        app.jump_to_newest(Pane::Chat);
+        let edited = tdlib_text(place.0, 1061, "edited since").content;
+        let open = app.open.as_mut().unwrap();
+        open.set_content(1061, &edited);
+        let mut page = page_of(place.0, 1001..=1091).unwrap();
+        page.retain(|m| m.id != 1061);
+        app.on_history(place, Page::Latest, Some(page));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.messages[&1061].text, "edited since");
+
+        app.open.as_mut().unwrap().unload();
+        is_sent(&mut app, 1061, 1070);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.reply.as_ref().unwrap().id, 1070);
+    }
+
+    #[test]
+    fn a_message_deleted_while_it_was_sending_does_not_come_back() {
+        use tdlib_rs::types;
+        let (mut app, place) = just_opened("unsent-deleted");
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        app.jump_to_newest(Pane::Chat);
+        app.on_update(Update::NewMessage(types::UpdateNewMessage {
+            message: yours(place.0, 1061, true),
+        }));
+        app.open.as_mut().unwrap().remove(&[1061]);
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_ref().unwrap();
+        assert!(open.at_newest && !open.messages.contains_key(&1061));
+    }
+
+    #[test]
+    fn g_waits_for_the_newest_page_on_its_way_but_not_for_a_jumps() {
+        let (mut app, place) = just_opened("g-loading");
+        comes(&mut app, 2000);
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        let open = app.open.as_ref().unwrap();
+        assert!(open.messages.contains_key(&2000), "nothing was asked again");
+
+        app.on_history(place, Page::Latest, page_of(place.0, 1941..=2000));
+        app.jump_to_message(Pane::Chat, 400);
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+        app.on_history(place, Page::Around(400), page_of(place.0, 380..=440));
+        let open = app.open.as_ref().unwrap();
+        assert!(!open.messages.contains_key(&400), "the jump was given up");
+    }
+
+    #[test]
+    fn a_jump_refused_while_older_messages_loaded_has_them_loaded_again() {
+        let (mut app, place) = just_opened("jump-over-older");
+        app.on_history(place, Page::Latest, page_of(place.0, 1060..=1060));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Older(1060)));
+        app.jump_to_message(Pane::Chat, 500);
+        app.on_history(place, Page::Around(500), None);
+        assert_eq!(loading(&app), Some(Page::Older(1060)));
+    }
+
+    #[test]
+    fn a_comment_that_comes_while_older_ones_show_is_remembered() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("comments-missed");
+        open_comments_of_first(&mut app, vec![tdlib_text(-500, 5, "hi")]);
+        app.comments.as_mut().unwrap().open.at_newest = false;
+        let message = types::Message {
+            topic_id: Some(enums::MessageTopic::Thread(types::MessageTopicThread {
+                message_thread_id: 9,
+            })),
+            ..tdlib_text(-500, 8, "nice post")
+        };
+        app.on_update(Update::NewMessage(types::UpdateNewMessage { message }));
+        let open = &app.comments.as_ref().unwrap().open;
+        assert_eq!((open.missed, open.messages.contains_key(&8)), (8, false));
+        assert_eq!(app.open.as_ref().unwrap().missed, 0, "not the chat's");
+    }
+
+    #[test]
+    fn a_missed_message_deleted_since_is_looked_for_once() {
+        let mut app = gone_to("missed-deleted", 30, "Landing in Tokyo at nine");
+        let open = app.open.as_mut().unwrap();
+        let place = (open.chat_id, None);
+        (open.at_newest, open.missed, open.selected) = (false, 5000, None);
+        open.loading = Some(Page::Newer(1060));
+        app.on_history(place, Page::Newer(1060), Some(Vec::new()));
+        assert_eq!(
+            app.open.as_ref().unwrap().loading,
+            Some(Page::Newer(1060)),
+            "it may have come after that page"
+        );
+        app.on_history(place, Page::Newer(1060), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.loading, open.at_newest), (None, true));
+    }
+
+    #[test]
+    fn a_missed_message_is_looked_for_until_its_page_comes() {
+        let (mut app, place) = just_opened("missed-far");
+        app.on_history(place, Page::Latest, page_of(place.0, 1001..=1060));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        // Each of these pages ends at what TDLib last said is the newest.
+        for (last, next) in [(1100, 1100), (1200, 1200)] {
+            let newest = tdlib_text(place.0, last, "newest as far as known");
+            app.chats.set_last_message(place.0, Some(&newest), &[]);
+            app.load_newer_messages(Pane::Chat);
+            let page = app.open.as_ref().unwrap().loading.unwrap();
+            app.on_history(place, page, page_of(place.0, last - 99..=last));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.loading, Some(Page::Newer(next)));
+            assert!(!open.at_newest);
+        }
+        // Refused, and an older page says nothing of those after.
+        app.on_history(place, Page::Newer(1200), None);
+        app.load_older_messages(Pane::Chat);
+        app.on_history(place, Page::Older(1001), page_of(place.0, 901..=1000));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+        app.on_history(place, Page::Newer(1200), page_of(place.0, 1201..=1300));
+        assert!(app.open.as_ref().unwrap().at_newest);
+    }
+
+    #[test]
+    fn one_missed_while_another_is_looked_for_is_looked_for_too() {
+        let (mut app, place) = just_opened("missed-meanwhile");
+        app.on_history(place, Page::Latest, page_of(place.0, 1141..=1200));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        let newest = tdlib_text(place.0, 1200, "newest as far as known");
+        app.chats.set_last_message(place.0, Some(&newest), &[]);
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Newer(1200)));
+        // 1300 was deleted; 1301 comes after TDLib put that page together.
+        let came = tdlib_text(place.0, 1301, "meanwhile");
+        app.open.as_mut().unwrap().miss(came);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+    }
+
+    #[test]
+    fn a_page_that_ends_where_newer_ones_were_refused_isnt_the_newest() {
+        let (mut app, place) = just_opened("missed-refused");
+        app.on_history(place, Page::Latest, page_of(place.0, 1141..=1200));
+        let open = app.open.as_mut().unwrap();
+        (open.at_newest, open.missed) = (false, 1300);
+        let newest = tdlib_text(place.0, 1200, "newest as far as known");
+        app.chats.set_last_message(place.0, Some(&newest), &[]);
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1200), Some(Vec::new()));
+        app.on_history(place, Page::Newer(1200), None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        app.jump_to_message(Pane::Chat, 1050);
+        app.on_history(place, Page::Around(1050), page_of(place.0, 1001..=1100));
+        app.load_newer_messages(Pane::Chat);
+        app.on_history(place, Page::Newer(1100), page_of(place.0, 1101..=1200));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(
+            (open.at_newest, open.loading),
+            (false, Some(Page::Newer(1200)))
+        );
+    }
+
+    #[test]
+    fn an_empty_chat_a_jump_failed_in_still_shows_what_comes() {
+        let mut app = test_app("empty-jump");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 0);
+        let place = (chat_id, None);
+        let mut open = OpenChat::new(chat_id);
+        open.all_loaded = true;
+        app.open = Some(open);
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Latest, Some(Vec::new()));
+        comes(&mut app, 2000);
+        assert!(app.open.as_ref().unwrap().messages.contains_key(&2000));
+
+        // Its first page refused too, what comes has it asked for again.
+        app.open = Some(OpenChat::new(chat_id));
+        app.jump_to_message(Pane::Chat, 400);
+        app.on_history(place, Page::Around(400), None);
+        app.on_history(place, Page::Latest, None);
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        comes(&mut app, 2001);
+        assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_message_landed_on_near_the_end_of_what_is_loaded_loads_more_round_it() {
+        // The 3rd of 60: older ones come first, then nothing is missing.
+        let mut app = gone_to("landed-edge", 3, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        let place = (open.chat_id, None);
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+        let older = (900..940).map(|id| tdlib_text(place.0, id, "filler"));
+        app.on_history(place, Page::Older(1001), Some(older.collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        let app = gone_to("landed-edge-newer", 58, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+        // Half of a pane this tall takes more than the 29 before it.
+        let mut app = gone_to("landed-tall-pane", 30, "Landing in Tokyo at nine");
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let mut terminal = Terminal::new(TestBackend::new(120, 100)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        app.load_round_landed(Pane::Chat, true, true);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+    }
+
+    #[test]
+    fn the_wheel_does_not_stop_a_message_on_its_way_from_landing() {
+        let mut app = gone_to("landed-wheel", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 530, Light::Bubble(String::new()));
+        history_and_lit(&mut app);
+        app.open.as_mut().unwrap().scroll_lines(3);
+        let mut page = page_of(chat_id, 501..=560).unwrap();
+        page[29] = tdlib_text(chat_id, 530, "Tokyo again");
+        app.on_history((chat_id, None), Page::Around(530), Some(page));
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
     }
 
     #[test]
@@ -18195,7 +22053,10 @@ mod tests {
         let chat = app.chats.add_local(chat_id, "Catch up", None);
         chat.unread = 5;
         chat.last_message = 42;
+        let (_, mut newest) = app.open.as_mut().unwrap().messages.pop_first().unwrap();
+        newest.outgoing = false;
         app.open_chat(chat_id);
+        app.open.as_mut().unwrap().messages.insert(42, newest);
         app.focus = Focus::Chats;
         app.selected = Some(chat_id);
 
@@ -18219,6 +22080,368 @@ mod tests {
         assert!(app.confirm.is_none(), "read");
         // The open chat's view follows it: its timers went on time.
         assert_eq!(app.open.as_ref().unwrap().seen, 42);
+    }
+
+    /// TDLib's word on how a chat notifies: muted for `mute_for` seconds
+    /// more, as TDLib counts them when it sends the update.
+    fn notifies(app: &mut App, chat_id: i64, mute_for: i32) {
+        app.on_update(Update::ChatNotificationSettings(
+            tdlib_rs::types::UpdateChatNotificationSettings {
+                chat_id,
+                notification_settings: tdlib_rs::types::ChatNotificationSettings {
+                    mute_for,
+                    ..Default::default()
+                },
+            },
+        ));
+    }
+
+    /// TDLib moves a chat in the main list; order 0 takes it out.
+    fn move_in_list(app: &mut App, chat_id: i64, order: i64) {
+        let position = tdlib_rs::types::ChatPosition {
+            list: tdlib_rs::enums::ChatList::Main,
+            order,
+            is_pinned: false,
+            source: None,
+        };
+        app.on_update(Update::ChatPosition(tdlib_rs::types::UpdateChatPosition {
+            chat_id,
+            position,
+        }));
+        app.chats.refresh();
+    }
+
+    /// The list's cursor on a new chat called `title`, at the top.
+    fn chat_on_top(app: &mut App, chat_id: i64, title: &str, order: i64) {
+        app.chats.add_local(chat_id, title, None);
+        move_in_list(app, chat_id, order);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+    }
+
+    #[test]
+    fn m_on_a_chat_that_isnt_muted_asks_how_long_naming_the_chat() {
+        let mut app = test_app("mute-asks");
+        let chat_id = 9201;
+        app.chats.add_local(chat_id, "Quiet Corner", None).peer = Some(Peer::User(9201));
+        app.chats.set_badge(Peer::User(9201), Some(Badge::Scam));
+        move_in_list(&mut app, chat_id, 9_000_000);
+        app.focus = Focus::Chats;
+        app.selected = Some(chat_id);
+
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        let menu = app.mute_menu.as_ref().expect("asks how long");
+        // On Forever, what one tap on mute does in Telegram's apps.
+        assert_eq!(menu.choice(), (chat_id, i32::MAX));
+        let rows = screen(&mut app);
+        let verdict = rows
+            .iter()
+            .position(|r| r.contains("Telegram marks it as a SCAM"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(
+            rows[verdict + 1].contains("Quiet Corner"),
+            "the name under its verdict: {rows:#?}"
+        );
+        let choices = ["For 1 hour", "For 8 hours", "For 2 days", "Forever"];
+        let at: Vec<usize> = choices
+            .iter()
+            .map(|c| rows.iter().position(|r| r.contains(c)).unwrap())
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{rows:#?}");
+        assert!(rows[at[3]].contains("▌Forever"), "the cursor: {rows:#?}");
+
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(app.status.is_none(), "nothing muted");
+    }
+
+    #[test]
+    fn enter_mutes_the_chat_the_popup_names_for_as_long_as_picked_whatever_the_list_did() {
+        let mut app = test_app("mute-8-hours");
+        let (named, other) = (9211, 9212);
+        chat_on_top(&mut app, other, "Other Room", 9_000_000);
+        chat_on_top(&mut app, named, "Named Room", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+
+        // A message in the other chat puts it on top, and the list's cursor
+        // ends up on it.
+        move_in_list(&mut app, other, 9_000_002);
+        assert_eq!(app.chats.ids().first(), Some(&other));
+        app.selected = Some(other);
+
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.mute_menu.as_ref().unwrap().choice(), (named, 28800));
+        let rows = screen(&mut app);
+        let first = rows.iter().position(|r| r.contains("For 1 hour")).unwrap();
+        assert!(rows[first - 2].contains("Named Room"), "{rows:#?}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(status.starts_with("Muted until "), "{status}");
+        assert!(status.ends_with(": Named Room"), "{status}");
+        let kept = &app.chats.get(named).unwrap().notifications;
+        assert_eq!(kept.mute_for, 28800);
+        assert!(!app.chats.muted(other));
+    }
+
+    #[test]
+    fn m_on_a_muted_chat_unmutes_it_without_asking() {
+        let mut app = test_app("mute-unmute");
+        let chat_id = 9221;
+        chat_on_top(&mut app, chat_id, "Loud Room", 9_000_000);
+        notifies(&mut app, chat_id, 3600);
+        assert!(app.chats.muted(chat_id));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_none());
+        assert!(!app.chats.muted(chat_id));
+    }
+
+    #[test]
+    fn m_on_saved_messages_says_its_notifications_cant_be_changed() {
+        let mut app = test_app("mute-saved");
+        let chat_id = 9251;
+        chat_on_top(&mut app, chat_id, "Me", 9_000_000);
+        app.chats.set_my_id(chat_id);
+        // Drawn as muted or not: private chats may be, by default.
+        for mute_for in [0, 3600] {
+            notifies(&mut app, chat_id, mute_for);
+            press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+            assert!(app.mute_menu.is_none());
+            assert_eq!(app.chats.muted(chat_id), mute_for > 0, "left as it was");
+            assert_eq!(
+                app.status.take().as_deref(),
+                Some("Notifications of Saved Messages can't be changed")
+            );
+        }
+    }
+
+    #[test]
+    fn alt_enter_starts_a_new_line_in_the_composer_and_is_no_enter_in_what_esc_closes() {
+        let mut app = test_app("alt-enter");
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Picker);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Picker);
+
+        app.focus = Focus::Chats;
+        press(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(app.layer(), Layer::Prompt);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(app.layer(), Layer::Prompt);
+
+        app.focus = Focus::Input;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('b'), KeyModifiers::NONE);
+        let written = app.open.as_ref().unwrap().composer.lines().join("\n");
+        assert_eq!(written, "a\nb");
+    }
+
+    #[test]
+    fn alt_with_a_letter_neither_cancels_a_scheduled_message_nor_copies_a_selection() {
+        let mut app = test_app("alt-letters");
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::ALT);
+        assert!(app.confirm.is_none());
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.take().is_some());
+        app.scheduled_menu = None;
+
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.text_select = Some(TextSelect::new(chat_id, 1, "some words".into()));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::ALT);
+        assert!(!app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        assert!(app.text_select.as_ref().unwrap().selecting());
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        assert!(app.text_select.is_some(), "not copied");
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_l_or_o_does_nothing_in_the_media_list() {
+        let mut app = test_app("media-ctrl-l");
+        let ask = crate::search::parse("has:link").unwrap();
+        app.media_menu = Some(crate::search::MediaMenu::new("has:link".into(), ask));
+        for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            press(&mut app, KeyCode::Char('l'), with);
+            assert!(app.media_menu.is_some());
+            press(&mut app, KeyCode::Char('O'), with | KeyModifiers::SHIFT);
+            assert_eq!(app.status, None);
+        }
+        press(&mut app, KeyCode::Char('O'), KeyModifiers::SHIFT);
+        assert_eq!(app.status.as_deref(), Some("No file in this message"));
+        press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert!(app.media_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_does_nothing_in_a_popup_where_the_letter_acts() {
+        let mut app = test_app("popup-ctrl");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (&id, msg) = app
+            .open
+            .as_ref()
+            .unwrap()
+            .messages
+            .last_key_value()
+            .unwrap();
+        let pinned = Pinned::new(id, msg);
+        app.open.as_mut().unwrap().pinned = vec![pinned];
+
+        // Each popup, and the key that acts in it without Ctrl.
+        type Opens = fn(&mut App, i64, i64);
+        let popups: [(Layer, char, Opens); 8] = [
+            (Layer::Confirm, 'y', |app, chat_id, _| {
+                let mut confirm = Confirm::new("Leave?", vec![], Confirmed::Leave(chat_id));
+                confirm.shown = Instant::now() - CONFIRM_GRACE;
+                app.confirm = Some(confirm);
+            }),
+            (Layer::Delete, 'l', |app, chat_id, message_id| {
+                app.delete_menu = Some(DeleteMenu {
+                    chat_id,
+                    message_id,
+                    snippet: "hi".into(),
+                    choices: vec![DeleteChoice::Everyone],
+                    selected: 0,
+                });
+            }),
+            (Layer::Vote, 'l', |app, chat_id, message_id| {
+                app.vote_menu = Some(VoteMenu {
+                    chat_id,
+                    message_id,
+                    question: "?".into(),
+                    answers: vec!["a".into()],
+                    ticked: vec![false],
+                    several: false,
+                    can_retract: false,
+                    selected: 0,
+                });
+            }),
+            (Layer::Pin, 'l', |app, _, id| {
+                let mut menu = PinMenu::new(id, "hi".into(), Place::Group, String::new());
+                menu.choices = vec![crate::pins::PinChoice::Quietly];
+                app.pin_menu = Some(menu);
+            }),
+            (Layer::Pinned, 'l', |app, _, _| {
+                app.pinned_menu = PinnedMenu::new(&app.open.as_ref().unwrap().pinned);
+            }),
+            (Layer::Timer, 'l', |app, chat_id, _| {
+                app.timer_menu = Some(TimerMenu::new(chat_id, 0));
+            }),
+            (Layer::Mute, 'l', |app, chat_id, _| {
+                app.mute_menu = Some(MuteMenu::new(chat_id));
+            }),
+            (Layer::Menu, 'h', |app, _, _| {
+                app.menu = Some(PickMenu {
+                    action: MenuAction::Copy,
+                    targets: vec![Target::Text("hi".into())],
+                    selected: 0,
+                });
+            }),
+        ];
+        for (layer, acts, open) in popups {
+            open(&mut app, chat_id, id);
+            assert_eq!(app.layer(), layer);
+            // Esc and a letter that arrive together are read as Alt-letter.
+            for with in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                for c in ['l', 'h', 'y', 'q'] {
+                    press(&mut app, KeyCode::Char(c), with);
+                    assert_eq!(app.layer(), layer, "{with}-{c}");
+                }
+            }
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.layer(), layer, "Alt-Enter");
+            press(&mut app, KeyCode::Char(acts), KeyModifiers::NONE);
+            assert_ne!(app.layer(), layer, "{acts} alone");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_is_as_wide_as_its_chats_name_where_there_is_room() {
+        let mut app = test_app("mute-long-name");
+        let name = "Acme Engineering Announcements - Backend";
+        chat_on_top(&mut app, 9281, name, 9_000_000);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        let rows = screen_of(&mut app, 160);
+        assert!(rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        let rows = screen_of(&mut app, 60);
+        assert!(!rows.iter().any(|r| r.contains(name)), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("▌Forever")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_mute_popup_shows_its_chat_and_the_choice_under_the_cursor_in_a_short_window() {
+        let mut app = test_app("mute-short");
+        let chat_id = 9271;
+        chat_on_top(&mut app, chat_id, "Fake Bank", 9_000_000);
+        app.chats.add_local(chat_id, "Fake Bank", None).peer = Some(Peer::User(9271));
+        app.chats.set_badge(Peer::User(9271), Some(Badge::Fake));
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        // The list's own row for the chat would show the name too.
+        app.chats.show(List::Archive);
+        app.chats.refresh();
+        for height in 5..=9 {
+            let rows = screen_sized(&mut app, 100, height);
+            let shows = |what: &str| rows.iter().any(|r| r.contains(what));
+            assert!(shows("▌For 2 days") && shows("Fake Bank"), "{rows:#?}");
+            // Its verdict too, as far as there's room.
+            assert_eq!(shows("marks it as FAKE"), height >= 6, "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn the_mute_popup_stays_when_its_chat_leaves_the_list_and_closes_on_logging_out() {
+        let mut app = test_app("mute-gone");
+        let (gone, kept) = (9231, 9232);
+        chat_on_top(&mut app, kept, "Kept", 9_000_000);
+        chat_on_top(&mut app, gone, "Gone", 9_000_001);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        // Read on the phone, say, in a folder without read chats: Enter must
+        // not reach the list, where it would open another chat.
+        move_in_list(&mut app, gone, 0);
+        app.follow_the_list();
+        assert_ne!(app.selected, Some(gone));
+        let open = app.open.as_ref().map(|o| o.chat_id);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.chats.muted(gone) && !app.chats.muted(kept));
+        assert_eq!(app.open.as_ref().map(|o| o.chat_id), open);
+
+        app.selected = Some(kept);
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(app.mute_menu.is_some());
+        app.forget_session();
+        assert!(app.mute_menu.is_none());
+    }
+
+    #[test]
+    fn a_chat_comes_back_from_muted_in_the_list_once_tdlib_says_its_mute_ran_out() {
+        let mut app = test_app("mute-ran-out");
+        let chat_id = 9241;
+        chat_on_top(&mut app, chat_id, "Back Soon", 9_000_000);
+        app.chats.set_unread(chat_id, 3);
+        let row = |app: &mut App| {
+            let rows = screen(app);
+            rows.into_iter().find(|r| r.contains("Back Soon")).unwrap()
+        };
+        assert!(!row(&mut app).contains('🔕'));
+        notifies(&mut app, chat_id, 3600);
+        assert!(row(&mut app).contains('🔕'));
+        // TDLib's own update when the hour is up.
+        notifies(&mut app, chat_id, 0);
+        assert!(!row(&mut app).contains('🔕'));
     }
 
     /// An app with these chats last in its list, by id and unread count,
@@ -18650,6 +22873,7 @@ mod tests {
             .find(|&id| app.chats.is_forum(id))
             .unwrap();
         app.chats.set_unread(forum_id, 3);
+        app.chats.set_mentions(forum_id, 0);
         app.enter_forum(forum_id);
         let asked = app.topics_asked;
         // An open forum's pages name each topic's newest message.
@@ -18700,6 +22924,7 @@ mod tests {
             .find(|&id| app.chats.is_forum(id))
             .unwrap();
         app.chats.set_unread(forum_id, 2);
+        app.chats.set_mentions(forum_id, 0);
         app.enter_forum(forum_id);
         // A page that doesn't name its newest message says nothing by its
         // zero unread: a forum never opened comes like that.
@@ -18741,6 +22966,7 @@ mod tests {
             .find(|&id| app.chats.is_forum(id))
             .unwrap();
         app.chats.set_unread(forum_id, 0);
+        app.chats.set_mentions(forum_id, 0);
         app.enter_forum(forum_id);
         let topic_read_to = move |id, up_to, newest| ForumTopic {
             last_message: Some(tdlib_text(forum_id, newest, "hi")),
@@ -18916,6 +23142,73 @@ mod tests {
             },
         ));
         assert_eq!(recounted(&app), 120);
+    }
+
+    #[test]
+    fn the_chat_isnt_read_for_its_row_up_to_a_message_with_unread_reactions() {
+        let mut app = test_app("forum-recount-reactions");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_unread(forum_id, 1);
+        app.chats.set_reactions(forum_id, 1);
+        let mut reacted = ForumTopic {
+            unread_reaction_count: 1,
+            ..read_to(31, 120, 120)
+        };
+        reacted.last_message.as_mut().unwrap().is_outgoing = true;
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![reacted], 1)),
+        });
+        let recounted = |app: &App| app.forum.as_ref().unwrap().recounted;
+        assert_eq!(recounted(&app), 0, "viewing it could read them");
+        app.on_update(Update::ChatUnreadReactionCount(
+            tdlib_rs::types::UpdateChatUnreadReactionCount {
+                chat_id: forum_id,
+                unread_reaction_count: 0,
+            },
+        ));
+        assert_eq!(recounted(&app), 120);
+    }
+
+    #[test]
+    fn unread_reactions_in_another_topic_dont_keep_the_forums_row_counting() {
+        let mut app = test_app("forum-recount-other-reactions");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_unread(forum_id, 1);
+        app.chats.set_reactions(forum_id, 1);
+        let reacted = ForumTopic {
+            unread_reaction_count: 1,
+            ..read_to(32, 90, 90)
+        };
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 120, 120), reacted], 2)),
+        });
+        assert_eq!(app.forum.as_ref().unwrap().recounted, 120);
+    }
+
+    #[test]
+    fn ge_counts_the_reactions_of_the_topic_open_not_the_whole_forum() {
+        let mut app = test_app("reactions-topic");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_reactions(forum_id, 1);
+        let reacted = ForumTopic {
+            unread_reaction_count: 1,
+            ..read_to(32, 120, 120)
+        };
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![read_to(31, 120, 120), reacted], 2)),
+        });
+        let mut open = OpenChat::new(forum_id);
+        open.topic = Some(31);
+        app.open = Some(open);
+        assert_eq!(app.unread_reactions(), 0, "they're in another topic");
+        app.open.as_mut().unwrap().topic = Some(32);
+        assert_eq!(app.unread_reactions(), 1);
     }
 
     #[test]
@@ -19589,6 +23882,933 @@ mod tests {
         assert!(app.prompt.is_some(), "an admin's");
     }
 
+    /// A group open in the app, whose admins let its members send `members`.
+    fn open_group(app: &mut App, members: tdlib_rs::types::ChatPermissions) {
+        let group = 700;
+        app.chats.add_local(group, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_permissions(group, &members);
+        app.chats.set_boosts(9, 0, 0);
+        app.open = Some(OpenChat::new(group));
+        app.focus = Focus::Messages;
+    }
+
+    /// Your place in [`open_group`]'s group, as TDLib says it.
+    fn group_status(status: ChatMemberStatus) -> Update {
+        Update::Supergroup(tdlib_rs::types::UpdateSupergroup {
+            supergroup: tdlib_rs::types::Supergroup {
+                id: 9,
+                usernames: None,
+                date: 0,
+                status,
+                member_count: 3,
+                boost_level: 0,
+                has_automatic_translation: false,
+                has_linked_chat: false,
+                has_location: false,
+                sign_messages: false,
+                show_message_sender: false,
+                join_to_send_messages: false,
+                join_by_request: false,
+                is_slow_mode_enabled: false,
+                is_channel: false,
+                is_broadcast_group: false,
+                is_forum: false,
+                is_direct_messages_group: false,
+                is_administered_direct_messages_group: false,
+                verification_status: None,
+                has_direct_messages_group: false,
+                has_forum_tabs: false,
+                restriction_info: None,
+                paid_message_star_count: 0,
+                active_story_state: None,
+            },
+        })
+    }
+
+    fn muted(until: i32) -> ChatMemberStatus {
+        ChatMemberStatus::Restricted(tdlib_rs::types::ChatMemberStatusRestricted {
+            is_member: true,
+            restricted_until_date: until,
+            permissions: Default::default(),
+        })
+    }
+
+    fn all_messages() -> tdlib_rs::types::ChatPermissions {
+        tdlib_rs::types::ChatPermissions {
+            can_send_basic_messages: true,
+            can_send_photos: true,
+            can_send_documents: true,
+            can_send_voice_notes: true,
+            can_send_polls: true,
+            can_send_other_messages: true,
+            ..Default::default()
+        }
+    }
+
+    const MUTED: &str = "The admins of this group have restricted your ability to send messages";
+
+    #[test]
+    fn nothing_starts_a_message_while_a_groups_admins_mute_you() {
+        let mut app = test_app("muted");
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        let peer = Peer::Supergroup(9);
+        app.chats.set_status(peer, &muted(0));
+        for key in ['i', 'r', 'a', 'p', 'V'] {
+            app.status = None;
+            app.on_key(KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.status.as_deref(), Some(MUTED), "{key}");
+            assert_eq!(app.focus, Focus::Messages, "{key}");
+            assert!(app.prompt.is_none() && app.recording.is_none(), "{key}");
+        }
+        // `r` in the `v` popup too, which stays for its text to be copied.
+        app.status = None;
+        app.on_key(KeyEvent::from(KeyCode::Char('v')));
+        app.on_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.text_select.take().is_some());
+        assert!(app.open.as_ref().unwrap().reply.is_none());
+        // Muted while writing: Enter keeps what's written.
+        app.focus = Focus::Input;
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        app.status = None;
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["hello"]);
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        assert!(app.stickers.is_none());
+
+        // Over once TDLib says so, before its date by this computer's clock
+        // too, or by its date, as TDLib doesn't always say.
+        let member = ChatMemberStatus::Member(Default::default());
+        for over in [member, muted(1)] {
+            app.focus = Focus::Messages;
+            app.on_update(group_status(muted(i32::MAX)));
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus, Focus::Messages);
+            app.on_update(group_status(over));
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus, Focus::Input);
+        }
+    }
+
+    #[test]
+    fn enter_isnt_hinted_while_writing_where_it_would_be_refused() {
+        let mut app = test_app("muted-enter-hint");
+        app.screen = Screen::Main;
+        open_group(&mut app, all_messages());
+        app.focus = Focus::Input;
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        let member = ChatMemberStatus::Member(Default::default());
+        for panel in [false, true] {
+            app.stickers = panel.then(|| StickerPanel::new(700));
+            for (status, there) in [(member.clone(), true), (muted(0), false)] {
+                app.on_update(group_status(status));
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains("Enter send"), there, "{shown}");
+                assert!(shown.contains("Esc"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_goes_on_in_a_group_that_muted_you() {
+        let mut app = test_app("muted-edit");
+        let id = plain_message(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        assert!(app.cant_send(chat_id, What::ANY).is_some());
+        app.start_edit(id, "fixed".into());
+        app.focus = Focus::Messages;
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["fixed"]);
+    }
+
+    #[test]
+    fn a_group_that_takes_only_photos_refuses_the_text_alone() {
+        let mut app = test_app("photos-only");
+        let photos = tdlib_rs::types::ChatPermissions {
+            can_send_photos: true,
+            ..Default::default()
+        };
+        open_group(&mut app, photos);
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Input);
+        app.open.as_mut().unwrap().composer.insert_str("hello");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send text messages")
+        );
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["hello"]);
+    }
+
+    #[test]
+    fn a_group_you_boosted_enough_lets_you_write_where_its_members_cant() {
+        let mut app = test_app("boosted");
+        open_group(&mut app, Default::default());
+        for (mine, needed, writes) in [(0, 0, false), (1, 2, false), (2, 2, true)] {
+            app.focus = Focus::Messages;
+            app.chats.set_boosts(9, mine, needed);
+            app.on_key(KeyEvent::from(KeyCode::Char('i')));
+            assert_eq!(app.focus == Focus::Input, writes, "{mine} of {needed}");
+        }
+        // Your own restriction stays.
+        app.focus = Focus::Messages;
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        // Until TDLib says how much you boosted a group, Telegram decides.
+        app.chats.add_local(701, "Climbing", None).peer = Some(Peer::Supergroup(10));
+        app.chats.set_permissions(701, &Default::default());
+        assert_eq!(app.cant_send(701, What::ANY), None);
+        // The answer says so first; one an update overtook changes nothing.
+        let answer = |mine| TgEvent::Boosts {
+            supergroup_id: 10,
+            mine,
+            needed: 2,
+        };
+        app.on_tg(answer(0));
+        assert!(app.cant_send(701, What::ANY).is_some());
+        app.chats.set_boosts(10, 2, 2);
+        app.on_tg(answer(0));
+        assert_eq!(app.cant_send(701, What::ANY), None);
+    }
+
+    fn only_text() -> tdlib_rs::types::ChatPermissions {
+        tdlib_rs::types::ChatPermissions {
+            can_send_basic_messages: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_path_pasted_where_files_cant_go_stays_text() {
+        let mut app = test_app("paste-path-text");
+        open_group(&mut app, only_text());
+        let file = std::env::temp_dir().join("tuigram-test-paste-path-text.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.composer.lines(), [path.as_str()]);
+        assert!(open.attachments.is_empty());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send files")
+        );
+        // Nor where photos go but not files, as this one would.
+        let photos = tdlib_rs::types::ChatPermissions {
+            can_send_photos: true,
+            ..only_text()
+        };
+        open_group(&mut app, photos);
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.composer.lines(), [path.as_str()]);
+        assert!(open.attachments.is_empty());
+        // Nor from `a`, which keeps the path to fix.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        app.on_terminal_event(Event::Paste(path.clone()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        assert_eq!(app.prompt.take().unwrap().query(), path);
+        // Not writing, it isn't attached either: it could never go.
+        app.focus = Focus::Messages;
+        app.status = None;
+        app.on_terminal_event(Event::Paste(path.clone()));
+        assert!(app.open.as_ref().unwrap().attachments.is_empty());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send files")
+        );
+        // A photo is attached where only files go: Ctrl-t sends it as one.
+        let files = tdlib_rs::types::ChatPermissions {
+            can_send_documents: true,
+            ..only_text()
+        };
+        open_group(&mut app, files);
+        app.focus = Focus::Input;
+        let photo = std::env::temp_dir().join("tuigram-test-paste-path-photo.png");
+        image::RgbImage::new(40, 30).save(&photo).unwrap();
+        app.status = Some("This group doesn't let its members send files".into());
+        app.on_terminal_event(Event::Paste(photo.to_string_lossy().into_owned()));
+        assert_eq!(app.status, None, "what an earlier key said is over");
+        assert_eq!(app.open.as_ref().unwrap().attachments.len(), 1);
+        assert!(app.cant_send_written().is_some(), "not as a photo");
+        app.screen = Screen::Main;
+        app.status = None;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Ctrl-t send as files"), "{shown}");
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(app.cant_send_written(), None, "as a file");
+        // Nor is Ctrl-t hinted where it only leads to a refusal.
+        app.status = None;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(!shown.contains("Ctrl-t send as"), "{shown}");
+        let _ = std::fs::remove_file(&photo);
+        // Where files go, it's attached.
+        open_group(&mut app, all_messages());
+        app.focus = Focus::Input;
+        app.on_terminal_event(Event::Paste(path));
+        assert_eq!(app.open.as_ref().unwrap().attachments.len(), 1);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_mute_that_comes_midway_stops_a_poll_a_paste_and_a_scheduled_message() {
+        let mut app = test_app("muted-midway");
+        let none = KeyModifiers::NONE;
+        let peer = Peer::Supergroup(9);
+        open_group(&mut app, all_messages());
+        command(&mut app, "poll");
+        for line in ["Lunch?", "Pizza", "Sushi", ""] {
+            for c in line.chars() {
+                press(&mut app, KeyCode::Char(c), none);
+            }
+            press(&mut app, KeyCode::Enter, none);
+        }
+        app.chats.set_status(peer, &muted(0));
+        press(&mut app, KeyCode::Enter, none);
+        app.screen = Screen::Main;
+        let shown = screen_of(&mut app, 200).join("\n");
+        assert!(shown.contains("POLL   a"), "{shown}");
+        assert_eq!(shown.matches(MUTED).count(), 2, "the box, the bar: {shown}");
+        let bar = screen_of(&mut app, 80).pop().unwrap();
+        assert!(bar.contains("restricted your ability to send"), "{bar}");
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        let kept = app.prompt.as_ref().and_then(|p| p.poll.as_ref()).unwrap();
+        assert_eq!(kept.answers, ["Pizza", "Sushi"], "to send once it's lifted");
+        // Pasting in it, like a key, clears what it said.
+        app.status = Some("A poll needs a question".into());
+        app.on_terminal_event(Event::Paste("Lunch?".into()));
+        assert_eq!(app.status, None);
+
+        app.prompt = None;
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_pasted(Pasted {
+            place,
+            content: Ok(Paste::Text("copied".into())),
+        });
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        assert_eq!(app.focus, Focus::Messages);
+
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Enter, none);
+        assert!(app.confirm.is_none(), "not asked what can't be done");
+        assert_eq!(app.status.take().as_deref(), Some(MUTED));
+        // Muted between Enter and `y`.
+        (app.chats).set_status(peer, &ChatMemberStatus::Member(Default::default()));
+        press(&mut app, KeyCode::Enter, none);
+        app.chats.set_status(peer, &muted(0));
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), none);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.sending_scheduled.is_empty());
+    }
+
+    #[test]
+    fn i_asks_to_join_a_group_whose_members_cant_write_and_says_so() {
+        let mut app = test_app("join-closed");
+        app.screen = Screen::Main;
+        open_group(&mut app, Default::default());
+        app.chats.set_member(9, false);
+        let refused = "This group doesn't let its members send messages";
+        for (members, title, why) in [
+            (Default::default(), "Join this group?", refused),
+            (all_messages(), "Join to write here?", "Join it to write"),
+        ] {
+            app.chats.set_permissions(700, &members);
+            press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+            assert!(app.confirm.take().is_some_and(|c| {
+                assert!(c.lines[1].starts_with(why), "{:?}", c.lines);
+                c.title == title
+            }));
+        }
+    }
+
+    #[test]
+    fn a_group_left_while_restricted_can_be_joined_again() {
+        assert!(is_in(&muted(0)));
+        let ChatMemberStatus::Restricted(mut left) = muted(0) else {
+            unreachable!()
+        };
+        left.is_member = false;
+        let left = ChatMemberStatus::Restricted(left);
+        assert!(!is_in(&left) && !is_in(&ChatMemberStatus::Left));
+        assert!(is_in(&ChatMemberStatus::Member(Default::default())));
+
+        let mut app = test_app("left-restricted");
+        open_group(&mut app, all_messages());
+        app.on_update(group_status(left));
+        press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        let confirm = app.confirm.as_ref().expect("asks to join");
+        assert_eq!(confirm.lines[1], MUTED);
+    }
+
+    #[test]
+    fn a_recording_waits_for_a_mute_to_end_instead_of_being_lost() {
+        let mut app = test_app("record-muted");
+        open_group(&mut app, all_messages());
+        let peer = Peer::Supergroup(9);
+        app.chats.set_status(peer, &muted(0));
+        let path = std::env::temp_dir().join("tuigram-test-record-muted.ogg");
+        std::fs::write(&path, b"x").unwrap();
+        let action = Confirmed::Voice {
+            chat_id: 700,
+            topic: None,
+            take: Take::at(path.clone()),
+        };
+        let mut confirm = Confirm::new("Send the voice message?", Vec::new(), action);
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        app.confirm = Some(confirm);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.confirm.is_some() && path.exists());
+        app.screen = Screen::Main;
+        // Said once, also beside what hides the status.
+        for pasting in [false, true] {
+            app.pasting = pasting;
+            let bar = screen_of(&mut app, 300).pop().unwrap();
+            assert_eq!(bar.matches(MUTED).count(), 1, "{bar}");
+        }
+        app.pasting = false;
+        app.status = None;
+        let rows = screen_of(&mut app, 300);
+        let shown = rows.join("\n");
+        assert!(!shown.contains("y send"), "{shown}");
+        assert_eq!(shown.matches("Esc cancel").count(), 2, "{shown}");
+        // Or cancelling would look like all there is.
+        assert!(rows.last().unwrap().contains(MUTED), "{shown}");
+        (app.chats).set_status(peer, &ChatMemberStatus::Member(Default::default()));
+        let shown = screen_of(&mut app, 300).join("\n");
+        assert_eq!(shown.matches("y send").count(), 2, "{shown}");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status, None);
+        assert!(app.confirm.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enter_isnt_offered_in_a_popup_whose_message_cant_go() {
+        use crate::buttons::Button;
+        let mut app = test_app("muted-popups");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        // An edit left open doesn't bring them back: Enter saves it only
+        // in the message box.
+        app.open.as_mut().unwrap().messages = messages;
+        app.start_edit(id, "fixed".into());
+        app.focus = Focus::Messages;
+        assert!(app.open.as_ref().unwrap().editing.is_some());
+        let check = |app: &mut App, bar: &str, border: &str| {
+            for (status, there) in [
+                (ChatMemberStatus::Member(Default::default()), true),
+                (muted(0), false),
+            ] {
+                app.chats.set_status(Peer::Supergroup(9), &status);
+                let shown = screen_of(app, 300).join("\n");
+                assert_eq!(shown.contains(bar), there, "{bar}: {shown}");
+                assert_eq!(shown.contains(border), there, "{border}: {shown}");
+                assert!(shown.contains("Esc close"), "{shown}");
+            }
+        };
+        check(&mut app, "Enter send it now", "Enter send now");
+        // Without it, the others keep their words in less room.
+        let narrow = screen_of(&mut app, 36).join("\n");
+        assert!(narrow.contains("d cancel · Esc close"), "{narrow}");
+        app.scheduled_menu = None;
+        let yes = Button {
+            label: "Yes".into(),
+            press: Press::Send("Yes".into()),
+        };
+        app.button_menu = Some(ButtonMenu {
+            chat_id: 700,
+            message_id: 1,
+            snippet: "Lunch?".into(),
+            reply: true,
+            rows: vec![vec![yes]],
+            row: 0,
+            col: 0,
+            shown: Instant::now() - CONFIRM_GRACE,
+        });
+        check(&mut app, "Enter send its words", "Enter send · Esc");
+        // Its last line says why; the message box has the edit.
+        let shown = screen_of(&mut app, 300).join("\n");
+        assert!(!shown.contains("Sends as you"), "{shown}");
+        let why = "The admins of this group have";
+        assert_eq!(shown.matches(why).count(), 1, "{shown}");
+        // Pressed anyway, it says why and the other buttons stay.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some(MUTED));
+        assert!(app.button_menu.is_some());
+    }
+
+    #[test]
+    fn a_die_can_be_pasted_where_only_stickers_and_dice_go() {
+        let mut app = test_app("paste-die");
+        let extras = tdlib_rs::types::ChatPermissions {
+            can_send_other_messages: true,
+            ..Default::default()
+        };
+        open_group(&mut app, extras);
+        let place = app.open.as_ref().unwrap().destination();
+        app.on_pasted(Pasted {
+            place,
+            content: Ok(Paste::Text("🎲".into())),
+        });
+        assert_eq!(app.open.as_ref().unwrap().composer.lines(), ["🎲"]);
+        assert_eq!(app.cant_send_written(), None);
+    }
+
+    #[test]
+    fn a_group_that_takes_only_voice_messages_offers_nothing_to_write() {
+        let mut app = test_app("voice-only");
+        app.screen = Screen::Main;
+        let voice = tdlib_rs::types::ChatPermissions {
+            can_send_voice_notes: true,
+            ..Default::default()
+        };
+        plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, voice);
+        app.open.as_mut().unwrap().messages = messages;
+        let shown = screen_of(&mut app, 500).join("\n");
+        for key in ["i write", "r reply", "p paste"] {
+            assert!(!shown.contains(key), "{key}: {shown}");
+        }
+        assert!(shown.contains("V record"), "{shown}");
+        for key in ['i', 'r', 'p'] {
+            app.status = None;
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            assert_eq!(app.focus, Focus::Messages, "{key}");
+            assert_eq!(
+                app.status.as_deref(),
+                Some("This group doesn't let its members send text messages")
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_hint_of_i_only_on_its_own_topic() {
+        let mut app = test_app("muted-topic-edit");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        app.chats.set_forum(9, true);
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        let mut forum = Forum::new(700);
+        for (topic, name) in [(31, "Trails"), (32, "Gear")] {
+            forum.add_local(topics::Topic::local(topic, name, 0, 0, ""));
+        }
+        app.forum = Some(forum);
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected, open.topic) = (messages, Some(id), Some(31));
+        app.start_edit(id, "fixed".into());
+        app.selected = Some(700);
+        for (cursor, there) in [(31, true), (32, false)] {
+            app.forum.as_mut().unwrap().selected = Some(cursor);
+            for focus in [Focus::Topics, Focus::Chats] {
+                app.focus = focus;
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains("i write"), there, "{focus:?}: {shown}");
+            }
+        }
+        // One opened from a link may not be loaded yet.
+        app.forum.as_mut().unwrap().selected = Some(33);
+        app.open.as_mut().unwrap().topic = Some(33);
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("i write"), "{shown}");
+    }
+
+    #[test]
+    fn i_is_hinted_in_the_lists_only_for_a_chat_you_can_write_in() {
+        let mut app = test_app("muted-lists");
+        app.screen = Screen::Main;
+        let (muted_in, other) = two_chats(&app);
+        app.chats.add_local(muted_in, "Hiking", None).peer = Some(Peer::Supergroup(9));
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        app.open = None;
+        app.focus = Focus::Chats;
+        for (chat, there) in [(muted_in, false), (other, true)] {
+            app.selected = Some(chat);
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("i write"), there, "{shown}");
+            assert!(shown.contains("p pin"), "{shown}");
+        }
+        app.forum = Some(Forum::new(muted_in));
+        app.focus = Focus::Topics;
+        for (status, there) in [
+            (muted(0), false),
+            (ChatMemberStatus::Member(Default::default()), true),
+        ] {
+            app.chats.set_status(Peer::Supergroup(9), &status);
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("i write"), there, "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_text_popup_offers_no_reply_where_you_are_muted() {
+        let mut app = test_app("muted-select");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+        for (selecting, reply) in [(false, "r reply"), (true, "r quote")] {
+            if selecting {
+                press(&mut app, KeyCode::Char('v'), KeyModifiers::NONE);
+            }
+            for (status, there) in [
+                (muted(0), false),
+                (ChatMemberStatus::Member(Default::default()), true),
+            ] {
+                app.chats.set_status(Peer::Supergroup(9), &status);
+                let shown = screen_of(&mut app, 500).join("\n");
+                assert_eq!(shown.contains(reply), there, "{shown}");
+                assert!(shown.contains("Select text"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_die_is_scheduled_in_a_group_that_takes_stickers_but_no_text() {
+        let mut app = test_app("schedule-die");
+        let extras = tdlib_rs::types::ChatPermissions {
+            can_send_other_messages: true,
+            ..Default::default()
+        };
+        open_group(&mut app, extras);
+        app.open.as_mut().unwrap().composer.insert_str("🎲");
+        command(&mut app, "schedule");
+        assert!(app.prompt.is_some(), "{:?}", app.status);
+        app.prompt = None;
+        app.open.as_mut().unwrap().composer.insert_str(" hi");
+        command(&mut app, "schedule");
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("This group doesn't let its members send text messages")
+        );
+    }
+
+    #[test]
+    fn a_video_can_be_forwarded_to_a_group_that_takes_only_videos() {
+        let mut app = test_app("forward-video");
+        let from = app.open.as_ref().unwrap().chat_id;
+        let videos = tdlib_rs::types::ChatPermissions {
+            can_send_videos: true,
+            ..Default::default()
+        };
+        for (members, refused) in [(videos, false), (Default::default(), true)] {
+            open_group(&mut app, members);
+            app.status = None;
+            let mut picker = ChatPicker::new(Purpose::Forward {
+                from,
+                message_ids: vec![1],
+                snippet: "a video".into(),
+            });
+            picker.edit_query(|q| q.push_str("Hiking"), Instant::now());
+            assert!(picker.choices(&app.chats)[0] == Choice::Chat(700));
+            app.picker = Some(picker);
+            app.screen = Screen::Main;
+            let shown = screen_of(&mut app, 300).join("\n");
+            let hints = if refused { 0 } else { 2 };
+            assert_eq!(shown.matches("Enter forward").count(), hints, "{shown}");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.status.is_some(), refused, "{:?}", app.status);
+            assert_eq!(app.picker.is_some(), refused, "up to pick another");
+        }
+        // Its search kept, and pasting in it clears the reason.
+        assert_eq!(app.picker.as_ref().unwrap().query, "Hiking");
+        app.on_terminal_event(Event::Paste("Maya".into()));
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn a_video_not_sent_goes_again_where_videos_go_and_isnt_offered_elsewhere() {
+        let mut app = test_app("resend-video");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let mut messages = app.open.take().unwrap().messages;
+        messages.get_mut(&id).unwrap().state = SendState::Failed { can_retry: true };
+        let videos = tdlib_rs::types::ChatPermissions {
+            can_send_videos: true,
+            ..Default::default()
+        };
+        open_group(&mut app, videos);
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        for refused in [false, true] {
+            if refused {
+                app.chats.set_permissions(700, &Default::default());
+            }
+            app.status = None;
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("Enter send again"), !refused, "{shown}");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.status.is_some(), refused, "{:?}", app.status);
+        }
+    }
+
+    #[test]
+    fn full_info_says_whether_your_boosts_lift_a_groups_limits() {
+        use tdlib_rs::types;
+        let mut app = test_app("boosts-update");
+        open_group(&mut app, Default::default());
+        for (mine, needed, held_back) in [(2, 1, false), (1, 2, true)] {
+            app.on_update(Update::SupergroupFullInfo(
+                types::UpdateSupergroupFullInfo {
+                    supergroup_id: 9,
+                    supergroup_full_info: types::SupergroupFullInfo {
+                        photo: None,
+                        description: String::new(),
+                        member_count: 0,
+                        administrator_count: 0,
+                        restricted_count: 0,
+                        banned_count: 0,
+                        linked_chat_id: 0,
+                        direct_messages_chat_id: 0,
+                        slow_mode_delay: 0,
+                        slow_mode_delay_expires_in: 0.0,
+                        can_enable_paid_messages: false,
+                        can_enable_paid_reaction: false,
+                        can_get_members: false,
+                        has_hidden_members: false,
+                        can_hide_members: false,
+                        can_set_sticker_set: false,
+                        can_set_location: false,
+                        can_get_statistics: false,
+                        can_get_revenue_statistics: false,
+                        can_get_star_revenue_statistics: false,
+                        can_send_gift: false,
+                        can_toggle_aggressive_anti_spam: false,
+                        is_all_history_available: false,
+                        can_have_sponsored_messages: false,
+                        has_aggressive_anti_spam_enabled: false,
+                        has_paid_media_allowed: false,
+                        has_pinned_stories: false,
+                        gift_count: 0,
+                        my_boost_count: mine,
+                        unrestrict_boost_count: needed,
+                        outgoing_paid_message_star_count: 0,
+                        sticker_set_id: 0,
+                        custom_emoji_sticker_set_id: 0,
+                        location: None,
+                        invite_link: None,
+                        bot_commands: Vec::new(),
+                        bot_verification: None,
+                        main_profile_tab: None,
+                        upgraded_from_basic_group_id: 0,
+                        upgraded_from_max_message_id: 0,
+                    },
+                },
+            ));
+            assert_eq!(app.cant_send(700, What::ANY).is_some(), held_back);
+        }
+    }
+
+    #[test]
+    fn only_the_keys_that_send_something_a_group_takes_are_hinted() {
+        let mut app = test_app("partial-hints");
+        open_group(&mut app, only_text());
+        app.screen = Screen::Main;
+        let shown = screen_of(&mut app, 500).join("\n");
+        for (hint, there) in [
+            ("i write", true),
+            ("r reply", true),
+            ("p paste", true),
+            ("a attach", false),
+            ("V record", false),
+        ] {
+            assert_eq!(shown.contains(hint), there, "{hint}: {shown}");
+        }
+        app.focus = Focus::Input;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Write a message…"), "{shown}");
+        assert!(!shown.contains("stickers"), "{shown}");
+        assert!(!shown.contains("paste photo or file"), "{shown}");
+        app.chats.set_permissions(700, &all_messages());
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("Tab for stickers"), "{shown}");
+        assert!(shown.contains("Tab stickers"), "{shown}");
+        assert!(shown.contains("paste photo or file"), "{shown}");
+        app.focus = Focus::Messages;
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("V record"), "{shown}");
+
+        // With a reply waiting, its first hint goes too.
+        let (id, msg) = {
+            let mut other = test_app("partial-hints-reply");
+            let id = plain_message(&mut other);
+            (id, other.open.unwrap().messages.remove(&id).unwrap())
+        };
+        app.open.as_mut().unwrap().reply = Some(Replied::quoting(id, &msg, None));
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(shown.contains("i write reply"), "{shown}");
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        let shown = screen_of(&mut app, 500).join("\n");
+        assert!(!shown.contains("i write reply"), "{shown}");
+        assert!(shown.contains("NORMAL   Esc cancel reply"), "{shown}");
+    }
+
+    #[test]
+    fn a_mute_drops_the_hints_of_a_caption_but_not_of_an_edit() {
+        let mut app = test_app("muted-hints");
+        app.screen = Screen::Main;
+        let id = plain_message(&mut app);
+        let messages = app.open.take().unwrap().messages;
+        open_group(&mut app, all_messages());
+        let open = app.open.as_mut().unwrap();
+        (open.messages, open.selected) = (messages, Some(id));
+        let file = std::env::temp_dir().join("tuigram-test-muted-hints.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        assert_eq!(app.attach(vec![file.clone()], None), 1);
+        let peer = Peer::Supergroup(9);
+        let check = |app: &mut App, focus, hints: &[&str], stays: &str| {
+            app.focus = focus;
+            for (status, there) in [
+                (ChatMemberStatus::Member(Default::default()), true),
+                (muted(0), false),
+            ] {
+                app.chats.set_status(peer, &status);
+                let shown = screen_of(app, 500).join("\n");
+                for hint in hints {
+                    assert_eq!(shown.contains(hint), there, "{hint}: {shown}");
+                }
+                assert!(shown.contains(stays), "{stays}: {shown}");
+            }
+        };
+        let caption = ["i add caption", "a attach more", "p paste more"];
+        check(&mut app, Focus::Messages, &caption, "Esc remove files");
+        let writing = ["Enter send", "Ctrl-v paste more"];
+        check(&mut app, Focus::Input, &writing, "Esc Esc remove files");
+        app.open.as_mut().unwrap().attachments.clear();
+        app.start_edit(id, "fixed".into());
+        check(&mut app, Focus::Messages, &[], "i edit");
+        check(&mut app, Focus::Input, &[], "Enter save");
+        let search = MessageSearch::new("hi".into(), Default::default());
+        app.open.as_mut().unwrap().search = Some(search);
+        check(&mut app, Focus::Messages, &["r reply"], "i write");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_recording_shows_in_the_box_of_a_group_that_takes_no_text() {
+        let mut app = test_app("record-no-text");
+        let voice = tdlib_rs::types::ChatPermissions {
+            can_send_voice_notes: true,
+            ..Default::default()
+        };
+        open_group(&mut app, voice);
+        app.screen = Screen::Main;
+        let refused = "doesn't let its members send text messages";
+        assert!(screen_of(&mut app, 200).join("\n").contains(refused));
+        app.recording = Some(Recording {
+            recorder: Recorder::idle(),
+            chat_id: 700,
+            topic: None,
+        });
+        let shown = screen_of(&mut app, 200).join("\n");
+        assert!(!shown.contains(refused), "{shown}");
+        // Once in the box, once in the status bar.
+        assert_eq!(shown.matches("● Recording").count(), 2, "{shown}");
+    }
+
+    #[test]
+    fn an_ended_secret_chats_box_says_so_and_hints_no_writing() {
+        use crate::secret::SecretState;
+        let mut app = test_app("secret-box");
+        app.screen = Screen::Main;
+        for (state, ended) in [(SecretState::Ready, false), (SecretState::Closed, true)] {
+            let secret = chat_with_chardy(&mut app, Some(state));
+            app.open = Some(OpenChat::new(secret));
+            app.focus = Focus::Messages;
+            let shown = screen_of(&mut app, 500).join("\n");
+            assert_eq!(shown.contains("This secret chat has ended"), ended);
+            assert_eq!(shown.contains("Press i to write"), !ended, "{shown}");
+            assert_eq!(shown.contains("a attach"), !ended, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_channel_you_only_read_isnt_written_in_but_can_be_joined() {
+        let mut app = test_app("read-only-channel");
+        let channel = app.chats.add_local(-10044, "News", None);
+        channel.is_channel = true;
+        channel.peer = Some(Peer::Supergroup(44));
+        app.chats.set_read_only(44, true);
+        app.open = Some(OpenChat::new(-10044));
+        app.focus = Focus::Messages;
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.focus, Focus::Messages);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Only the channel's admins post in it")
+        );
+        app.chats.set_member(44, false);
+        app.on_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(app.confirm.is_some(), "it asks to join");
+    }
+
+    #[test]
+    fn the_message_box_says_why_nothing_can_be_written() {
+        let mut app = test_app("muted-box");
+        open_group(&mut app, all_messages());
+        let draw = |app: &mut App, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect::<Vec<String>>()
+                .join("\n")
+        };
+        app.screen = Screen::Main;
+        let before = draw(&mut app, 500);
+        assert!(before.contains("Press i to write a message"), "{before}");
+        assert!(before.contains("a attach"), "{before}");
+
+        app.chats.set_status(Peer::Supergroup(9), &muted(0));
+        // A draft from before is hidden, and comes back.
+        app.open.as_mut().unwrap().composer.insert_str("my draft");
+        let after = draw(&mut app, 500);
+        assert!(after.contains(MUTED), "{after}");
+        for gone in ["Press i to write", "my draft", "a attach", "r reply"] {
+            assert!(!after.contains(gone), "{gone}: {after}");
+        }
+        assert!(after.contains("y copy"), "{after}");
+        // Whole in a narrow window too, on more rows.
+        let narrow = draw(&mut app, 70);
+        for word in ["The admins", "restricted", "send messages"] {
+            assert!(narrow.contains(word), "{word}: {narrow}");
+        }
+        app.chats.set_status(
+            Peer::Supergroup(9),
+            &ChatMemberStatus::Creator(Default::default()),
+        );
+        assert!(draw(&mut app, 500).contains("my draft"));
+    }
+
     #[test]
     fn a_channel_is_posted_in_by_its_owner_and_admins_who_may() {
         use tdlib_rs::types::{ChatMemberStatusCreator, ChatMemberStatusMember};
@@ -19646,6 +24866,1045 @@ mod tests {
             ["later"],
             "kept"
         );
+    }
+
+    /// Message `id` of chat `chat_id`, yours, scheduled for `at`, or for
+    /// when the person comes online with `None`.
+    fn scheduled_message(chat_id: i64, id: i64, text: &str, at: Option<i32>) -> Message {
+        use tdlib_rs::{enums, types};
+        let mut message = tdlib_text(chat_id, id, text);
+        message.is_outgoing = true;
+        message.scheduling_state = Some(match at {
+            Some(send_date) => {
+                enums::MessageSchedulingState::SendAtDate(types::MessageSchedulingStateSendAtDate {
+                    send_date,
+                    repeat_period: 0,
+                })
+            }
+            None => enums::MessageSchedulingState::SendWhenOnline,
+        });
+        message
+    }
+
+    /// TDLib answering the latest question of the `:scheduled` popup up
+    /// with `messages` (id, text, when) of its chat.
+    fn answer_scheduled(app: &mut App, messages: &[(i64, &str, Option<i32>)]) {
+        let menu = app.scheduled_menu.as_ref().expect("the popup");
+        let (chat_id, request) = (menu.chat_id, menu.request);
+        let messages = (messages.iter())
+            .map(|&(id, text, at)| scheduled_message(chat_id, id, text, at))
+            .collect();
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(messages),
+        });
+    }
+
+    /// An hour from now and three days from now, in unix time.
+    fn soon_and_later() -> (i32, i32) {
+        let now = chrono::Local::now().timestamp() as i32;
+        (now + 3600, now + 3 * 86_400)
+    }
+
+    #[test]
+    fn scheduled_lists_the_messages_waiting_soonest_first_with_when_each_goes() {
+        let mut app = test_app("scheduled-list");
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        assert!(
+            screen(&mut app).iter().any(|r| r.contains("Loading…")),
+            "until TDLib answers"
+        );
+        // The status bar hints only keys that do something now.
+        let hints = |app: &mut App| screen_of(app, 160).last().unwrap().clone();
+        assert!(hints(&mut app).contains("Esc close"));
+        assert!(!hints(&mut app).contains("send it now"), "nothing to send");
+        answer_scheduled(
+            &mut app,
+            &[
+                (30, "in three days", Some(later)),
+                (10, "once they're on", None),
+                (20, "in an hour", Some(soon)),
+            ],
+        );
+        let rows = screen(&mut app);
+        let row = |text: &str| {
+            (rows.iter().position(|r| r.contains(text)))
+                .unwrap_or_else(|| panic!("{text} in {rows:#?}"))
+        };
+        assert!(rows.iter().any(|r| r.contains("Scheduled messages (3)")));
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let title = format!("{} · Scheduled", app.chats.title(chat_id).unwrap());
+        assert!(
+            rows.iter().any(|r| r.contains(&title)),
+            "{title}: {rows:#?}"
+        );
+        assert!(row("in an hour") < row("in three days"));
+        assert!(
+            row("in three days") < row("once they're on"),
+            "as Telegram lists them"
+        );
+        let at = |t| schedule::describe(t, &chrono::Local::now());
+        assert!(rows[row("in an hour")].contains(&at(soon)));
+        assert!(rows[row("in three days")].contains(&at(later)));
+        assert!(rows[row("once they're on")].contains("when online"));
+        assert!(rows[row("in an hour")].contains('▌'), "the cursor's first");
+        assert!(hints(&mut app).contains("d cancel it"));
+
+        // Every one went out.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(app.open.as_ref().unwrap().chat_id, 40, "new", None),
+        }));
+        answer_scheduled(&mut app, &[]);
+        let rows = screen(&mut app);
+        assert!(
+            (rows.iter()).any(|r| r.contains("No messages are waiting to be sent here")),
+            "{rows:#?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("in an hour")));
+        assert!(!hints(&mut app).contains("d cancel it"));
+    }
+
+    #[test]
+    fn a_scheduled_list_answering_another_question_is_dropped() {
+        let mut app = test_app("scheduled-stale");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        command(&mut app, "scheduled");
+        let first = app.scheduled_menu.as_ref().unwrap().request;
+        // A message is scheduled elsewhere meanwhile: asked again.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(chat_id, 40, "new", None),
+        }));
+        let second = app.scheduled_menu.as_ref().unwrap().request;
+        assert_ne!(first, second);
+        let answer = |app: &mut App, chat_id: i64, request: u32| {
+            let message = scheduled_message(chat_id, 40, "new", None);
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Ok(vec![message]),
+            });
+            (app.scheduled_menu.as_ref()).is_some_and(|m| m.rows.is_some())
+        };
+        assert!(!answer(&mut app, chat_id, first), "an older question's");
+        assert!(!answer(&mut app, chat_id + 1, second), "another chat's");
+        assert!(answer(&mut app, chat_id, second));
+
+        // Closed and opened again: the first popup's answer is stale.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.scheduled_menu.is_none());
+        command(&mut app, "scheduled");
+        assert!(!answer(&mut app, chat_id, second));
+
+        // A refusal says why only while it's awaited.
+        let refuse = |app: &mut App, request: u32| {
+            app.status = None;
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Err("FLOOD_WAIT_3".into()),
+            });
+        };
+        refuse(&mut app, second);
+        assert_eq!(app.status, None, "an older question's");
+        assert!(app.scheduled_menu.is_some());
+        let latest = app.scheduled_menu.as_ref().unwrap().request;
+        refuse(&mut app, latest);
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Couldn't list the scheduled messages: FLOOD_WAIT_3")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        // With a list up, that stays, and its rows wait for a newer one.
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+        app.ask_scheduled();
+        let latest = app.scheduled_menu.as_ref().unwrap().request;
+        refuse(&mut app, latest);
+        assert!(app.status.as_deref().unwrap().ends_with("FLOOD_WAIT_3"));
+        assert!(app.confirm.is_none(), "it may not hold any more");
+        assert!(screen(&mut app).iter().any(|r| r.contains("first")));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        let menu = app.scheduled_menu.as_ref().unwrap();
+        assert!(menu.waiting && menu.request > latest, "asked for again");
+        let loading = Some("The list is loading again: try in a moment");
+        assert_eq!(app.status.as_deref(), loading);
+        answer_scheduled(&mut app, &[(10, "first", Some(soon_and_later().0))]);
+        assert_eq!(app.status, None, "it's in");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+
+        // Leaving the chat closes it.
+        app.confirm = None;
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        app.close_message_popups();
+        assert!(app.scheduled_menu.is_none());
+    }
+
+    #[test]
+    fn d_asks_before_cancelling_the_scheduled_message_under_the_cursor() {
+        let mut app = test_app("scheduled-cancel");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        // One scheduled sooner comes in above it: the cursor stays on it.
+        app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+            message: scheduled_message(chat_id, 5, "sooner", Some(soon - 60)),
+        }));
+        answer_scheduled(
+            &mut app,
+            &[
+                (5, "sooner", Some(soon - 60)),
+                (10, "first", Some(soon)),
+                (20, "second", Some(later)),
+            ],
+        );
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        let confirm = app.confirm.as_mut().expect("asks first");
+        assert!(matches!(
+            confirm.action,
+            Confirmed::CancelScheduled { chat_id: c, ref row } if (c, row.id) == (chat_id, 20)
+        ));
+        assert_eq!(confirm.lines[0], "second", "names it");
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, None, "still waiting, so not refused");
+        assert!(app.scheduled_menu.is_some(), "the list stays up");
+
+        // Sent before `y`: there's nothing left to cancel, or to ask about.
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        app.on_update(Update::DeleteMessages(
+            tdlib_rs::types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![20],
+                is_permanent: true,
+                from_cache: false,
+            },
+        ));
+        answer_scheduled(
+            &mut app,
+            &[(5, "sooner", Some(soon - 60)), (10, "first", Some(soon))],
+        );
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("That scheduled message was sent, cancelled or changed meanwhile")
+        );
+    }
+
+    #[test]
+    fn enter_asks_before_sending_the_scheduled_message_under_the_cursor_now() {
+        let mut app = test_app("scheduled-send");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let confirm = app.confirm.as_mut().expect("asks first");
+        assert!(matches!(
+            confirm.action,
+            Confirmed::SendScheduled { chat_id: c, ref row, .. } if (c, row.id) == (chat_id, 20)
+        ));
+        assert_eq!(confirm.lines[0], "second");
+        confirm.shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Sending…"),
+            "still waiting, so sent"
+        );
+        // `n` sends nothing.
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.confirm.as_ref().unwrap().action,
+            Confirmed::SendScheduled { ref row, .. } if row.id == 10
+        ));
+        // Past its grace, or `y` would do nothing here either.
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        assert!(app.scheduled_menu.is_some());
+        let sending: Vec<i64> = app.sending_scheduled.iter().map(|(_, s)| s.id).collect();
+        assert_eq!(sending, [20], "only the one `y` answered");
+    }
+
+    #[test]
+    fn the_scheduled_list_is_asked_again_when_telegram_changes_one_of_its_messages() {
+        use tdlib_rs::types;
+        let mut app = test_app("scheduled-updates");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        let asked = |app: &mut App, update: Update| {
+            let before = app.scheduled_menu.as_ref().unwrap().request;
+            app.on_update(update);
+            app.scheduled_menu.as_ref().unwrap().request != before
+        };
+        let deleted = |chat_id, id| {
+            Update::DeleteMessages(types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![id],
+                is_permanent: true,
+                from_cache: false,
+            })
+        };
+        let edited = |id| {
+            Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: id,
+                new_content: tdlib_text(chat_id, id, "edited").content,
+            })
+        };
+        let new = |chat_id| {
+            Update::NewMessage(types::UpdateNewMessage {
+                message: scheduled_message(chat_id, 30, "new", Some(later)),
+            })
+        };
+        assert!(!asked(&mut app, deleted(chat_id, 99)), "not one of them");
+        assert!(!asked(&mut app, deleted(chat_id + 1, 10)), "another chat's");
+        assert!(!asked(&mut app, new(chat_id + 1)));
+        assert!(!asked(&mut app, edited(99)));
+        assert!(asked(&mut app, edited(10)));
+        assert!(asked(&mut app, new(chat_id)));
+        // Sent: it's no longer listed, and the cursor is on the next one.
+        assert!(asked(&mut app, deleted(chat_id, 10)));
+        answer_scheduled(&mut app, &[(20, "second", Some(later))]);
+        let menu = app.scheduled_menu.as_ref().unwrap();
+        assert_eq!(menu.current().map(|s| s.id), Some(20));
+        assert_eq!(menu.rows.as_ref().unwrap().len(), 1);
+    }
+
+    /// `:scheduled` up with "first" (10) and "second" (20), asked with
+    /// `key` about the first, its `y` counting already.
+    fn asked_about_the_first(tag: &str, key: KeyCode) -> (App, i64, i32) {
+        let mut app = test_app(tag);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, key, KeyModifiers::NONE);
+        app.confirm.as_mut().expect("asks first").shown = Instant::now() - CONFIRM_GRACE;
+        (app, chat_id, soon)
+    }
+
+    #[test]
+    fn a_confirm_about_a_scheduled_message_closes_once_that_message_changes() {
+        use tdlib_rs::types;
+        let deleted = |chat_id, is_permanent| {
+            Update::DeleteMessages(types::UpdateDeleteMessages {
+                chat_id,
+                message_ids: vec![10],
+                is_permanent,
+                from_cache: false,
+            })
+        };
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            // Edited on the phone: `y` would send words never shown here.
+            let (mut app, chat_id, _) = asked_about_the_first("scheduled-edited", key);
+            app.on_update(Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 10,
+                new_content: tdlib_text(chat_id, 10, "edited").content,
+            }));
+            assert!(app.confirm.is_none(), "before TDLib lists them again");
+            assert!(app.status.as_deref().unwrap().contains("changed meanwhile"));
+            assert!(app.scheduled_menu.is_some());
+
+            // Sent, or moved to another time, which gives it another id.
+            for is_permanent in [true, false] {
+                let (mut app, chat_id, _) = asked_about_the_first("scheduled-gone", key);
+                app.on_update(deleted(chat_id, is_permanent));
+                assert!(app.confirm.is_none(), "permanent: {is_permanent}");
+            }
+
+            // The list says so first.
+            let (mut app, _, soon) = asked_about_the_first("scheduled-listed", key);
+            answer_scheduled(&mut app, &[(10, "other words", Some(soon))]);
+            assert!(app.confirm.is_none());
+
+            // Another message's news, or the same list again, leaves it up.
+            let (mut app, chat_id, soon) = asked_about_the_first("scheduled-same", key);
+            app.on_update(Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 20,
+                new_content: tdlib_text(chat_id, 20, "edited").content,
+            }));
+            answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+            assert!(app.confirm.is_some());
+
+            // A list that can't be had closes it, saying only why.
+            let request = app.scheduled_menu.as_ref().unwrap().request;
+            app.on_tg(TgEvent::Scheduled {
+                chat_id,
+                request,
+                messages: Err("FLOOD_WAIT_3".into()),
+            });
+            assert!(app.confirm.is_none());
+            assert!(app.status.as_deref().unwrap().contains("FLOOD_WAIT_3"));
+        }
+    }
+
+    #[test]
+    fn a_confirm_about_a_scheduled_message_does_nothing_once_its_chat_is_left() {
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            let (mut app, ..) = asked_about_the_first("scheduled-left", key);
+            app.close_message_popups();
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert!(app.status.as_deref().unwrap().contains("changed meanwhile"));
+
+            // Logging out takes it along.
+            let (mut app, ..) = asked_about_the_first("scheduled-logout", key);
+            app.forget_session();
+            assert!(app.confirm.is_none() && app.scheduled_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn a_scheduled_message_delivered_at_once_cant_be_cancelled_from_the_list() {
+        // Its time had come by the time it reached Telegram.
+        let delivered = |chat_id| {
+            Update::MessageSendSucceeded(tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: tdlib_text(chat_id, 11, "first"),
+                old_message_id: 10,
+            })
+        };
+        let (mut app, chat_id, _) =
+            asked_about_the_first("scheduled-delivered", KeyCode::Char('d'));
+        app.on_update(delivered(chat_id));
+        assert!(app.confirm.is_none(), "`y` would delete it for everyone");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "nor asked about before the new list");
+
+        // The same with a list from before, still naming its old id.
+        let mut app = test_app("scheduled-delivered-early");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        app.on_update(delivered(chat_id));
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled(&mut app, &[]);
+        assert!(app.scheduled_menu.as_ref().unwrap().current().is_none());
+    }
+
+    #[test]
+    fn a_scheduled_message_keeps_its_words_in_a_narrow_window() {
+        let mut app = test_app("scheduled-narrow");
+        let (_, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "remember the milk", Some(later))]);
+        let when = schedule::describe(later, &chrono::Local::now());
+        let find = |rows: &[String], text: &str| {
+            (rows.iter().position(|r| r.contains(text)))
+                .unwrap_or_else(|| panic!("{text} in {rows:#?}"))
+        };
+        let wide = screen_of(&mut app, 120);
+        assert_eq!(find(&wide, &when), find(&wide, "remember the milk"));
+        // Narrow enough for the shortest date, as "4 Jan 19:00".
+        let narrow = screen_of(&mut app, 46);
+        assert_eq!(find(&narrow, &when) + 1, find(&narrow, "remember the milk"));
+
+        // A long name is cut, not what the popup is.
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, &"Long name ".repeat(12), None);
+        find(&screen_of(&mut app, 120), "… · Scheduled messages (1)");
+        find(&screen_of(&mut app, 50), "Long name Long … · ");
+    }
+
+    #[test]
+    fn a_scheduled_message_being_sent_now_takes_no_keys_until_tdlib_answers() {
+        let (mut app, chat_id, soon) = asked_about_the_first("scheduled-going", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status.as_deref(), Some("Sending…"));
+        // Even in a list asked for since, or with the popup opened again.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        for key in [KeyCode::Char('d'), KeyCode::Enter] {
+            press(&mut app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "it's going out already");
+            assert_eq!(app.status.as_deref(), Some("Sending…"));
+        }
+        // It couldn't go: once the list is in again, it can be tried again.
+        app.on_tg(TgEvent::Error("no".into()));
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id: 10,
+        });
+        assert_eq!(app.status.as_deref(), Some("no"), "says why");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "the list may be from before");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("The list is loading again: try in a moment"),
+            "not that it went"
+        );
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn the_rest_of_a_scheduled_album_being_sent_now_takes_no_keys_either() {
+        let mut app = test_app("scheduled-album-going");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        let photo = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        command(&mut app, "scheduled");
+        let other = scheduled_message(chat_id, 12, "other", Some(soon));
+        answer_scheduled_with(&mut app, vec![photo(10), photo(11), other]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        // One more photo of it came since.
+        app.ask_scheduled();
+        let other = scheduled_message(chat_id, 13, "other", Some(soon));
+        let album = vec![photo(10), photo(11), photo(12), other];
+        answer_scheduled_with(&mut app, album);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "it goes with the first");
+        }
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some(), "the other one stays");
+
+        // TDLib answered, but the list doesn't say yet what's left.
+        app.confirm = None;
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id: 10,
+        });
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled_with(&mut app, vec![photo(11), photo(12)]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().expect("asks").shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+
+        // With the popup opened again meanwhile, a list from before is dropped.
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        let before = app.scheduled_menu.as_ref().unwrap().request;
+        let message_id = app.sending_scheduled[0].1.id;
+        app.on_tg(TgEvent::ScheduledSent {
+            chat_id,
+            message_id,
+        });
+        assert_ne!(app.scheduled_menu.as_ref().unwrap().request, before);
+    }
+
+    #[test]
+    fn sending_is_said_until_the_last_scheduled_message_went_and_forgotten_on_logout() {
+        let (mut app, chat_id, _) = asked_about_the_first("scheduled-both-go", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        let sent = |message_id| TgEvent::ScheduledSent {
+            chat_id,
+            message_id,
+        };
+        app.on_tg(sent(10));
+        assert_eq!(app.status.as_deref(), Some("Sending…"), "the second");
+        app.on_tg(sent(20));
+        assert_eq!(app.status, None);
+
+        // Its answer would never come to the next account.
+        let (mut app, ..) = asked_about_the_first("scheduled-all-went", KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(!app.sending_scheduled.is_empty());
+        app.forget_session();
+        assert!(app.sending_scheduled.is_empty());
+    }
+
+    #[test]
+    fn y_waits_for_the_scheduled_list_only_to_send() {
+        let (mut app, ..) = asked_about_the_first("scheduled-cancel-now", KeyCode::Char('d'));
+        app.ask_scheduled();
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "cancelling deletes only the one");
+        assert_eq!(app.status, None);
+
+        let (mut app, _, soon) = asked_about_the_first("scheduled-send-wait", KeyCode::Enter);
+        app.ask_scheduled();
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_some());
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        assert_eq!(app.status, None, "nothing to wait for now");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(app.confirm.is_none(), "the list is in, and the same");
+        assert_eq!(app.status.as_deref(), Some("Sending…"));
+    }
+
+    #[test]
+    fn a_scheduled_message_getting_its_real_id_stays_the_one_asked_about() {
+        let (mut app, chat_id, soon) =
+            asked_about_the_first("scheduled-renumbered", KeyCode::Char('d'));
+        app.on_update(Update::MessageSendSucceeded(
+            tdlib_rs::types::UpdateMessageSendSucceeded {
+                message: scheduled_message(chat_id, 11, "first", Some(soon)),
+                old_message_id: 10,
+            },
+        ));
+        let row = app.scheduled_menu.as_ref().unwrap().current().unwrap();
+        assert_eq!(row.id, 11, "before TDLib lists them again");
+        answer_scheduled(&mut app, &[(11, "first", Some(soon))]);
+        assert!(app.confirm.is_some(), "the same message");
+        app.status = None;
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(app.status, None, "still waiting, so not refused");
+    }
+
+    /// The state of a message Telegram refused.
+    fn refused_state() -> tdlib_rs::enums::MessageSendingState {
+        use tdlib_rs::types;
+        tdlib_rs::enums::MessageSendingState::Failed(types::MessageSendingStateFailed {
+            error: types::Error {
+                code: 400,
+                message: "no".into(),
+            },
+            can_retry: false,
+            need_another_sender: false,
+            need_another_reply_quote: false,
+            need_drop_reply: false,
+            required_paid_message_star_count: 0,
+            retry_after: 0.0,
+        })
+    }
+
+    #[test]
+    fn a_scheduled_message_telegram_refused_or_hasnt_yet_cant_be_sent_now() {
+        use tdlib_rs::{enums::MessageSendingState, types};
+        let mut app = test_app("scheduled-unsent");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        let mut refused = scheduled_message(chat_id, 10, "refused", Some(soon));
+        refused.sending_state = Some(refused_state());
+        let mut on_its_way = scheduled_message(chat_id, 20, "on its way", Some(later));
+        on_its_way.sending_state = Some(MessageSendingState::Pending(
+            types::MessageSendingStatePending { sending_id: 0 },
+        ));
+        let request = app.scheduled_menu.as_ref().unwrap().request;
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(vec![refused, on_its_way]),
+        });
+        let rows = screen(&mut app);
+        let row = rows.iter().find(|r| r.contains("refused")).unwrap();
+        assert!(row.contains("not sent"), "it goes at no time: {row}");
+        let row = rows.iter().find(|r| r.contains("on its way")).unwrap();
+        assert!(!row.contains("not sent"), "{row}");
+        for _ in 0..2 {
+            app.status = None;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "TDLib would refuse it");
+            assert!(app.status.is_some(), "says why");
+            // Either can still be taken off the list.
+            press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(app.confirm.take().is_some());
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+    }
+
+    /// The `:scheduled` popup up answered with `messages`, as TDLib does.
+    fn answer_scheduled_with(app: &mut App, messages: Vec<Message>) {
+        let menu = app.scheduled_menu.as_ref().expect("the popup");
+        let (chat_id, request) = (menu.chat_id, menu.request);
+        app.on_tg(TgEvent::Scheduled {
+            chat_id,
+            request,
+            messages: Ok(messages),
+        });
+    }
+
+    /// What `key` on the message under the cursor asks, in one line.
+    fn scheduled_asks(app: &mut App, key: KeyCode) -> String {
+        press(app, key, KeyModifiers::NONE);
+        app.confirm.take().expect("asks").lines.join(" ")
+    }
+
+    #[test]
+    fn sending_a_scheduled_message_now_says_what_else_goes_out_with_it() {
+        use tdlib_rs::{enums::MessageOrigin, types};
+        let mut app = test_app("scheduled-together");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        let in_album = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        let forwarded = |id, at| {
+            let mut message = scheduled_message(chat_id, id, "forwarded", Some(at));
+            message.forward_info = Some(types::MessageForwardInfo {
+                origin: MessageOrigin::HiddenUser(types::MessageOriginHiddenUser {
+                    sender_name: "Bob".into(),
+                }),
+                date: 0,
+                source: None,
+                public_service_announcement_type: String::new(),
+            });
+            message
+        };
+        command(&mut app, "scheduled");
+        let both = vec![in_album(10), in_album(11)];
+        answer_scheduled_with(&mut app, both);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("of its album"));
+        let mut refused = in_album(11);
+        refused.sending_state = Some(refused_state());
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![in_album(10), refused]);
+        assert!(
+            !scheduled_asks(&mut app, KeyCode::Enter).contains("of its album"),
+            "one Telegram refused goes nowhere"
+        );
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![in_album(10), in_album(11)]);
+        assert!(
+            !scheduled_asks(&mut app, KeyCode::Char('d')).contains("of its album"),
+            "only the one is deleted"
+        );
+
+        // One list, then Enter on its first message.
+        let mut asks = |messages| {
+            app.scheduled_menu = None;
+            command(&mut app, "scheduled");
+            answer_scheduled_with(&mut app, messages);
+            let asks = scheduled_asks(&mut app, KeyCode::Enter);
+            (
+                asks.contains("of its album"),
+                asks.contains("forwarded with it"),
+            )
+        };
+        let plain = |id, at| scheduled_message(chat_id, id, "plain", Some(at));
+        assert_eq!(asks(vec![in_album(10)]), (false, false), "the last left");
+        let alone = vec![plain(10, soon), plain(11, soon)];
+        assert_eq!(asks(alone), (false, false));
+
+        // Telegram sends what was forwarded together, too.
+        let together = vec![forwarded(10, soon), forwarded(11, soon)];
+        assert_eq!(asks(together), (false, true));
+        let apart = vec![forwarded(10, soon), forwarded(11, later)];
+        assert_eq!(asks(apart), (false, false));
+        let forwarded_album = |id| {
+            let mut message = forwarded(id, soon);
+            message.media_album_id = 7;
+            message
+        };
+        let album = vec![forwarded_album(10), forwarded_album(11)];
+        assert_eq!(asks(album), (true, false), "nothing but the album");
+        let mixed = vec![
+            forwarded_album(10),
+            forwarded_album(11),
+            forwarded(12, soon),
+        ];
+        assert_eq!(asks(mixed), (true, true));
+    }
+
+    #[test]
+    fn a_confirm_closes_once_more_would_go_out_than_it_said() {
+        let mut app = test_app("scheduled-more");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, _) = soon_and_later();
+        let photo = |id| {
+            let mut message = scheduled_message(chat_id, id, "album", Some(soon));
+            message.media_album_id = 7;
+            message
+        };
+        // An album scheduled on the phone comes a photo at a time.
+        let lists_both_after = |app: &mut App, key| {
+            app.scheduled_menu = None;
+            command(app, "scheduled");
+            answer_scheduled_with(app, vec![photo(10)]);
+            press(app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_some());
+            app.on_update(Update::NewMessage(tdlib_rs::types::UpdateNewMessage {
+                message: photo(11),
+            }));
+            if key == KeyCode::Enter {
+                // Its photos may be more than the list has yet.
+                app.confirm.as_mut().unwrap().shown = Instant::now() - CONFIRM_GRACE;
+                app.status = None;
+                press(app, KeyCode::Char('y'), KeyModifiers::NONE);
+                assert!(app.confirm.is_some(), "not sent before the list is in");
+                assert!(app.status.is_some(), "says why");
+            }
+            answer_scheduled_with(app, vec![photo(10), photo(11)]);
+            app.confirm.take().is_some()
+        };
+        assert!(
+            !lists_both_after(&mut app, KeyCode::Enter),
+            "both would go out"
+        );
+        assert_eq!(
+            app.status.as_deref(),
+            Some("More would go out with it now: press Enter again")
+        );
+        assert!(
+            lists_both_after(&mut app, KeyCode::Char('d')),
+            "only one is deleted"
+        );
+
+        // Fewer than it said is no surprise.
+        app.scheduled_menu = None;
+        command(&mut app, "scheduled");
+        answer_scheduled_with(&mut app, vec![photo(10), photo(11)]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.ask_scheduled();
+        answer_scheduled_with(&mut app, vec![photo(10)]);
+        assert!(app.confirm.is_some());
+    }
+
+    #[test]
+    fn a_scheduled_message_that_repeats_says_so_in_the_list_and_when_asked_about() {
+        use tdlib_rs::{enums::MessageSchedulingState, types};
+        let mut app = test_app("scheduled-repeats");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        let mut daily = scheduled_message(chat_id, 10, "daily", Some(soon));
+        daily.scheduling_state = Some(MessageSchedulingState::SendAtDate(
+            types::MessageSchedulingStateSendAtDate {
+                send_date: soon,
+                repeat_period: 86_400,
+            },
+        ));
+        command(&mut app, "scheduled");
+        let once = scheduled_message(chat_id, 20, "once", Some(later));
+        answer_scheduled_with(&mut app, vec![daily, once]);
+        let rows = screen(&mut app);
+        let row = |text: &str| rows.iter().find(|r| r.contains(text)).unwrap();
+        assert!(row("daily").contains("repeating"));
+        assert!(!row("once").contains("repeating"));
+        let asks = scheduled_asks(&mut app, KeyCode::Enter);
+        assert!(asks.contains("repeating") && asks.contains("schedules the next one"));
+        assert!(scheduled_asks(&mut app, KeyCode::Char('d')).contains("every later one"));
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(!scheduled_asks(&mut app, KeyCode::Char('d')).contains("every later one"));
+        assert!(!scheduled_asks(&mut app, KeyCode::Enter).contains("schedules the next one"));
+    }
+
+    #[test]
+    fn a_scheduled_message_that_changed_cant_be_acted_on_until_its_listed_again() {
+        use tdlib_rs::types;
+        let edited = |chat_id| {
+            Update::MessageContent(types::UpdateMessageContent {
+                chat_id,
+                message_id: 10,
+                new_content: tdlib_text(chat_id, 10, "edited").content,
+            })
+        };
+        let request = |app: &App| app.scheduled_menu.as_ref().unwrap().request;
+        let mut app = test_app("scheduled-old-rows");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        // The edit overtakes an answer from before it.
+        let first = request(&app);
+        app.on_update(edited(chat_id));
+        assert_eq!(request(&app), first, "it may not be a scheduled one");
+        let rows = [(10, "old words", Some(soon)), (20, "other", Some(later))];
+        answer_scheduled(&mut app, &rows);
+        assert_ne!(request(&app), first, "asked again");
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            app.status = None;
+            press(&mut app, key, KeyModifiers::NONE);
+            assert!(app.confirm.is_none(), "its words are the old ones");
+            assert!(app.status.is_some(), "says why");
+        }
+        // The rest of the list is as it was.
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("other"));
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+
+        let rows = [(10, "edited", Some(soon)), (20, "other", Some(later))];
+        let second = request(&app);
+        answer_scheduled(&mut app, &rows);
+        assert_eq!(request(&app), second, "nothing more to ask");
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("edited"));
+
+        // Edited again with the list up.
+        app.on_update(edited(chat_id));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.confirm.is_none());
+        answer_scheduled(&mut app, &rows);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("edited"));
+    }
+
+    #[test]
+    fn the_keys_of_a_cancel_confirm_dont_both_say_cancel() {
+        for language in [lang::Lang::En, lang::Lang::Ru, lang::Lang::Vi] {
+            let (app, ..) = asked_about_the_first("scheduled-verb", KeyCode::Char('d'));
+            lang::set(language);
+            let yes = app.confirm.as_ref().unwrap().action.verb();
+            let no = lang::t("cancel");
+            assert!(!yes.starts_with(no), "`y` {yes} · `Esc` {no}");
+        }
+        lang::set(lang::Lang::En);
+    }
+
+    #[test]
+    fn ctrl_d_moves_down_the_scheduled_list_and_cancels_nothing() {
+        let mut app = test_app("scheduled-half-page");
+        let (soon, later) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(
+            &mut app,
+            &[(10, "first", Some(soon)), (20, "second", Some(later))],
+        );
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(app.confirm.is_none());
+        let at = |app: &App| app.scheduled_menu.as_ref().unwrap().current().unwrap().id;
+        assert_eq!(at(&app), 20);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(at(&app), 10);
+    }
+
+    #[test]
+    fn scheduled_in_a_forum_topic_lists_the_whole_forums() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("scheduled-topic");
+        app.open.as_mut().unwrap().topic = Some(5);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.forum = Some(Forum::new(chat_id));
+        app.chats.add_local(chat_id, "Rustaceans", None).peer = Some(Peer::Supergroup(5));
+        app.chats.set_forum(5, true);
+        command(&mut app, "scheduled");
+        // TDLib says General for every one Telegram has, whatever its topic,
+        // and the topic only of one still on its way.
+        let in_topic = |id, forum_topic_id| {
+            let mut message = scheduled_message(chat_id, id, "hi", None);
+            let topic = types::MessageTopicForum { forum_topic_id };
+            message.topic_id = Some(enums::MessageTopic::Forum(topic));
+            message
+        };
+        let listed = |app: &App| -> Vec<i64> {
+            let rows = app.scheduled_menu.as_ref().unwrap().rows.as_ref().unwrap();
+            rows.iter().map(|s| s.id).collect()
+        };
+        let all = || vec![in_topic(1, 1), in_topic(2, 5), in_topic(3, 6)];
+        answer_scheduled_with(&mut app, all());
+        assert_eq!(listed(&app), [1, 2, 3]);
+        let title = format!("{} · Scheduled", app.chats.title(chat_id).unwrap());
+        assert!(screen(&mut app).iter().any(|r| r.contains(&title)));
+        for key in [KeyCode::Enter, KeyCode::Char('d')] {
+            assert!(scheduled_asks(&mut app, key).contains("any topic"));
+        }
+
+        // The same from its topics, with none open.
+        app.scheduled_menu = None;
+        let open = app.open.take();
+        app.focus = Focus::Topics;
+        command(&mut app, "scheduled");
+        answer_scheduled_with(&mut app, all());
+        assert_eq!(listed(&app), [1, 2, 3]);
+        assert!(screen(&mut app).iter().any(|r| r.contains(&title)));
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+
+        // So does a group given topics while it's open, one without doesn't.
+        (app.open, app.forum) = (open, None);
+        assert!(scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+        app.chats.set_forum(5, false);
+        assert!(!scheduled_asks(&mut app, KeyCode::Enter).contains("any topic"));
+    }
+
+    #[test]
+    fn the_scheduled_popup_names_its_keys_and_says_its_empty_in_a_narrow_window() {
+        let mut app = test_app("scheduled-narrow-keys");
+        let (soon, _) = soon_and_later();
+        command(&mut app, "scheduled");
+        answer_scheduled(&mut app, &[(10, "first", Some(soon))]);
+        let has = |app: &mut App, width, text: &str| {
+            let rows = screen_of(app, width);
+            // Not the status bar, which has hints of its own.
+            rows[..rows.len() - 1].iter().any(|r| r.contains(text))
+        };
+        assert!(has(&mut app, 120, "Enter send now · d cancel · Esc close"));
+        assert!(has(&mut app, 50, "Enter · d · Esc"));
+        app.ask_scheduled();
+        answer_scheduled(&mut app, &[]);
+        assert!(has(
+            &mut app,
+            120,
+            "No messages are waiting to be sent here"
+        ));
+        assert!(has(&mut app, 50, "sent here"), "wrapped, not cut");
+    }
+
+    #[test]
+    fn scheduled_is_refused_in_a_secret_chat_and_in_comments() {
+        let mut app = test_app("scheduled-secret");
+        open_chardy(&mut app, Some(crate::secret::SecretState::Ready));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Messages can't be scheduled in secret chats")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        let mut app = test_app("scheduled-comments");
+        app.focus = Focus::Comments;
+        app.comments = Some(crate::comments::Comments::new((-100, 7), true));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some(":scheduled is for the chat, not its comments")
+        );
+        assert!(app.scheduled_menu.is_none());
+    }
+
+    #[test]
+    fn scheduled_is_refused_in_a_channel_you_only_read() {
+        let mut app = test_app("scheduled-channel");
+        app.chats.add_local(-10044, "News", None).peer = Some(Peer::Supergroup(44));
+        app.chats.set_read_only(44, true);
+        app.open = Some(OpenChat::new(-10044));
+        command(&mut app, "scheduled");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Only the channel's admins post in it")
+        );
+        assert!(app.scheduled_menu.is_none());
+
+        // An admin's is listed.
+        app.chats.set_read_only(44, false);
+        command(&mut app, "scheduled");
+        assert!(app.scheduled_menu.is_some());
     }
 
     /// Adds a chat with Chardy, user 2: a plain one with id 500, or with
@@ -19706,38 +25965,12 @@ mod tests {
             })
         };
         app.on_update(permissions(false));
+        assert!(!app.rolls_die(group, "🎲"), "your boosts not known yet");
+        app.chats.set_boosts(9, 2, 2);
+        assert!(app.rolls_die(group, "🎲"), "boosted enough");
+        app.chats.set_boosts(9, 0, 0);
         assert!(!app.rolls_die(group, "🎲"));
-        let status = |status| {
-            Update::Supergroup(types::UpdateSupergroup {
-                supergroup: types::Supergroup {
-                    id: 9,
-                    usernames: None,
-                    date: 0,
-                    status,
-                    member_count: 3,
-                    boost_level: 0,
-                    has_automatic_translation: false,
-                    has_linked_chat: false,
-                    has_location: false,
-                    sign_messages: false,
-                    show_message_sender: false,
-                    join_to_send_messages: false,
-                    join_by_request: false,
-                    is_slow_mode_enabled: false,
-                    is_channel: false,
-                    is_broadcast_group: false,
-                    is_forum: false,
-                    is_direct_messages_group: false,
-                    is_administered_direct_messages_group: false,
-                    verification_status: None,
-                    has_direct_messages_group: false,
-                    has_forum_tabs: false,
-                    restriction_info: None,
-                    paid_message_star_count: 0,
-                    active_story_state: None,
-                },
-            })
-        };
+        let status = group_status;
         let admin = ChatMemberStatus::Administrator(Default::default());
         app.on_update(status(admin));
         assert!(app.rolls_die(group, "🎲"), "not from its admins");
@@ -20587,6 +26820,327 @@ mod tests {
         press(&mut app, KeyCode::Esc, none);
         assert!(app.text_select.is_none());
         assert!(app.focus == Focus::Messages, "back where it was");
+    }
+
+    /// Opens `v` on the message under the cursor and selects from where
+    /// `keys` go to where `then` go.
+    fn select_with(app: &mut App, keys: &str, then: &str) -> Option<String> {
+        let none = KeyModifiers::NONE;
+        press(app, KeyCode::Char('v'), none);
+        for c in keys.chars() {
+            press(app, KeyCode::Char(c), none);
+        }
+        press(app, KeyCode::Char('v'), none);
+        for c in then.chars() {
+            press(app, KeyCode::Char(c), none);
+        }
+        app.text_select.as_ref().unwrap().selected()
+    }
+
+    #[test]
+    fn r_in_the_text_popup_replies_quoting_what_is_selected() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        // A zero-width space the popup doesn't show, then letters of
+        // several bytes and an emoji of two UTF-16 units before it.
+        let text = "Chào\u{200B} bạn 👋, gặp ở ga cũ nhé";
+        open.set_content(id, &crate::messages::tests::text_message(text, Vec::new()));
+        assert_eq!(
+            select_with(&mut app, "$bbb", "we").as_deref(),
+            Some("ga cũ")
+        );
+
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none(), "closed");
+        assert!(app.focus == Focus::Input, "writing the reply");
+        assert_eq!(app.status, None);
+        let open = app.open.as_mut().unwrap();
+        let reply = open.reply.as_ref().expect("replying");
+        assert_eq!(reply.id, id);
+        let rows = screen(&mut app);
+        assert!(rows.iter().any(|r| r.contains("▎ ga cũ")), "{rows:#?}");
+        // Sent, it quotes those words where Telegram has them.
+        let sent = app.open.as_mut().unwrap().take_reply().unwrap();
+        let quote = sent.quote.expect("quoted");
+        assert_eq!((sent.id, quote.text.text.as_str()), (id, "ga cũ"));
+        assert_eq!(quote.position, 20);
+
+        // With nothing selected, it answers the whole message.
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('v'), none);
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none() && app.focus == Focus::Input);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn a_selection_telegram_has_otherwise_replies_without_a_quote_and_says_so() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-hidden");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        // The popup shows "gacũ"; Telegram's text has a character between.
+        let content = crate::messages::tests::text_message("ga\u{2060}cũ nhé", Vec::new());
+        open.set_content(id, &content);
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("gacũ"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.text_select.is_none() && app.focus == Focus::Input);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        let status = app.status.take().expect("says why");
+        assert!(status.contains("without a quote"), "{status}");
+
+        // In a secret chat Telegram takes no quote.
+        app.end_edit();
+        app.open.as_mut().unwrap().reply = None;
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.add_local(chat_id, "Secret", None).secret_id = Some(9);
+        assert_eq!(select_with(&mut app, "w", "e").as_deref(), Some("nhé"));
+        press(&mut app, KeyCode::Char('r'), none);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        let status = app.status.take().expect("says why");
+        assert!(status.contains("without a quote"), "{status}");
+    }
+
+    #[test]
+    fn a_quote_the_message_no_longer_has_after_an_edit_is_dropped_and_said() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-edited");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let text = crate::messages::tests::text_message("meet at the old station", Vec::new());
+        open.set_content(id, &text);
+        assert_eq!(select_with(&mut app, "www", "e").as_deref(), Some("old"));
+        press(&mut app, KeyCode::Char('r'), none);
+        let edited = |app: &mut App, text: &str| {
+            app.on_update(Update::MessageContent(
+                tdlib_rs::types::UpdateMessageContent {
+                    chat_id,
+                    message_id: id,
+                    new_content: crate::messages::tests::text_message(text, Vec::new()),
+                },
+            ));
+            let open = app.open.as_ref().unwrap();
+            open.reply.as_ref().expect("still replying").quote.clone()
+        };
+        // Still there, where it was: the quote stays.
+        let kept = edited(&mut app, "meet at the old station, 5pm");
+        assert_eq!(
+            kept.map(|q| (q.text.text, q.position)),
+            Some(("old".into(), 12))
+        );
+        assert_eq!(app.status, None);
+        // Moved or gone, it would quote what Telegram no longer has.
+        assert_eq!(edited(&mut app, "meet at the station, 5pm"), None);
+        let status = app.status.clone().expect("says so");
+        assert!(status.contains("without a quote"), "{status}");
+        // Saved as the draft, the reply quotes nothing either.
+        assert_eq!(app.written().unwrap().1, Some(Reply::to(id)));
+        // Typing on clears the status bar, but the reply bar still says it.
+        let says = |app: &mut App| {
+            let rows = screen(app);
+            rows.iter().any(|r| r.contains("▎ quote dropped · "))
+        };
+        press(&mut app, KeyCode::Char('o'), none);
+        assert_eq!(app.status, None);
+        assert!(says(&mut app));
+        // Until part of it is quoted again.
+        app.focus = Focus::Messages;
+        assert_eq!(select_with(&mut app, "ww", "e").as_deref(), Some("the"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(!says(&mut app));
+    }
+
+    #[test]
+    fn a_quote_telegram_refuses_says_enter_sends_the_message_again_without_it() {
+        use tdlib_rs::{enums, types};
+        let mut app = test_app("quote-refused");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let error = || types::Error {
+            code: 400,
+            message: "QUOTE_TEXT_INVALID".into(),
+        };
+        let fails = |app: &mut App, need_another_reply_quote, album| {
+            let state = types::MessageSendingStateFailed {
+                error: error(),
+                can_retry: true,
+                need_another_sender: false,
+                need_another_reply_quote,
+                need_drop_reply: false,
+                required_paid_message_star_count: 0,
+                retry_after: 0.0,
+            };
+            let message = types::Message {
+                sending_state: Some(enums::MessageSendingState::Failed(state)),
+                media_album_id: album,
+                ..tdlib_text(chat_id, 51, "see you there")
+            };
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message,
+                old_message_id: 50,
+                error: error(),
+            }));
+            app.status.take().unwrap()
+        };
+        assert_eq!(
+            fails(&mut app, true, 0),
+            "Telegram didn't take the quote (QUOTE_TEXT_INVALID): Enter on the message sends it again without it"
+        );
+        // TDLib keeps an album's quote when it's sent again.
+        for (refused, album) in [(false, 0), (true, 7)] {
+            assert_eq!(
+                fails(&mut app, refused, album),
+                "Message not sent: QUOTE_TEXT_INVALID"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scheduled_message_comes_back_without_the_quote_telegram_refused() {
+        use tdlib_rs::{enums, types};
+        crate::tg::quiet();
+        let mut app = test_app("schedule-quote-refused");
+        let answered = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let chat_id = open.chat_id;
+        let text = crate::messages::tests::text_message("meet at the old station", Vec::new());
+        open.set_content(answered, &text);
+        let fails = |app: &mut App, need_another_reply_quote| {
+            let mut message = tdlib_text(chat_id, 77, "see you there");
+            message.is_outgoing = true;
+            message.sending_state = Some(enums::MessageSendingState::Failed(
+                types::MessageSendingStateFailed {
+                    can_retry: true,
+                    need_another_reply_quote,
+                    ..Default::default()
+                },
+            ));
+            let quote = types::TextQuote {
+                text: crate::tg::plain("old".into()),
+                position: 12,
+                is_manual: true,
+            };
+            message.reply_to = Some(enums::MessageReplyTo::Message(
+                types::MessageReplyToMessage {
+                    chat_id,
+                    message_id: answered,
+                    quote: Some(quote),
+                    ..Default::default()
+                },
+            ));
+            message.scheduling_state = Some(enums::MessageSchedulingState::SendAtDate(
+                types::MessageSchedulingStateSendAtDate {
+                    send_date: 1_900_000_000,
+                    repeat_period: 0,
+                },
+            ));
+            app.on_update(Update::MessageSendFailed(types::UpdateMessageSendFailed {
+                message,
+                old_message_id: 76,
+                error: types::Error {
+                    code: 400,
+                    message: "QUOTE_TEXT_INVALID".into(),
+                },
+            }));
+            let open = app.open.as_mut().unwrap();
+            let status = app.status.take().unwrap();
+            let reply = open.reply.take();
+            if let Some(r) = &reply {
+                assert_eq!(r.unquoted, need_another_reply_quote, "the bar says so");
+            }
+            (reply.map(|r| (r.id, r.quote.is_some())), status)
+        };
+        assert_eq!(fails(&mut app, true).0, Some((answered, false)));
+        // With something else written, nothing's given back, nor is there a
+        // message to press Enter on.
+        let (reply, status) = fails(&mut app, true);
+        assert_eq!(reply, None);
+        assert_eq!(status, "Message not sent: QUOTE_TEXT_INVALID");
+        // Refused for another reason, it keeps its quote.
+        app.open.as_mut().unwrap().composer = new_composer();
+        assert_eq!(fails(&mut app, false).0, Some((answered, true)));
+
+        // Its message fetched, and edited since: why it wasn't sent stays up.
+        let open = app.open.as_mut().unwrap();
+        open.composer = new_composer();
+        open.messages.remove(&answered);
+        let (reply, status) = fails(&mut app, false);
+        assert_eq!(reply, None, "being fetched");
+        assert!(status.contains("Scheduled message not sent"), "{status}");
+        app.status = Some(status.clone());
+        let edited = tdlib_text(chat_id, answered, "meet there");
+        let place = app.open.as_ref().unwrap().place();
+        app.on_draft_reply(place, answered, Some(edited));
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("fetched");
+        assert_eq!((reply.id, reply.quote.as_ref()), (answered, None));
+        assert_eq!(app.status, Some(status));
+    }
+
+    #[test]
+    fn r_in_the_text_popup_on_spaces_answers_the_whole_and_on_a_message_gone_says_so() {
+        let mut app = test_app("select-quote-blank");
+        app.focus = Focus::Messages;
+        let id = plain_message(&mut app);
+        let open = app.open.as_mut().unwrap();
+        let text = crate::messages::tests::text_message("one\n \ntwo", Vec::new());
+        open.set_content(id, &text);
+        assert_eq!(select_with(&mut app, "j", "").as_deref(), Some(" "));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let reply = app.open.as_ref().unwrap().reply.as_ref().expect("replying");
+        assert_eq!((reply.id, reply.quote.as_ref()), (id, None));
+        assert_eq!(app.status, None, "as with nothing selected");
+
+        // One that wasn't sent takes no reply, and stays selected to copy.
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        open.reply = None;
+        let state = &mut open.messages.get_mut(&id).unwrap().state;
+        let was = std::mem::replace(state, SendState::Failed { can_retry: true });
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("one"));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(app.status.take().is_some(), "says why");
+        assert!(app.text_select.take().is_some(), "still open");
+        let open = app.open.as_mut().unwrap();
+        assert!(open.reply.is_none());
+        open.messages.get_mut(&id).unwrap().state = was;
+
+        // Another stretch of history came in under the popup.
+        assert_eq!(select_with(&mut app, "", "e").as_deref(), Some("one"));
+        app.open.as_mut().unwrap().messages.remove(&id);
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(app.status.is_some(), "says why");
+        assert!(app.text_select.is_some(), "its text can still be copied");
+        assert!(app.open.as_ref().unwrap().reply.is_none());
+    }
+
+    #[test]
+    fn r_in_the_text_popup_over_the_comments_quotes_the_comment() {
+        let none = KeyModifiers::NONE;
+        let mut app = test_app("select-quote-comments");
+        open_comments_of_first(&mut app, vec![comment_to(3, 9, "an answer here")]);
+        app.comments.as_mut().unwrap().open.selected = Some(3);
+        assert!(app.focus == Focus::Comments);
+        assert_eq!(select_with(&mut app, "w", "e").as_deref(), Some("answer"));
+        press(&mut app, KeyCode::Char('r'), none);
+        assert!(app.focus == Focus::CommentInput, "writing a comment");
+        let comments = &mut app.comments.as_mut().unwrap().open;
+        let sent = comments.take_reply().expect("answering it");
+        let quote = sent.quote.expect("quoted");
+        assert_eq!(
+            (sent.id, quote.text.text.as_str(), quote.position),
+            (3, "answer", 3)
+        );
+        assert!(app.open.as_ref().unwrap().reply.is_none(), "not the chat's");
     }
 
     #[test]
@@ -21541,6 +28095,37 @@ mod tests {
     }
 
     #[test]
+    fn r_in_the_text_popup_on_any_photo_of_an_album_quotes_its_caption() {
+        let mut app = test_app("album-quote");
+        app.focus = Focus::Messages;
+        let first = plain_message(&mut app);
+        let second = {
+            let open = app.open.as_ref().unwrap();
+            *open.messages.range(first + 1..).next().unwrap().0
+        };
+        make_photo(&mut app, first, 50);
+        make_photo(&mut app, second, 60);
+        let open = app.open.as_mut().unwrap();
+        for id in [first, second] {
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.album, msg.state, msg.poll) = (7, SendState::Sent, None);
+            (msg.source_text, msg.quotable) = (String::new(), None);
+        }
+        // The caption is on the photo sent with it, as Telegram has it.
+        let captioned = open.messages.get_mut(&first).unwrap();
+        captioned.source_text = "sunrise over the bay".into();
+        captioned.quotable = Some(crate::tg::plain("sunrise over the bay".into()));
+        open.selected = Some(second);
+
+        assert_eq!(select_with(&mut app, "ww", "e").as_deref(), Some("the"));
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+        let sent = app.open.as_mut().unwrap().take_reply().expect("replying");
+        let quote = sent.quote.expect("quoted");
+        assert_eq!((sent.id, quote.text.text.as_str()), (first, "the"));
+        assert_eq!(quote.position, 13);
+    }
+
+    #[test]
     fn enter_and_y_on_any_photo_of_an_album_offer_the_links_of_its_caption() {
         let mut app = test_app("album-links");
         app.focus = Focus::Messages;
@@ -21765,7 +28350,7 @@ mod tests {
         assert_eq!(cursor(&app), Some(older));
 
         // On screen, with nothing over it, it's read.
-        assert_eq!(app.mention_seen(), Some(older));
+        assert_eq!(app.seen_unread(), [older]);
         assert!(app.open.as_ref().unwrap().messages[&newer].mention);
 
         // Seen ones, from the cursor back, or on.
@@ -21794,6 +28379,16 @@ mod tests {
     }
 
     #[test]
+    fn g_e_shifted_looks_on_from_the_newest_of_a_page_until_nothing_is_newer() {
+        let (back, on) = (Mentions::ReactedBefore(50), Mentions::ReactedAfter(50));
+        assert_eq!(back.next_page(50, &[40, 30], 30), 30, "TDLib's next one");
+        assert_eq!(on.next_page(50, &[90, 70, 50], 50), 90);
+        // The end of the chat: only what it started from, and older ones.
+        assert_eq!(on.next_page(90, &[90, 70, 50], 50), 0);
+        assert_eq!(on.next_page(90, &[], 0), 0);
+    }
+
+    #[test]
     fn a_mention_is_not_read_under_a_popup_while_away_or_in_a_secret_chat() {
         let mut app = test_app("mentions-unseen");
         app.focus = Focus::Messages;
@@ -21801,19 +28396,19 @@ mod tests {
         let open = app.open.as_mut().unwrap();
         open.selected = Some(id);
         open.messages.get_mut(&id).unwrap().mention = true;
-        assert_eq!(app.mention_seen(), Some(id));
+        assert_eq!(app.seen_unread(), [id]);
 
         app.chat_info = Some(ChatInfo::new(1));
-        assert_eq!(app.mention_seen(), None, "a popup is over it");
+        assert!(app.seen_unread().is_empty(), "a popup is over it");
         app.chat_info = None;
         app.terminal_focused = false;
-        assert_eq!(app.mention_seen(), None, "nobody is there");
+        assert!(app.seen_unread().is_empty(), "nobody is there");
         app.terminal_focused = true;
         app.focus = Focus::Input;
-        assert_eq!(app.mention_seen(), None, "writing");
+        assert!(app.seen_unread().is_empty(), "writing");
         app.focus = Focus::Messages;
         app.open.as_mut().unwrap().loading = Some(Page::Around(id));
-        assert_eq!(app.mention_seen(), None, "on its way elsewhere");
+        assert!(app.seen_unread().is_empty(), "on its way elsewhere");
         app.open.as_mut().unwrap().loading = None;
         // Seeing a voice message isn't playing it.
         app.open
@@ -21823,7 +28418,7 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .unplayed = true;
-        assert_eq!(app.mention_seen(), None, "not played");
+        assert!(app.seen_unread().is_empty(), "not played");
 
         // Read all at once on another device.
         let chat = app.open.as_ref().unwrap().chat_id;
@@ -21843,7 +28438,911 @@ mod tests {
         open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
         open.messages.get_mut(&2).unwrap().mention = true;
         open.selected = Some(2);
-        assert_eq!(app.mention_seen(), None);
+        assert!(app.seen_unread().is_empty());
+    }
+
+    /// Message `id` of the open chat, yours, with reactions you haven't seen.
+    fn reacted_to(app: &mut App, id: i64) {
+        let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+        (msg.outgoing, msg.unread_reactions) = (true, true);
+    }
+
+    fn reactions_unread(app: &App, id: i64) -> bool {
+        app.open.as_ref().unwrap().messages[&id].unread_reactions
+    }
+
+    #[test]
+    fn reactions_to_yours_are_read_once_the_cursor_is_on_them_in_front_of_you() {
+        let mut app = test_app("reactions-read");
+        app.focus = Focus::Messages;
+        let id = message_ids(&app)[2];
+        reacted_to(&mut app, id);
+        app.open.as_mut().unwrap().selected = Some(id);
+
+        app.chat_info = Some(ChatInfo::new(1));
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "a popup is over it");
+        app.chat_info = None;
+        app.terminal_focused = false;
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "nobody is there");
+        app.terminal_focused = true;
+        app.focus = Focus::Input;
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "writing");
+        app.focus = Focus::Messages;
+        app.open.as_mut().unwrap().selected = Some(message_ids(&app)[1]);
+        app.mark_seen();
+        assert!(reactions_unread(&app, id), "the cursor is elsewhere");
+
+        app.open.as_mut().unwrap().selected = Some(id);
+        assert_eq!(app.seen_unread(), [id]);
+        app.mark_seen();
+        assert!(!reactions_unread(&app, id), "viewed");
+        assert!(app.seen_unread().is_empty(), "once");
+
+        // Following the newest, the cursor is on it.
+        let newest = *message_ids(&app).last().unwrap();
+        reacted_to(&mut app, newest);
+        app.open.as_mut().unwrap().selected = None;
+        app.mark_seen();
+        assert!(!reactions_unread(&app, newest));
+
+        // In a secret chat it would start the timers of what's before it.
+        let mut app = test_app("reactions-secret");
+        open_chardy(&mut app, Some(SecretState::Ready));
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        open.add_page(Page::Latest, crate::messages::tests::page([1, 2, 3]));
+        open.selected = Some(2);
+        reacted_to(&mut app, 2);
+        app.mark_seen();
+        assert!(reactions_unread(&app, 2));
+    }
+
+    #[test]
+    fn a_scheduled_message_of_yours_that_went_out_unread_is_read_once_seen() {
+        let mut app = test_app("sent-scheduled-read");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let [.., theirs, sent, newest] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let msg = |app: &mut App, id: i64, change: &dyn Fn(&mut Msg)| {
+            change(app.open.as_mut().unwrap().messages.get_mut(&id).unwrap());
+        };
+        for &id in &ids {
+            msg(&mut app, id, &|m| {
+                (m.outgoing, m.state) = (id != theirs, SendState::Sent);
+            });
+        }
+        msg(&mut app, theirs, &|m| m.mention = true);
+        let seen = |app: &App| {
+            let open = app.open.as_ref().unwrap();
+            open.seen.max(open.seen_yours)
+        };
+        app.chats.set_unread(chat_id, 0);
+        app.mark_seen();
+        assert_eq!(seen(&app), theirs, "yours isn't unread");
+
+        // It went out: TDLib counts it.
+        app.open.as_mut().unwrap().seen = 0;
+        msg(&mut app, theirs, &|m| m.mention = true);
+        app.chats.set_unread(chat_id, 1);
+        app.terminal_focused = false;
+        app.mark_seen();
+        assert_eq!(seen(&app), 0, "nobody is there");
+        app.terminal_focused = true;
+        // One on its way has no id of Telegram's to read up to.
+        msg(&mut app, newest, &|m| m.state = SendState::Pending);
+        app.mark_seen();
+        assert_eq!(seen(&app), sent);
+        let mention = app.open.as_ref().unwrap().messages[&theirs].mention;
+        assert!(!mention, "theirs before it is viewed too");
+        msg(&mut app, newest, &|m| m.state = SendState::Sent);
+
+        // Viewing it would read reactions to it, unseen while writing.
+        msg(&mut app, newest, &|m| m.unread_reactions = true);
+        app.focus = Focus::Input;
+        app.mark_seen();
+        assert!(reactions_unread(&app, newest));
+        assert_eq!(seen(&app), sent);
+        msg(&mut app, newest, &|m| m.unread_reactions = false);
+
+        app.focus = Focus::Messages;
+        app.mark_seen();
+        assert_eq!(seen(&app), newest);
+
+        // One of yours before theirs is left alone: theirs reads past it.
+        let open = app.open.as_mut().unwrap();
+        (open.seen, open.seen_yours) = (0, 0);
+        open.messages.get_mut(&newest).unwrap().outgoing = false;
+        open.messages.get_mut(&sent).unwrap().mention = true;
+        app.mark_seen();
+        assert_eq!(seen(&app), newest);
+
+        assert!(app.open.as_ref().unwrap().messages[&sent].mention);
+        msg(&mut app, newest, &|m| m.outgoing = true);
+
+        // In a topic too: only its forum's count takes yours in.
+        let mut forum = Forum::new(chat_id);
+        forum.page_to_ask(1);
+        forum.add_page(1, Some(&topics_page(vec![topic(5, "Rust", 9, 0)], 1)));
+        app.forum = Some(forum);
+        for (unread, read) in [(0, theirs), (1, newest)] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), 0, 0);
+            app.mark_seen();
+            assert_eq!(seen(&app), read, "{unread} unread in the forum");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_comes_after_your_newer_message_was_viewed_is_read_too() {
+        let mut app = test_app("reply-below-yours");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_unread(chat_id, 1);
+        let ids = message_ids(&app);
+        let [.., late, yours] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let open = app.open.as_mut().unwrap();
+        for (&id, msg) in &mut open.messages {
+            (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+        }
+        let mut reply = open.messages.remove(&late).unwrap();
+        reply.mention = true;
+        app.mark_seen();
+
+        app.open.as_mut().unwrap().messages.insert(late, reply);
+        app.mark_seen();
+        let mention = |app: &App, id| app.open.as_ref().unwrap().messages[&id].mention;
+        assert!(!mention(&app, late));
+
+        // Neither is viewed again.
+        app.focus = Focus::Input;
+        for id in [late, yours] {
+            let open = app.open.as_mut().unwrap();
+            open.messages.get_mut(&id).unwrap().mention = true;
+        }
+        app.mark_seen();
+        assert!(mention(&app, late) && mention(&app, yours));
+    }
+
+    #[test]
+    fn a_mention_before_your_newer_message_is_read_though_yours_was_seen_first() {
+        // By its reactions with the cursor on it, or by `R`, also before
+        // the newest messages are loaded.
+        for (by_r, loaded) in [(false, true), (true, true), (true, false)] {
+            let mut app = test_app("mention-below-yours");
+            app.focus = Focus::Messages;
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let ids = message_ids(&app);
+            let [.., theirs, yours] = ids[..] else {
+                panic!("{ids:?}")
+            };
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in &mut open.messages {
+                (msg.outgoing, msg.state) = (id == yours, SendState::Sent);
+                msg.mention = id == theirs;
+                msg.unread_reactions = id == yours && !by_r;
+            }
+            open.selected = Some(yours);
+            if by_r {
+                let later = match loaded {
+                    true => BTreeMap::new(),
+                    false => open.messages.split_off(&theirs),
+                };
+                app.read_up_to(chat_id, None, yours);
+                app.open.as_mut().unwrap().messages.extend(later);
+            } else {
+                app.mark_seen();
+                assert!(!reactions_unread(&app, yours));
+            }
+            let mention = |app: &App| app.open.as_ref().unwrap().messages[&theirs].mention;
+            assert!(mention(&app), "not viewed yet");
+
+            app.open.as_mut().unwrap().selected = None;
+            app.mark_seen();
+            assert!(!mention(&app), "by R: {by_r}, loaded: {loaded}");
+        }
+    }
+
+    #[test]
+    fn viewing_an_older_message_doesnt_have_the_newest_viewed_again() {
+        let mut app = test_app("viewed-older");
+        let ids = message_ids(&app);
+        let open = app.open.as_mut().unwrap();
+        for outgoing in [false, true] {
+            open.messages
+                .values_mut()
+                .for_each(|m| m.outgoing = outgoing);
+            open.viewed(ids[2]);
+            open.viewed(ids[1]);
+        }
+        assert_eq!((open.seen, open.seen_yours), (ids[2], ids[2]));
+    }
+
+    #[test]
+    fn a_topic_described_late_goes_to_its_unread_only_if_nothing_was_viewed_in_it() {
+        // By `R` before its messages are loaded, last.
+        for (seen, seen_yours, by_r) in [(0, 0, false), (7, 0, false), (0, 7, false), (0, 0, true)]
+        {
+            let mut app = test_app("topic-known-viewed");
+            let chat_id = app.open.as_ref().unwrap().chat_id;
+            let mut forum = Forum::new(chat_id);
+            forum.page_to_ask(1);
+            let described = ForumTopic {
+                last_read_inbox_message_id: 3,
+                ..topic(5, "Rust", 9, 2)
+            };
+            forum.add_page(1, Some(&topics_page(vec![described], 1)));
+            app.forum = Some(forum);
+            let open = app.open.as_mut().unwrap();
+            (open.topic, open.seen, open.seen_yours) = (Some(5), seen, seen_yours);
+            if by_r {
+                app.read_up_to(chat_id, Some(5), 1000);
+            }
+            app.topic_known();
+            let moved = app.open.as_ref().unwrap().unread_line == Some(3);
+            let viewed = by_r || seen + seen_yours > 0;
+            assert_eq!(moved, !viewed, "{seen} {seen_yours} {by_r}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_in_saved_messages_is_read_though_everything_there_is_yours() {
+        let mut app = test_app("reminder-read");
+        app.focus = Focus::Messages;
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.chats.set_my_id(chat_id);
+        let newest = message_ids(&app).last().copied();
+        // Notes too, though they count nothing: a reminder after a page of
+        // them would else be out of sight as the chat opens.
+        for unread in [1, 0] {
+            app.chats.set_unread(chat_id, unread);
+            let open = app.open.as_mut().unwrap();
+            open.seen_yours = 0;
+            for msg in open.messages.values_mut() {
+                (msg.outgoing, msg.state) = (true, SendState::Sent);
+            }
+            app.mark_seen();
+            assert_eq!(Some(app.open.as_ref().unwrap().seen_yours), newest);
+        }
+    }
+
+    #[test]
+    fn the_cursor_on_an_album_reads_the_reactions_on_every_photo_of_it() {
+        let mut app = test_app("reactions-album");
+        app.focus = Focus::Messages;
+        let ids = message_ids(&app);
+        let (first, second) = (ids[1], ids[2]);
+        make_photo(&mut app, first, 50);
+        make_photo(&mut app, second, 60);
+        for id in [first, second] {
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.album, msg.state) = (7, SendState::Sent);
+        }
+        reacted_to(&mut app, second);
+        app.open.as_mut().unwrap().selected = Some(first);
+        assert_eq!(app.seen_unread(), [second]);
+        app.mark_seen();
+        assert!(!reactions_unread(&app, second), "one bubble, seen whole");
+    }
+
+    #[test]
+    fn unread_reactions_follow_tdlib() {
+        use tdlib_rs::enums::{MessageSender, ReactionType};
+        use tdlib_rs::types::{
+            MessageSenderUser, ReactionTypeEmoji, UnreadReaction, UpdateChatUnreadReactionCount,
+            UpdateMessageUnreadReactions,
+        };
+        let mut app = test_app("reactions-updates");
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let heart = UnreadReaction {
+            r#type: ReactionType::Emoji(ReactionTypeEmoji {
+                emoji: "❤".into()
+            }),
+            sender_id: MessageSender::User(MessageSenderUser { user_id: 2 }),
+            is_big: false,
+        };
+        let update = |id, reactions: Vec<UnreadReaction>, count| {
+            Update::MessageUnreadReactions(UpdateMessageUnreadReactions {
+                chat_id,
+                message_id: id,
+                unread_reactions: reactions,
+                unread_reaction_count: count,
+            })
+        };
+        app.on_update(update(ids[1], vec![heart.clone()], 1));
+        app.on_update(update(ids[2], vec![heart], 2));
+        assert!(reactions_unread(&app, ids[1]) && reactions_unread(&app, ids[2]));
+        assert_eq!(app.chats.get(chat_id).unwrap().reactions, 2);
+        assert_eq!(app.unread_reactions(), 2);
+        app.focus = Focus::Messages;
+        assert!(screen(&mut app)[19].contains("ge reaction"), "hinted");
+
+        app.on_update(update(ids[1], Vec::new(), 1));
+        assert!(!reactions_unread(&app, ids[1]));
+        assert_eq!(app.chats.get(chat_id).unwrap().reactions, 1);
+
+        // Read all at once, elsewhere: TDLib may not say so of each.
+        app.on_update(Update::ChatUnreadReactionCount(
+            UpdateChatUnreadReactionCount {
+                chat_id,
+                unread_reaction_count: 0,
+            },
+        ));
+        assert!(!reactions_unread(&app, ids[2]));
+        assert_eq!(app.unread_reactions(), 0);
+        assert!(!screen(&mut app)[19].contains("ge reaction"));
+    }
+
+    #[test]
+    fn ge_goes_to_the_oldest_unread_reaction_and_drops_stale_answers() {
+        let mut app = test_app("reactions-ge");
+        app.focus = Focus::Messages;
+        let none = KeyModifiers::NONE;
+        let chat = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let (older, newer) = (ids[1], ids[3]);
+        let cursor = |app: &App| app.open.as_ref().unwrap().selected;
+        for id in [older, newer] {
+            let open = app.open.as_mut().unwrap();
+            open.set_unread_reactions(id, true);
+        }
+        app.chats.set_reactions(chat, 2);
+
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Char('e'), none);
+        assert_eq!(
+            app.open.as_ref().unwrap().mentions_asked,
+            Some(Mentions::Reactions),
+            "asks TDLib"
+        );
+        // An answer for another chat, or to another question, moves nothing.
+        app.on_mentions((chat + 1, None), Mentions::Reactions, Some(vec![newer]));
+        app.on_mentions((chat, None), Mentions::Unread, Some(vec![newer]));
+        assert_eq!(cursor(&app), None);
+        // Nor one that comes while a popup holds the keys.
+        app.chat_info = Some(ChatInfo::new(chat));
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer]));
+        assert_eq!(cursor(&app), None);
+        app.chat_info = None;
+        app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer, older]));
+        assert_eq!(cursor(&app), Some(older), "the oldest");
+        assert!(app.jumps.can_go_back(), "Ctrl-o comes back");
+        // Once more, nobody asked.
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![newer]));
+        assert_eq!(cursor(&app), Some(older));
+
+        app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+        app.on_mentions((chat, None), Mentions::Reactions, Some(vec![]));
+        assert_eq!(
+            app.open.as_ref().unwrap().mentions_asked,
+            Some(Mentions::ReactedBefore(older)),
+            "none unseen after all: on to the seen ones"
+        );
+
+        // From the chat list, the chat under the cursor opens first.
+        app.focus = Focus::Chats;
+        app.open = None;
+        press(&mut app, KeyCode::Char('g'), none);
+        press(&mut app, KeyCode::Char('e'), none);
+        assert_eq!(app.focus, Focus::Messages);
+        let open = app.open.as_ref().expect("opened");
+        assert_eq!(open.mentions_asked, Some(Mentions::Reactions));
+    }
+
+    #[test]
+    fn an_answer_from_before_a_message_was_seen_doesnt_go_back_to_it() {
+        let mut app = test_app("reactions-seen-meanwhile");
+        app.focus = Focus::Messages;
+        let chat = app.open.as_ref().unwrap().chat_id;
+        let ids = message_ids(&app);
+        let (seen, unseen) = (ids[1], ids[3]);
+        for ask in [Mentions::Reactions, Mentions::Unread] {
+            let open = app.open.as_mut().unwrap();
+            open.selected = Some(seen);
+            let msg = open.messages.get_mut(&unseen).unwrap();
+            (msg.unread_reactions, msg.mention) = (true, true);
+            open.mentions_asked = Some(ask);
+            app.on_mentions((chat, None), ask, Some(vec![unseen, seen]));
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(unseen), "{ask:?}");
+        }
+    }
+
+    #[test]
+    fn ge_and_gm_on_a_forum_say_its_topics_have_them() {
+        let mut app = test_app("reactions-forum-list");
+        let (forum_id, _) = open_forum(&mut app);
+        app.selected = Some(forum_id);
+        let mut said = |key, reactions| {
+            app.chats.set_reactions(forum_id, reactions);
+            app.focus = Focus::Chats;
+            app.status = None;
+            press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            assert_eq!(app.focus, Focus::Topics);
+            app.status.clone().unwrap_or_default()
+        };
+        assert!(said('e', 1).contains("ge on a topic"));
+        assert!(said('e', 0).contains("ge on a topic"), "seen ones, too");
+        assert!(said('m', 0).contains("gm on a topic"));
+    }
+
+    #[test]
+    fn once_all_reactions_are_seen_ge_goes_back_through_them_and_g_e_shifted_on() {
+        let mut app = test_app("reactions-seen-ones");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let ids = message_ids(&app);
+        let asked = |app: &mut App, key| {
+            app.open.as_mut().unwrap().mentions_asked = None;
+            app.status = None;
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char(key), KeyModifiers::NONE);
+            app.open.as_ref().unwrap().mentions_asked
+        };
+        let newest = app.open.as_ref().unwrap().cursor_id().unwrap();
+        // On the newest, following new ones, nothing is newer.
+        assert_eq!(asked(&mut app, 'E'), None);
+        assert_eq!(app.status.as_deref(), Some("No newer reactions"));
+
+        // Unseen ones first, then those before the cursor.
+        app.chats.set_reactions(place.0, 1);
+        assert_eq!(asked(&mut app, 'e'), Some(Mentions::Reactions));
+        app.chats.set_reactions(place.0, 0);
+        let before = Mentions::ReactedBefore(newest);
+        assert_eq!(asked(&mut app, 'e'), Some(before));
+        app.on_mentions(place, before, Some(vec![ids[1], ids[0]]));
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(ids[1]));
+        assert!(app.jumps.can_go_back(), "Ctrl-o comes back");
+        assert_eq!(app.seen_unread(), [] as [i64; 0], "seen already");
+
+        let after = Mentions::ReactedAfter(ids[1]);
+        assert_eq!(asked(&mut app, 'E'), Some(after));
+        app.on_mentions(place, after, Some(vec![ids[3], ids[2], ids[0]]));
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(ids[2]), "nearest");
+
+        for (ask, said) in [
+            (Mentions::ReactedBefore(0), "Nobody reacted to you here"),
+            (Mentions::ReactedBefore(ids[2]), "No older reactions"),
+            (Mentions::ReactedAfter(ids[2]), "No newer reactions"),
+        ] {
+            app.open.as_mut().unwrap().mentions_asked = Some(ask);
+            app.on_mentions(place, ask, Some(vec![]));
+            assert_eq!(app.status.as_deref(), Some(said));
+        }
+    }
+
+    #[test]
+    fn ge_says_how_far_it_looked_when_it_gave_up_unless_nobody_waits_for_it() {
+        let mut app = test_app("reactions-cut");
+        app.focus = Focus::Messages;
+        let (chat_id, topic) = app.open.as_ref().unwrap().place();
+        let ask = Mentions::ReactedBefore(9);
+        let mut said = |asked| {
+            app.status = None;
+            app.open.as_mut().unwrap().mentions_asked = asked;
+            app.on_tg(TgEvent::Mentions {
+                chat_id,
+                topic,
+                ask,
+                ids: Some(vec![]),
+                cut: true,
+            });
+            app.status.clone()
+        };
+        let far = said(Some(ask)).unwrap();
+        assert!(far.contains("1000"), "{far}");
+        assert_eq!(said(Some(Mentions::Unread)), None);
+    }
+
+    #[test]
+    fn moving_while_ge_or_gm_is_on_its_way_drops_its_answer() {
+        let mut app = test_app("reactions-moved");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let ids = message_ids(&app);
+        let key = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        for ask in [Mentions::ReactedBefore(ids[4]), Mentions::Unread] {
+            for (pressed, gone) in [('k', true), ('g', false)] {
+                let open = app.open.as_mut().unwrap();
+                (open.selected, open.mentions_asked) = (Some(ids[4]), Some(ask));
+                app.pending_g = false;
+                app.on_terminal_event(key(pressed));
+                app.on_mentions(place, ask, Some(vec![ids[0]]));
+                let to = if gone { ids[3] } else { ids[0] };
+                assert_eq!(app.open.as_ref().unwrap().selected, Some(to), "{ask:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ge_on_a_second_chat_waits_for_its_answer_though_the_first_never_came() {
+        let mut app = test_app("reactions-two-chats");
+        let chats: Vec<i64> = app.chats.ids()[..2].to_vec();
+        for chat in chats {
+            app.chats.set_reactions(chat, 1);
+            app.focus = Focus::Chats;
+            app.selected = Some(chat);
+            for c in ['g', 'e'] {
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                app.on_terminal_event(Event::Key(key));
+            }
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.chat_id, chat);
+            assert_eq!(open.mentions_asked, Some(Mentions::Reactions));
+        }
+    }
+
+    #[test]
+    fn a_search_that_moved_the_cursor_keeps_it_from_a_late_ge() {
+        let mut app = test_app("reactions-late-search");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let ids = message_ids(&app);
+        let ask = Mentions::ReactedBefore(ids[4]);
+        app.open.as_mut().unwrap().mentions_asked = Some(ask);
+        // As a found match does, once TDLib says where it is.
+        app.jump_to_message(Pane::Chat, ids[2]);
+        app.on_mentions(place, ask, Some(vec![ids[0]]));
+        assert_eq!(app.open.as_ref().unwrap().selected, Some(ids[2]));
+    }
+
+    #[test]
+    fn while_a_chat_is_still_opening_ge_leaves_no_way_back_to_its_unseen_newest() {
+        let mut app = test_app("reactions-opening");
+        app.focus = Focus::Messages;
+        let ids = message_ids(&app);
+        let open = app.open.as_mut().unwrap();
+        let place = open.place();
+        let loaded = std::mem::take(&mut open.messages);
+        open.open_at_unread(ids[1]);
+        // Newer than nothing: there's no cursor to go on from.
+        for key in ['E', 'M'] {
+            app.go_to_mention(key, false);
+            assert_eq!(app.open.as_ref().unwrap().mentions_asked, None);
+        }
+        for loaded in [BTreeMap::new(), loaded] {
+            let ask = Mentions::ReactedBefore(0);
+            let open = app.open.as_mut().unwrap();
+            open.messages = loaded;
+            (open.selected, open.mentions_asked) = (None, Some(ask));
+            open.unread_after = Some(ids[1]);
+            app.on_mentions(place, ask, Some(vec![ids[0]]));
+            assert!(!app.jumps.can_go_back(), "Ctrl-o would read them all");
+        }
+
+        // Nor once `j`, with nothing loaded to move to, gave up on the first.
+        let open = app.open.as_mut().unwrap();
+        open.messages.clear();
+        open.selected = None;
+        open.open_at_unread(ids[1]);
+        app.move_message_cursor(Pane::Chat, 1);
+        let ask = Mentions::ReactedBefore(0);
+        app.open.as_mut().unwrap().mentions_asked = Some(ask);
+        app.on_mentions(place, ask, Some(vec![ids[0]]));
+        assert!(!app.jumps.can_go_back());
+    }
+
+    #[test]
+    fn in_a_topic_not_described_yet_ge_and_gm_ask_for_the_unseen_ones() {
+        let mut app = test_app("reactions-topic-unknown");
+        let _ = open_forum(&mut app);
+        app.enter_topic(987);
+        app.focus = Focus::Messages;
+        assert!(app.forum.as_ref().unwrap().get(987).is_none());
+        let place = app.open.as_ref().unwrap().place();
+        let seen = [Mentions::ReactedBefore(0), Mentions::Before(0)];
+        for (key, ask, then) in [
+            ('e', Mentions::Reactions, seen[0]),
+            ('m', Mentions::Unread, seen[1]),
+        ] {
+            app.go_to_mention(key, false);
+            assert_eq!(app.open.as_ref().unwrap().mentions_asked, Some(ask));
+            // With none unseen, it goes on to the seen ones, as elsewhere.
+            app.on_mentions(place, ask, Some(vec![]));
+            assert_eq!(app.open.as_ref().unwrap().mentions_asked, Some(then));
+            assert_eq!(app.status, None);
+        }
+        // It may have unread messages, which Ctrl-o would read at its newest.
+        app.jumps = Jumps::default();
+        app.on_mentions(place, seen[1], Some(vec![5]));
+        assert!(!app.jumps.can_go_back());
+    }
+
+    #[test]
+    fn ge_and_gm_from_the_list_stay_on_the_cursors_message_and_go_up_only_from_it() {
+        let mut app = test_app("reactions-from-list");
+        let place = app.open.as_ref().unwrap().place();
+        let ids = message_ids(&app);
+        let (older, newest) = (ids[1], *ids.last().unwrap());
+        app.selected = Some(place.0);
+        let g = |app: &mut App, key, focus| {
+            app.focus = focus;
+            press(app, KeyCode::Char('g'), KeyModifiers::NONE);
+            press(app, KeyCode::Char(key), KeyModifiers::NONE);
+            app.open.as_ref().unwrap().mentions_asked.unwrap()
+        };
+        let found = Some(vec![newest, older]);
+        for (key, unseen) in [('e', Mentions::Reactions), ('m', Mentions::Unread)] {
+            // On the newest, as the chat opens, then on it once it's selected.
+            for selected in [None, Some(newest)] {
+                app.open.as_mut().unwrap().selected = selected;
+                let ask = g(&mut app, key, Focus::Chats);
+                app.on_mentions(place, ask, found.clone());
+                let open = app.open.as_ref().unwrap();
+                assert_eq!(open.cursor_id(), Some(newest), "{key}");
+            }
+            // An unseen one that opening the chat has read by the answer.
+            app.chats.set_reactions(place.0, 1);
+            app.chats.set_mentions(place.0, 1);
+            assert_eq!(g(&mut app, key, Focus::Chats), unseen);
+            app.on_mentions(place, unseen, Some(vec![]));
+            let then = app.open.as_ref().unwrap().mentions_asked.unwrap();
+            app.on_mentions(place, then, found.clone());
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(newest), "{key}");
+            app.chats.set_reactions(place.0, 0);
+            app.chats.set_mentions(place.0, 0);
+
+            // From the message itself, up.
+            let ask = g(&mut app, key, Focus::Messages);
+            app.on_mentions(place, ask, found.clone());
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(older), "{key}");
+        }
+    }
+
+    #[test]
+    fn ge_that_stays_on_the_newest_goes_on_following_new_messages() {
+        let mut app = test_app("reactions-follow");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let newest = *message_ids(&app).last().unwrap();
+        for ask in [Mentions::ReactedBefore(0), Mentions::Reactions] {
+            app.open.as_mut().unwrap().mentions_asked = Some(ask);
+            app.on_mentions(place, ask, Some(vec![newest]));
+            let open = app.open.as_ref().unwrap();
+            assert_eq!((open.selected, open.cursor_id()), (None, Some(newest)));
+        }
+        assert_eq!(app.seen_unread(), [newest], "still read there");
+        assert!(!app.jumps.can_go_back(), "it went nowhere");
+    }
+
+    #[test]
+    fn ge_that_stays_isnt_moved_by_the_search_for_the_first_unread() {
+        let mut app = test_app("reactions-stay-unread");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let oldest = message_ids(&app)[0];
+        let ask = Mentions::ReactedBefore(0);
+        let open = app.open.as_mut().unwrap();
+        // Nothing read yet: on the oldest loaded while older ones load.
+        (open.selected, open.unread_after) = (Some(oldest), Some(0));
+        open.mentions_asked = Some(ask);
+        app.on_mentions(place, ask, Some(vec![oldest]));
+        let open = app.open.as_ref().unwrap();
+        assert_eq!((open.selected, open.unread_after), (Some(oldest), None));
+    }
+
+    #[test]
+    fn ge_takes_an_album_as_one_message() {
+        let mut app = test_app("reactions-album-ge");
+        let ids = message_ids(&app);
+        let (first, last) = (ids[1], ids[3]);
+        for &id in &ids[1..=3] {
+            make_photo(&mut app, id, 50);
+            let msg = app.open.as_mut().unwrap().messages.get_mut(&id).unwrap();
+            (msg.album, msg.state) = (7, SendState::Sent);
+            msg.outgoing = true;
+        }
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let found = Some(vec![last, first, ids[0]]);
+        for on in [first, last] {
+            // From the list it stays, whichever photo was reacted to.
+            app.open.as_mut().unwrap().selected = Some(on);
+            app.go_to_mention('e', true);
+            let ask = app.open.as_ref().unwrap().mentions_asked.unwrap();
+            app.on_mentions(place, ask, found.clone());
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(on));
+            // From the album, up past all of it.
+            app.go_to_mention('e', false);
+            let ask = app.open.as_ref().unwrap().mentions_asked.unwrap();
+            app.on_mentions(place, ask, found.clone());
+            assert_eq!(app.open.as_ref().unwrap().selected, Some(ids[0]));
+            app.open.as_mut().unwrap().selected = Some(on);
+            app.go_to_mention('E', false);
+            let ask = app.open.as_ref().unwrap().mentions_asked;
+            assert_eq!(ask, Some(Mentions::ReactedAfter(last)));
+        }
+    }
+
+    #[test]
+    fn ge_again_goes_on_from_the_message_its_still_loading() {
+        let mut app = test_app("reactions-again");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let newest = *message_ids(&app).last().unwrap();
+        let asked = |app: &App| app.open.as_ref().unwrap().mentions_asked;
+        app.go_to_mention('e', false);
+        assert_eq!(asked(&app), Some(Mentions::ReactedBefore(newest)));
+        // The last key counts: with nothing newer, `ge` isn't awaited either.
+        app.go_to_mention('E', false);
+        assert_eq!(asked(&app), None);
+        app.go_to_mention('e', false);
+        // One that isn't loaded.
+        app.on_mentions(place, Mentions::ReactedBefore(newest), Some(vec![-7]));
+        let loading = app.open.as_ref().unwrap().loading;
+        assert_eq!(loading, Some(Page::Around(-7)));
+        app.go_to_mention('e', false);
+        assert_eq!(asked(&app), Some(Mentions::ReactedBefore(-7)));
+        app.go_to_mention('E', false);
+        assert_eq!(asked(&app), Some(Mentions::ReactedAfter(-7)));
+    }
+
+    #[test]
+    fn a_secret_chat_has_no_reactions_to_ask_for() {
+        let mut app = test_app("reactions-none-secret");
+        open_chardy(&mut app, Some(SecretState::Ready));
+        app.focus = Focus::Messages;
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.open.as_ref().unwrap().mentions_asked, None);
+        assert_eq!(app.status.as_deref(), Some("Nobody reacted to you here"));
+    }
+
+    #[test]
+    fn a_forum_whose_mentions_and_reactions_were_all_seen_elsewhere_marks_no_topic() {
+        use tdlib_rs::types::{UpdateChatUnreadMentionCount, UpdateChatUnreadReactionCount};
+        let mut app = test_app("reactions-forum-all-read");
+        let (forum_id, read_to) = open_forum(&mut app);
+        let marked = ForumTopic {
+            unread_reaction_count: 1,
+            unread_mention_count: 1,
+            ..read_to(32, 120, 120)
+        };
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![marked], 1)),
+        });
+        let counts = |app: &App| {
+            let topic = app.forum.as_ref().unwrap().get(32).unwrap();
+            (topic.reactions, topic.mentions)
+        };
+        let reactions = |count| {
+            Update::ChatUnreadReactionCount(UpdateChatUnreadReactionCount {
+                chat_id: forum_id,
+                unread_reaction_count: count,
+            })
+        };
+        app.on_update(reactions(1));
+        assert_eq!(counts(&app), (1, 1), "some are left");
+        app.on_update(reactions(0));
+        assert_eq!(counts(&app), (0, 1));
+        app.on_update(Update::ChatUnreadMentionCount(
+            UpdateChatUnreadMentionCount {
+                chat_id: forum_id,
+                unread_mention_count: 0,
+            },
+        ));
+        assert_eq!(counts(&app), (0, 0));
+
+        // TDLib leaves its own count of the topic as it was, and sends it
+        // with whatever changes in the topic next.
+        app.on_update(Update::ForumTopic(tdlib_rs::types::UpdateForumTopic {
+            chat_id: forum_id,
+            forum_topic_id: 32,
+            is_pinned: true,
+            last_read_inbox_message_id: 120,
+            last_read_outbox_message_id: 0,
+            unread_mention_count: 1,
+            unread_reaction_count: 1,
+            notification_settings: Default::default(),
+            draft_message: None,
+        }));
+        let mut open = OpenChat::new(forum_id);
+        open.topic = Some(32);
+        app.open = Some(open);
+        assert_eq!((app.unread_reactions(), app.unread_mentions()), (0, 0));
+        app.chats.set_reactions(forum_id, 1);
+        assert_eq!(app.unread_reactions(), 1, "the forum has one");
+    }
+
+    #[test]
+    fn a_topic_ge_finds_nothing_in_is_asked_about_again_but_not_after_an_error() {
+        let mut app = test_app("reactions-topic-none");
+        let (forum_id, read_to) = open_forum(&mut app);
+        app.chats.set_reactions(forum_id, 1);
+        let stale = ForumTopic {
+            unread_reaction_count: 1,
+            ..read_to(32, 120, 120)
+        };
+        app.on_tg(TgEvent::Topics {
+            chat_id: forum_id,
+            request: app.topics_asked,
+            page: Some(topics_page(vec![stale], 1)),
+        });
+        let mut open = OpenChat::new(forum_id);
+        open.topic = Some(32);
+        app.open = Some(open);
+        app.focus = Focus::Messages;
+        let place = (forum_id, Some(32));
+        let answer = |app: &mut App, ids| {
+            app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+            app.on_mentions(place, Mentions::Reactions, ids);
+            app.forum.as_ref().unwrap().asking(32)
+        };
+        assert!(!answer(&mut app, None), "TDLib couldn't say");
+        assert!(answer(&mut app, Some(vec![])));
+        let asked = app.open.as_ref().unwrap().mentions_asked;
+        assert_eq!(asked, Some(Mentions::ReactedBefore(0)), "the seen ones");
+        // Someone may have reacted meanwhile: TDLib says, not this.
+        assert_eq!(app.unread_reactions(), 1);
+        app.on_tg(TgEvent::Topic {
+            chat_id: forum_id,
+            topic_id: 32,
+            topic: Some(Box::new(read_to(32, 120, 120))),
+        });
+        assert_eq!(app.unread_reactions(), 0);
+    }
+
+    #[test]
+    fn ge_goes_to_what_tdlib_lists_though_it_looks_seen_and_reads_it() {
+        let mut app = test_app("reactions-seen-asking");
+        app.focus = Focus::Messages;
+        let place = app.open.as_ref().unwrap().place();
+        let ids = message_ids(&app);
+        let mut ask = |ask, ids| {
+            app.status = None;
+            app.open.as_mut().unwrap().mentions_asked = Some(ask);
+            app.on_mentions(place, ask, Some(ids));
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            let back = app.jumps.can_go_back();
+            (open.cursor_id(), open.selected, app.status.clone(), back)
+        };
+        // Opened from the list, the chat shows its newest, which reads it.
+        let newest = *ids.last().unwrap();
+        let on_it = (Some(newest), None, None, false);
+        assert_eq!(ask(Mentions::Reactions, vec![newest]), on_it);
+        // Loaded before someone reacted to it, it says nothing of that.
+        let there = (Some(ids[1]), Some(ids[1]), None, true);
+        assert_eq!(ask(Mentions::Reactions, vec![ids[1]]), there);
+        assert_eq!(ask(Mentions::Unread, vec![ids[1]]), there);
+        assert!(!reactions_unread(&app, ids[1]), "seen, so read");
+
+        // Not yet in front of anyone, it's still to be read.
+        app.focus = Focus::Messages;
+        app.open.as_mut().unwrap().mentions_asked = Some(Mentions::Reactions);
+        app.on_mentions(place, Mentions::Reactions, Some(vec![ids[1]]));
+        assert_eq!(app.seen_unread(), [ids[1]]);
+    }
+
+    #[test]
+    fn a_voice_message_that_answers_you_stays_unread_for_gm_until_its_played() {
+        let mut app = test_app("mentions-voice");
+        app.focus = Focus::Messages;
+        let open = app.open.as_mut().unwrap();
+        let newest = open.messages.iter().rev().find(|(_, m)| !m.outgoing);
+        let id = *newest.unwrap().0;
+        for unplayed in [true, false] {
+            let open = app.open.as_mut().unwrap();
+            open.seen = 0;
+            let msg = open.messages.get_mut(&id).unwrap();
+            (msg.mention, msg.unplayed) = (true, unplayed);
+            app.mark_seen();
+            let open = app.open.as_ref().unwrap();
+            assert_eq!(open.seen, id, "viewed");
+            assert_eq!(open.messages[&id].mention, unplayed);
+        }
     }
 
     #[test]

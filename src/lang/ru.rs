@@ -101,10 +101,21 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Set how long messages in a secret chat last once seen" => {
             "Задать, сколько живут сообщения секретного чата после просмотра"
         }
-        "No unread mentions" => "Нет непрочитанных упоминаний",
         "Nobody mentioned you here" => "Здесь вас никто не упоминал",
         "No older mentions" => "Более старых упоминаний нет",
         "No newer mentions" => "Более новых упоминаний нет",
+        "Nobody reacted to you here" => "Здесь на ваши сообщения никто не реагировал",
+        "No older reactions" => "Более старых реакций нет",
+        "No newer reactions" => "Более новых реакций нет",
+        "No reactions on the nearest {count} of your messages" => {
+            "На ближайших ваших сообщениях ({count}) реакций нет"
+        }
+        "Press gm on a topic to go to its mentions" => {
+            "Нажмите gm на теме, чтобы перейти к упоминаниям в ней"
+        }
+        "Press ge on a topic to go to its reactions" => {
+            "Нажмите ge на теме, чтобы перейти к реакциям в ней"
+        }
         "Waiting for network…" => "Ожидание сети…",
         "Connecting to the proxy…" => "Подключение к прокси…",
         "Updating…" => "Обновление…",
@@ -149,6 +160,24 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Left" => "Вы вышли",
         "That message isn't in this topic" => "Этого сообщения нет в этой теме",
         "Message not sent: " => "Сообщение не отправлено: ",
+        "Telegram didn't take the quote ({why}): Enter on the message sends it again without it" => {
+            "Telegram не принял цитату ({why}): Enter на сообщении отправит его снова без неё"
+        }
+        "The message you're quoting changed: replying without a quote" => {
+            "Цитируемое сообщение изменилось: ответ без цитаты"
+        }
+        "Secret chats take no quotes: replying without a quote" => {
+            "В секретных чатах нет цитат: ответ без цитаты"
+        }
+        "Telegram has that part otherwise than shown: replying without a quote" => {
+            "У Telegram этот фрагмент не такой, как на экране: ответ без цитаты"
+        }
+        "Telegram takes no quotes of that: replying without a quote" => {
+            "Telegram не даёт это цитировать: ответ без цитаты"
+        }
+        "A quote takes at most {max} characters: replying without a quote" => {
+            "В цитате не больше {max} символов: ответ без цитаты"
+        }
         "The message was edited: v selects again" => "Сообщение изменено: v выделяет заново",
         "This number has no Telegram account. Sign up in the official app first." => {
             "С этим номером нет аккаунта Telegram. Сначала зарегистрируйтесь в официальном приложении."
@@ -237,6 +266,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Only the channel's admins post in it" => "В канал пишут только его администраторы",
         "Scheduled for {when}" => "Запланировано на {when}",
+        "Notifications of Saved Messages can't be changed" => {
+            "Уведомления Избранного нельзя изменить"
+        }
+        "Muted until {when}: {chat}" => "Уведомления выключены до {when}: {chat}",
         "Telegram schedules messages at most a year ahead" => {
             "Telegram планирует сообщения не больше чем на год вперёд"
         }
@@ -246,6 +279,48 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Messages can't be scheduled in secret chats" => {
             "В секретных чатах нельзя планировать сообщения"
         }
+        "Messages waiting to be sent: cancel one, or send it now" => {
+            "Отложенные сообщения: отменить или отправить сейчас"
+        }
+        "delete it" => "удалить",
+        "send it now" => "отправить сейчас",
+        "Open a chat to see its scheduled messages" => {
+            "Откройте чат, чтобы увидеть его отложенные сообщения"
+        }
+        "That scheduled message was sent, cancelled or changed meanwhile" => {
+            "Это отложенное сообщение тем временем отправили, отменили или изменили"
+        }
+        "More would go out with it now: press Enter again" => {
+            "Теперь вместе с ним уйдут и другие: нажмите Enter ещё раз"
+        }
+        "The list is loading again: try in a moment" => {
+            "Список загружается заново: попробуйте чуть позже"
+        }
+        "The list is loading again: press y in a moment" => {
+            "Список загружается заново: нажмите y чуть позже"
+        }
+        "It's still on its way to Telegram" => "Оно ещё отправляется в Telegram",
+        "Any others forwarded with it go too." => {
+            "Если вместе с ним переслали другие, они тоже уйдут."
+        }
+        "It may be for any topic of this forum." => {
+            "Оно может относиться к любой теме этого форума."
+        }
+        "It repeats: Telegram then schedules the next one." => {
+            "Оно повторяется: затем Telegram запланирует следующее."
+        }
+        "It repeats: every later one is cancelled too." => {
+            "Оно повторяется: все следующие тоже будут отменены."
+        }
+        "The rest of its album goes with it." => "Остальной альбом уйдёт вместе с ним.",
+        "Scheduled: {when}" => "Запланировано: {when}",
+        "Couldn't list the scheduled messages: {why}" => {
+            "Не удалось получить отложенные сообщения: {why}"
+        }
+        "Send this scheduled message now?" => "Отправить отложенное сообщение сейчас?",
+        "It goes out now instead." => "Оно уйдёт сейчас, а не в назначенное время.",
+        "Cancel this scheduled message?" => "Отменить отложенное сообщение?",
+        "It's deleted without being sent." => "Оно будет удалено без отправки.",
         "Bots can't be in secret chats" => "С ботами нельзя вести секретные чаты",
         "Start a secret chat?" => "Начать секретный чат?",
         "Open a secret chat first (:secret starts one)" => {
@@ -491,6 +566,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открывает {host} в браузере, сначала спросив"
         }
         "Opens {url} in tuigram" => "Открывает {url} в tuigram",
+        "Opens {url} in tuigram if it can, else in your browser, asking first" => {
+            "Открывает {url} в tuigram, если может, иначе в браузере, сначала спросив"
+        }
         "Opens your chat with {name}" => "Открывает ваш чат с пользователем: {name}",
         "Copies" => "Копирует",
         "Sends as you" => "Отправляет от вашего имени",
@@ -515,6 +593,10 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "This button's link isn't a web address" => "Ссылка этой кнопки — не веб-адрес",
         "Open link" => "Открыть ссылку",
         // chats.rs
+        "For 1 hour" => "На 1 час",
+        "For 8 hours" => "На 8 часов",
+        "For 2 days" => "На 2 дня",
+        "Forever" => "Навсегда",
         "typing" => "печатает",
         "several|typing" => "печатают",
         "recording a video" => "записывает видео",
@@ -690,6 +772,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Время отправки — как 18:30, 2026-12-31 09:00 или +45 минут, а не «{input}»"
         }
         "That time has already passed" => "Это время уже прошло",
+        "{when}, repeating" => "{when}, с повтором",
+        "when online" => "когда будет в сети",
         // record.rs
         "the file can't be made" => "не удаётся создать файл",
         "the file can't be written" => "не удаётся записать файл",
@@ -706,6 +790,23 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "tuigram can't record on this system yet" => {
             "tuigram пока не умеет записывать звук в этой системе"
+        }
+        // rights.rs
+        "messages" => "сообщения",
+        "text messages" => "текстовые сообщения",
+        "photos" => "фото",
+        "files" => "файлы",
+        "voice messages" => "голосовые сообщения",
+        "polls" => "опросы",
+        "stickers" => "стикеры",
+        "This group doesn't let its members send {what}" => {
+            "В этой группе участникам нельзя отправлять {what}"
+        }
+        "The admins of this group have restricted your ability to send {what}" => {
+            "Администраторы этой группы запретили вам отправлять {what}"
+        }
+        "The admins of this group have restricted your ability to send {what} until {date}" => {
+            "Администраторы этой группы запретили вам отправлять {what} до {date}"
         }
         // search.rs
         "Only one {key} at a time" => "{key} можно указать только один раз",
@@ -957,8 +1058,14 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         // ui/help.rs
         "Everywhere" => "Везде",
         "This help, and settings" => "Эта справка и настройки",
-        "Type a command: info, poll, secret, key, timer, schedule, leave, proxy or logout" => {
-            "Команда: info, poll, secret, key, timer, schedule, leave, proxy или logout"
+        "Type a command: info, poll, secret, key, timer, schedule, scheduled, leave, proxy or logout" => {
+            "Команда: info, poll, secret, key, timer, schedule, scheduled, leave, proxy или logout"
+        }
+        "Scheduled messages (:scheduled)" => "Отложенные сообщения (:scheduled)",
+        "First / last" => "Первое / последнее",
+        "Send it now (asks first)" => "Отправить сейчас (сначала спросит)",
+        "Cancel it: it's deleted unsent (asks first)" => {
+            "Отменить: оно удаляется неотправленным (сначала спросит)"
         }
         "Send what's written later: HH:MM, YYYY-MM-DD HH:MM or +N minutes" => {
             "Отправить написанное позже: ЧЧ:ММ, ГГГГ-ММ-ДД ЧЧ:ММ или +N минут"
@@ -995,12 +1102,17 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Open the chat at a message that mentions you" => {
             "Открыть чат на сообщении с упоминанием вас"
         }
+        "Open the chat at a message of yours with reactions" => {
+            "Открыть чат на вашем сообщении с реакциями"
+        }
         "Next / previous folder, then the archive" => "Следующая / предыдущая папка, затем архив",
         "Filter chats by name" => "Фильтр чатов по имени",
         "Pin or unpin the chat (on all your devices)" => {
             "Закрепить / открепить чат (на всех устройствах)"
         }
-        "Mute or unmute the chat" => "Выключить / включить уведомления чата",
+        "Mute the chat (asks for how long), or unmute it" => {
+            "Выключить уведомления чата (спросит, на сколько) или включить их"
+        }
         "Archive the chat, or move it out of the archive" => "В архив или обратно из архива",
         "Mark the whole chat as read (asks first), and go to the next unread one" => {
             "Отметить весь чат прочитанным (сначала спросит) и перейти к следующему непрочитанному"
@@ -1012,6 +1124,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Открыть сообщения темы (Enter / h, если список справа)"
         }
         "Open the topic and write" => "Открыть тему и писать",
+        "Open the topic at a message that mentions you" => {
+            "Открыть тему на сообщении с упоминанием вас"
+        }
+        "Open the topic at a message of yours with reactions" => {
+            "Открыть тему на вашем сообщении с реакциями"
+        }
         "Mark the topic as read (asks first)" => "Отметить тему прочитанной (сначала спросит)",
         "Resize the topics pane: h / l, = as at first" => "Ширина панели тем: h / l, = как было",
         "Back to the chat list (l with the list on the right)" => {
@@ -1038,8 +1156,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "В комментариях к посту во всплывающем окне: переход между постом над ними, который затем листают j/k, и комментариями"
         }
         "Show the file in the file manager" => "Показать файл в файловом менеджере",
-        "Show the text to select part of it and copy that" => {
-            "Выделить часть текста и скопировать её"
+        "Show the text to select part of it, to copy or reply quoting it" => {
+            "Выделить часть текста, чтобы скопировать её или ответить с цитатой"
         }
         "Reply" => "Ответить",
         "Forward to another chat (an album goes whole)" => {
@@ -1072,6 +1190,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "Go to the oldest unread message that mentions you or answers yours (@ in the chat list), and seeing it reads it; once you've seen them all, to the one before / after the cursor" => {
             "К самому старому непрочитанному с упоминанием вас или ответом вам (@ в списке чатов), просмотр читает его; когда все просмотрены — к сообщению до / после курсора"
+        }
+        "Go to the oldest message of yours with reactions you haven't seen (❤ in the chat list), and seeing it reads them; once you've seen them all, to the one before / after the cursor" => {
+            "К самому старому вашему сообщению с непросмотренными реакциями (❤ в списке чатов), просмотр читает их; когда все просмотрены — к сообщению до / после курсора"
         }
         "Forward again, as Ctrl-i (most terminals send Ctrl-i as Tab)" => {
             "Снова вперёд, как Ctrl-i (большинство терминалов шлют Ctrl-i как Tab)"
@@ -1141,6 +1262,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "Начать выделение с курсора или закончить; захватывает оба конца, как в vim"
         }
         "Copy what's selected and close" => "Скопировать выделенное и закрыть",
+        "Reply quoting what's selected, or with nothing selected, the message" => {
+            "Ответить, процитировав выделенное, а без выделения — на всё сообщение"
+        }
         "Stop selecting, then close" => "Закончить выделение, затем закрыть",
         "Move" => "Движение",
         "Previous / next tab: Recent, Favorites, your sets" => {
@@ -1172,8 +1296,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Bot buttons" => "Кнопки ботов",
         "Move, as the buttons are laid out" => "Движение по кнопкам, как они разложены",
         "Next / previous button" => "Следующая / предыдущая кнопка",
-        "Press it: the bot answers; a link, game or web app opens (asking first); a reply button sends its words" => {
-            "Нажать: бот ответит; ссылка, игра или мини-приложение откроется (сначала спросит); кнопка-ответ пошлёт свои слова"
+        "Press it: the bot answers; a link, game or web app opens (asking first outside tuigram); a reply button sends its words" => {
+            "Нажать: бот ответит; ссылка, игра или мини-приложение откроется (вне tuigram сначала спросит); кнопка-ответ пошлёт свои слова"
         }
         "Stop a web app still opening" => "Остановить мини-приложение, которое ещё открывается",
         "Secret chats" => "Секретные чаты",
@@ -1254,6 +1378,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "Played by" => "Воспроизвели",
         "Played by ({count})" => "Воспроизвели ({count})",
         "Nobody yet" => "Пока никто",
+        // ui/scheduled.rs
+        "Scheduled messages" => "Отложенные сообщения",
+        " `Enter` send now · `d` cancel · `Esc` close " => {
+            " `Enter` отправить сейчас · `d` отменить · `Esc` закрыть "
+        }
+        "No messages are waiting to be sent here" => "Здесь нет сообщений, ждущих отправки",
         // ui/info.rs
         "secret chat" => "секретный чат",
         "channel" => "канал",
@@ -1486,6 +1616,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         " Self-destruct timer · " => " Таймер самоуничтожения · ",
         " `Enter` set · `Esc` cancel " => " `Enter` задать · `Esc` отмена ",
+        " Mute notifications " => " Выключить уведомления ",
+        " `Enter` mute · `Esc` cancel " => " `Enter` выключить · `Esc` отмена ",
         " Make the window bigger to compare the key." => " Увеличьте окно, чтобы сверить ключ.",
         "Make the window bigger to read all of this." => {
             "Увеличьте окно, чтобы прочитать всё целиком."
@@ -1544,6 +1676,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "no comments yet" => "комментариев пока нет",
         "File, uncompressed" => "Файл, без сжатия",
         "↩ Reply to " => "↩ Ответ: ",
+        "quote dropped · " => "цитата убрана · ",
         "✎ Edit message" => "✎ Изменение сообщения",
         " SEARCH " => " ПОИСК ",
         "  `Enter` done · `Esc` cancel " => "  `Enter` готово · `Esc` отмена ",
@@ -1649,16 +1782,19 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  `j/k` choose · `Enter` set the timer · `Esc` cancel" => {
             "  `j/k` выбор · `Enter` задать таймер · `Esc` отмена"
         }
+        "  `j/k` choose · `Enter` mute for that long · `Esc` cancel" => {
+            "  `j/k` выбор · `Enter` выключить уведомления на это время · `Esc` отмена"
+        }
         "  `j/k` move · `Enter` write to them · `g/G` first/last · `Esc` close" => {
             "  `j/k` перемещение · `Enter` написать · `g/G` первый/последний · `Esc` закрыть"
         }
         "  `Esc` close" => "  `Esc` закрыть",
         " VISUAL " => " ВЫДЕЛЕНИЕ ",
-        "  `y` copy · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
-            "  `y` скопировать · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
+        "  `y` copy · `r` reply quoting it · `h/j/k/l` `w/b/e` `0/$` `g/G` move the end · `v` or `Esc` stop selecting" => {
+            "  `y` скопировать · `r` ответить с цитатой · `h/j/k/l` `w/b/e` `0/$` `g/G` конец выделения · `v` или `Esc` стоп"
         }
-        "  `v` start selecting · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
-            "  `v` выделять · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
+        "  `v` start selecting · `r` reply · `h/j/k/l` move · `w/b/e` by word · `0/$` line start/end · `g/G` start/end · `Ctrl-d/u` half page · `Esc` close" => {
+            "  `v` выделять · `r` ответить · `h/j/k/l` перемещение · `w/b/e` по словам · `0/$` начало/конец строки · `g/G` начало/конец · `Ctrl-d/u` полстраницы · `Esc` закрыть"
         }
         "  `h/l` older/newer photo · `j/k` zoom in/out · `o` open in its app · `y` copy · `Enter` or `Esc` close" => {
             "  `h/l` старее/новее фото · `j/k` крупнее/мельче · `o` открыть в приложении · `y` скопировать · `Enter` или `Esc` закрыть"
@@ -1668,6 +1804,9 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         }
         "  `j/k` choose · `Enter` go to it · `P` unpin it · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `P` открепить · `Esc` закрыть"
+        }
+        "  `j/k` choose · `Enter` send it now · `d` cancel it · `Esc` close" => {
+            "  `j/k` выбор · `Enter` отправить сейчас · `d` отменить · `Esc` закрыть"
         }
         "  `j/k` choose · `Enter` go to it · `O` show the file · `Esc` close" => {
             "  `j/k` выбор · `Enter` перейти · `O` показать файл · `Esc` закрыть"
@@ -1714,8 +1853,8 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  you're not in this chat · `J` join · `j/k` newer/older · `Enter` open/play media · `s` find anyone · `h` back" => {
             "  вы не в этом чате · `J` вступить · `j/k` новее/старее · `Enter` открыть/играть · `s` найти любого · `h` назад"
         }
-        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM` unread/mention · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
-            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM` непрочитанное/упоминание · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
+        "  `j/k` newer/older · `y` copy · `r` reply · `f` forward · `R` react · `X` unreact · `e` edit · `d` delete · `P` pin · `gp` pinned · `gr` who reacted · `gs` who saw it · `gu/gm/gM/ge/gE` unread/mention/reaction · `Enter` open/play media · `i` write · `a` attach · `V` record · `p` paste · `/` search · `s` find anyone · `I` info · `gg/G` oldest/newest · `h` back · `Ctrl-r` resize · `:` commands · `?` help · `q` quit" => {
+            "  `j/k` новее/старее · `y` скопировать · `r` ответить · `f` переслать · `R` реакция · `X` снять реакцию · `e` изменить · `d` удалить · `P` закрепить · `gp` закреплённые · `gr` кто отреагировал · `gs` кто видел · `gu/gm/gM/ge/gE` непрочитанное/упоминание/реакция · `Enter` открыть/играть · `i` написать · `a` прикрепить · `V` записать · `p` вставить · `/` поиск · `s` найти любого · `I` инфо · `gg/G` старейшее/новейшее · `h` назад · `Ctrl-r` ширина · `:` команды · `?` помощь · `q` выход"
         }
         "  type an emoji or a word, like cat · `arrows` choose · `Enter` send · `Esc` back" => {
             "  эмодзи или слово, например кот · `стрелки` выбор · `Enter` отправить · `Esc` назад"
@@ -1742,6 +1881,7 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
             "  `Enter` отправить · `Alt-Enter` или `Ctrl-j` новая строка · `Tab` стикеры · `Ctrl-v` вставить фото или файл · `Esc` обычный режим"
         }
         "`gm` mention" => "`gm` упоминание",
+        "`ge` reaction" => "`ge` реакция",
         "`Enter` send again" => "`Enter` отправить снова",
         "`Tab` post" => "`Tab` пост",
         "`l` comments" => "`l` комментарии",
@@ -1757,8 +1897,12 @@ pub(super) fn text(en: &str) -> Option<&'static str> {
         "  Opening the web app… (Esc stops)" => "  Мини-приложение открывается… (Esc — стоп)",
         "thing|Unknown" => "Неизвестно",
         // ui/select.rs
-        " `y` copy · `Esc` cancel " => " `y` скопировать · `Esc` отмена ",
-        " `v` select · `Esc` close " => " `v` выделить · `Esc` закрыть ",
+        " `y` copy · `r` quote · `Esc` cancel " => {
+            " `y` скопировать · `r` цитировать · `Esc` отмена "
+        }
+        " `v` select · `r` reply · `Esc` close " => {
+            " `v` выделить · `r` ответить · `Esc` закрыть "
+        }
         " Select text " => " Выделение текста ",
         // ui/stickers.rs
         " Stickers " => " Стикеры ",

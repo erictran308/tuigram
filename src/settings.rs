@@ -26,7 +26,8 @@ pub struct Settings {
     pub nerd_font: bool,
     /// Short animations: lights drawing the border of the pane with the
     /// keys when tuigram's window gets focus, popups fading in, new messages
-    /// glowing as they come, and the toast sliding in and out.
+    /// and those gone to (a reply, a pin, what a search lights no word in)
+    /// glowing, and the toast sliding in and out.
     pub animations: bool,
     /// Chats highlighted with `H`, by id.
     pub highlighted_chats: Vec<i64>,

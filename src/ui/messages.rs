@@ -397,7 +397,7 @@ pub fn history(
     };
     let (top, anchor) = match top {
         Some(top) => (top.min(laid.total.saturating_sub(height)), None),
-        None => scroll_top(open, &placed, selected, laid.total, height),
+        None => scroll_top(open, &placed, selected, laid.found, laid.total, height),
     };
     // Once the date of the day at the top has scrolled away, it stays on the
     // first row, in place of the row there; or above it, when that's where
@@ -433,8 +433,8 @@ pub fn history(
     };
     let shown_rows = visible.len();
     frame.render_widget(Paragraph::new(visible), shift(body));
-    // New messages glow, but not where pictures go. Only the pictures in
-    // sight are looked at, since every cell of a glowing bubble asks.
+    // Bubbles glow, but not where pictures go. Only the pictures in sight
+    // are looked at, since every cell of a glowing bubble asks.
     let pane = shift(body);
     let in_sight: Vec<&PhotoSlot> = photos
         .iter()
@@ -447,21 +447,11 @@ pub fn history(
                 && (p.x..p.x + p.cols).contains(&col)
         })
     };
-    // Each photo of an album that came in glows the same bubble: the first
-    // to come, furthest into glowing, is the one drawn.
+    // Each photo of an album glows the same bubble: the last to come, or to
+    // be gone to, is the one drawn.
     let mut glowed = Vec::new();
-    for &(id, elapsed) in glowing {
-        // An album is one bubble, caption and all, so all of it glows.
-        let album = open.messages.get(&id).map_or(0, |m| m.album);
-        let in_bubble = |p: &&Placed| {
-            p.id == id || album != 0 && open.messages.get(&p.id).is_some_and(|m| m.album == album)
-        };
-        let rows = placed
-            .iter()
-            .filter(in_bubble)
-            .map(|p| (p.bubble_start, p.end))
-            .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
-        let Some((start, end)) = rows else {
+    for &(id, elapsed) in glowing.iter().rev() {
+        let Some(Range { start, end }) = bubble_rows(open, &placed, id) else {
             continue;
         };
         if glowed.contains(&start) {
@@ -763,12 +753,26 @@ fn medium_cells(
     (cols.round().max(1.0) as u16, rows.round().max(1.0) as u16)
 }
 
+/// The rows of the bubble message `id` is in: an album of photos is one,
+/// caption and all, but in one of files each has its own.
+fn bubble_rows(open: &OpenChat, placed: &[Placed], id: i64) -> Option<Range<usize>> {
+    let bubble = open.bubble(id);
+    placed
+        .iter()
+        .filter(|p| bubble.iter().any(|&(m, _)| m == p.id))
+        .map(|p| p.bubble_start..p.end)
+        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+}
+
 /// Picks the first visible line: stick to the bottom while following new
 /// messages, otherwise scroll as little as possible to keep the cursor in view.
+/// The message a jump landed on goes in the middle, its match on row
+/// `found`.
 fn scroll_top(
     open: &OpenChat,
     placed: &[Placed],
     selected: Option<&Placed>,
+    found: Option<usize>,
     total: usize,
     height: usize,
 ) -> (usize, Option<ScrollAnchor>) {
@@ -780,7 +784,23 @@ fn scroll_top(
             .map_or(max_top, |p| p.start + anchor.offset),
         _ => max_top,
     };
-    if let Some(sel) = selected {
+    let landed = (open.landed.as_ref())
+        .filter(|l| open.selected == Some(l.id))
+        .and_then(|l| bubble_rows(open, placed, l.id))
+        .zip(selected);
+    if let Some((bubble, sel)) = landed {
+        // A row to spare on each side, which the day's date may take. Too
+        // tall for that, an album still shows the photo gone to.
+        let fits = |rows: &Range<usize>| rows.len() + 2 <= height;
+        let own = sel.bubble_start..sel.end;
+        let middle = match found {
+            _ if fits(&bubble) => (bubble.start + bubble.end) / 2,
+            Some(row) => row,
+            None if fits(&own) => (own.start + own.end) / 2,
+            None => own.start + (height / 2).saturating_sub(1),
+        };
+        top = middle.saturating_sub(height / 2);
+    } else if let Some(sel) = selected {
         // Part way down a bubble taller than the pane under the cursor:
         // only a wheel turn leaves the view there ([`OpenChat::scroll_lines`]).
         let through = open.selected == Some(sel.id)
@@ -814,8 +834,8 @@ fn scroll_top(
 
 /// Measures every loaded message and works out where each goes. With
 /// `gaps`, messages in a block have a row of their bubble's background
-/// between them. Link previews get their picture only with `thumbnails`:
-/// half blocks are too coarse for one a few cells big. `playing` is the
+/// between them. Link previews and lone emoji get their picture only with
+/// `thumbnails`: half blocks are too coarse for a few cells. `playing` is the
 /// voice message playing, if it's in this chat.
 #[allow(clippy::too_many_arguments)]
 fn measure<'a>(
@@ -900,23 +920,21 @@ fn measure<'a>(
         };
         // An album's caption goes under its last photo, as in Telegram,
         // though it belongs to the photo that was sent with it.
-        let caption = match album {
+        let (caption_id, caption) = match album {
             Some(InAlbum {
                 caption: Some((holder_id, holder)),
                 last,
                 ..
             }) => {
                 if last {
-                    Some(holder)
+                    (holder_id, Some(holder))
                 } else {
-                    (holder_id != id).then_some(msg)
+                    (id, (holder_id != id).then_some(msg))
                 }
             }
-            _ => Some(msg),
+            _ => (id, Some(msg)),
         };
-        // A lone emoji's sticker takes the place of its text, unless the
-        // terminal only draws half blocks, too coarse for a few cells.
-        let preview = (msg.preview.as_ref()).filter(|p| p.look != Look::Emoji || thumbnails);
+        let preview = msg.shown_preview(thumbnails);
         let caption = caption.filter(|_| preview.is_none_or(|p| p.look != Look::Emoji));
         let edited = msg.edited || caption.is_some_and(|c| c.edited);
         let pinned = msg.pinned || caption.is_some_and(|c| c.pinned);
@@ -967,7 +985,9 @@ fn measure<'a>(
                 (cols, rows)
             }
         });
-        let matches = caption.map_or(Vec::new(), |c| search::find(&c.text, query));
+        let landed = open.landed.as_ref().filter(|l| caption_id == l.id);
+        let found_at = landed.and_then(|l| l.at.flatten());
+        let matches = caption.map_or(Vec::new(), |c| in_sight(c, search::find(&c.text, query)));
         // An album's reactions go under it, where its time is, whichever
         // photos they're on.
         let reactions = match album {
@@ -1023,6 +1043,7 @@ fn measure<'a>(
             joined,
             bubble,
             service,
+            found_at,
         });
         prev_day = day;
         prev_sticker = sticker;
@@ -1042,6 +1063,7 @@ fn measure<'a>(
         messages: Vec::with_capacity(measured.len()),
         placed: Vec::with_capacity(measured.len()),
         photos: Vec::new(),
+        found: None,
         total: 0,
         width,
     };
@@ -1078,15 +1100,16 @@ fn measure<'a>(
                 stand_in: (photo.look == Look::Emoji).then(|| msg.text.clone()),
             });
         }
+        let under_photo = usize::from(m.bubble.voice.is_some() || m.bubble.file_row.is_some());
+        let text_start = bubble_start + m.bubble.header.rows() + photo_rows + under_photo;
+        if let Some(at) = m.found_at {
+            let line = m.bubble.text.iter().rposition(|&(_, start)| start <= at);
+            laid.found = line.map(|line| text_start + line);
+        }
         // A link preview's picture sits after its bar, under the text.
         if let Some((photo, (cols, rows))) = m.bubble.card_image {
-            let under_photo = usize::from(m.bubble.voice.is_some() || m.bubble.file_row.is_some());
             laid.photos.push(PhotoSlot {
-                line: bubble_start
-                    + m.bubble.header.rows()
-                    + photo_rows
-                    + under_photo
-                    + m.bubble.text.len(),
+                line: text_start + m.bubble.text.len(),
                 x: (bubble_x + 3) as u16,
                 cols,
                 rows,
@@ -1116,6 +1139,8 @@ struct Laid<'a> {
     messages: Vec<(Measured<'a>, usize)>,
     placed: Vec<Placed>,
     photos: Vec<PhotoSlot>,
+    /// The row with the match of `/` in the message landed on.
+    found: Option<usize>,
     /// Rows in all.
     total: usize,
     /// Columns the messages have.
@@ -1254,6 +1279,8 @@ struct Measured<'a> {
     /// A service message's sentence, wrapped, drawn in the middle instead of
     /// the bubble.
     service: Option<Vec<Line<'static>>>,
+    /// Where the match of `/` landed on is in the bubble's text.
+    found_at: Option<usize>,
 }
 
 /// The line over the first unread message, across the pane, on a
@@ -2210,6 +2237,24 @@ impl Paint<'_> {
     }
 }
 
+/// The words found in `msg`'s text that no hidden spoiler has any part of:
+/// lit, or gone to, the others would tell what it hides.
+fn in_sight(msg: &Msg, mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    if !msg.revealed {
+        found.retain(|f| {
+            let over = overlapping(&msg.styles, f.start, f.end, |s| &s.range);
+            !over.iter().any(|s| s.format.spoiler)
+        });
+    }
+    found
+}
+
+/// Where in `msg`'s text the first match of `/` in plain sight is.
+pub fn match_in_sight(msg: &Msg, query: &str) -> Option<usize> {
+    let found = in_sight(msg, search::find(&msg.text, query));
+    Some(found.first()?.start)
+}
+
 /// Splits one wrapped line, which starts at byte `start` of the text, into
 /// spans painted as `paint` says.
 fn line_spans(line: &str, start: usize, paint: &Paint) -> Vec<Span<'static>> {
@@ -2363,6 +2408,7 @@ mod tests {
             date,
             text: text.into(),
             source_text: text.into(),
+            quotable: None,
             preview: None,
             file: None,
             photo: None,
@@ -2395,6 +2441,7 @@ mod tests {
             video_sticker: None,
             service: None,
             mention: false,
+            unread_reactions: false,
             unplayed: false,
             voice_or_video_note: false,
             image_file: None,
@@ -3621,12 +3668,23 @@ mod tests {
         );
         assert_eq!(cell(&buf, "c").fg, Colors::default().code);
 
+        // What a search finds in it isn't lit until it's shown, nor is the
+        // part of it in plain sight.
+        let ask = search::parse("code secret").unwrap();
+        open.search = Some(crate::search::MessageSearch::new("code secret".into(), ask));
+        let lit = |buf: &ratatui::buffer::Buffer| {
+            let found = Colors::default().search;
+            buf.content().iter().filter(|c| c.bg == found).count()
+        };
+        assert_eq!(lit(&render_buffer(&mut open, false, &mut images())), 0);
+
         open.messages.get_mut(&1).unwrap().revealed = true;
         let buf = render_buffer(&mut open, false, &mut images());
         assert!(
             rows(&buf).iter().any(|r| r.contains("bold code secret")),
             "the same width, so nothing moves"
         );
+        assert_eq!(lit(&buf), 11);
     }
 
     #[test]
@@ -3793,6 +3851,17 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert_eq!(lit, "hello", "only the match, in the message's own case");
+    }
+
+    #[test]
+    fn a_letters_marks_are_still_drawn_where_a_match_ends_before_them() {
+        let text = "say tra\u{309} loi";
+        let found = crate::search::find(text, "tra");
+        let line = Line::from(line_spans(text, 0, &paint(&[], &found, &[])));
+        let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 20, 1));
+        ratatui::widgets::Widget::render(Paragraph::new(line), buffer.area, &mut buffer);
+        let row: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(row.trim_end(), text);
     }
 
     #[test]
@@ -4792,35 +4861,44 @@ mod tests {
             chats: &chats,
         };
         let colors = Colors::default();
-        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
-        terminal
-            .draw(|f| {
-                draw(
-                    f,
-                    f.area(),
-                    &mut open,
-                    None,
-                    &names,
-                    &mut images(),
-                    false,
-                    false,
-                    &colors,
-                    true,
-                    None,
-                    // The first photo came first; the caption is the last's.
-                    &[(1, Duration::ZERO)],
-                    &mut None,
-                    &mut Default::default(),
-                    None,
-                )
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let rows = rows_of(buf);
-        let y = rows.iter().position(|r| r.contains("our trip")).unwrap();
-        let x = rows[y].find("our trip").unwrap() as u16;
-        assert_ne!(buf[(x, y as u16)].bg, colors.other_bubble, "{rows:#?}");
+        let mut behind_caption = |glowing: &[(i64, Duration)]| {
+            let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw(
+                        f,
+                        f.area(),
+                        &mut open,
+                        None,
+                        &names,
+                        &mut images(),
+                        false,
+                        false,
+                        &colors,
+                        true,
+                        None,
+                        glowing,
+                        &mut None,
+                        &mut Default::default(),
+                        None,
+                    )
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let rows = rows_of(buf);
+            let y = rows.iter().position(|r| r.contains("our trip")).unwrap();
+            let x = rows[y].find("our trip").unwrap() as u16;
+            buf[(x, y as u16)].bg
+        };
+        // The first photo came first; the caption is the last's.
+        let starting = behind_caption(&[(1, Duration::ZERO)]);
+        assert_ne!(starting, colors.other_bubble);
+        // Gone to its second photo while the first still glows.
+        let nearly = crate::motion::GLOW * 9 / 10;
+        let again = behind_caption(&[(1, nearly), (2, Duration::ZERO)]);
+        assert_eq!(again, starting, "from the start");
     }
+
     #[test]
     fn a_long_chat_name_is_cut_so_telegrams_verdict_still_shows() {
         use crate::chats::{Badge, Peer};

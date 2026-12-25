@@ -2,10 +2,12 @@
 //! search in the open chat, with the filters it can take (`from:@alice
 //! has:photo before:2025-10-01`).
 
+use std::iter::Peekable;
 use std::ops::Range;
 
 use chrono::{Local, NaiveDate};
 use tdlib_rs::enums::SearchMessagesFilter;
+use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
 
 use crate::lang;
 use crate::messages::{Msg, Sender};
@@ -196,8 +198,9 @@ pub fn complete(typed: &str, people: &[String], today: &str) -> Vec<String> {
     }
 }
 
-/// Byte ranges of `text` where `query` appears, ignoring case. In order and
-/// non-overlapping. An empty query matches nothing.
+/// Byte ranges of `text` where `query` appears, ignoring case, widened to
+/// whole graphemes. In order and non-overlapping. An empty query matches
+/// nothing.
 pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
     let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let mut out = Vec::new();
@@ -205,16 +208,35 @@ pub fn find(text: &str, query: &str) -> Vec<Range<usize>> {
         return out;
     }
     let mut next_free = 0;
+    let mut graphemes = text.grapheme_indices(true).peekable();
     for (start, _) in text.char_indices() {
         if start < next_free {
             continue;
         }
         if let Some(end) = match_at(text, start, &query) {
-            out.push(start..end);
-            next_free = end;
+            let found = whole_graphemes(&mut graphemes, start..end);
+            next_free = found.end;
+            out.push(found);
         }
     }
     out
+}
+
+/// `range` widened to whole graphemes: lit apart, a letter's marks wouldn't
+/// be drawn, and an emoji would come in two. `graphemes` are the text's from
+/// the last range on, so that a text is walked through once.
+fn whole_graphemes(graphemes: &mut Peekable<GraphemeIndices>, range: Range<usize>) -> Range<usize> {
+    while graphemes
+        .next_if(|(at, g)| at + g.len() <= range.start)
+        .is_some()
+    {}
+    let start = graphemes.peek().map_or(range.start, |(at, _)| *at);
+    while graphemes
+        .next_if(|(at, g)| at + g.len() < range.end)
+        .is_some()
+    {}
+    let end = graphemes.peek().map_or(range.end, |(at, g)| at + g.len());
+    start..end
 }
 
 /// Whether every word of `query` is somewhere in `text`, in any case and
@@ -561,6 +583,23 @@ mod tests {
 
     fn found<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
         find(text, query).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn what_is_found_takes_letters_with_their_marks_and_emoji_whole() {
+        let whole = |text: &'static str, query| -> Vec<&str> {
+            find(text, query).into_iter().map(|r| &text[r]).collect()
+        };
+        for (text, query, found) in [
+            ("ไปที่นั่น", "ที", "ที่"),
+            ("say tra\u{309} loi", "tra", "tra\u{309}"),
+            ("ok 👍🏽 then", "👍", "👍🏽"),
+            ("a 👩‍💻 here", "💻", "👩‍💻"),
+            ("no trap", "tra", "tra"),
+        ] {
+            assert_eq!(whole(text, query), [found], "{query} in {text}");
+        }
+        assert_eq!(whole("👍🏽 ok 👍", "👍"), ["👍🏽", "👍"]);
     }
 
     #[test]

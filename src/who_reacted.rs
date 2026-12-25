@@ -131,7 +131,7 @@ impl WhoReacted {
     /// the cursor nears the end, with the message it's of. Marks it asked,
     /// as request `request`.
     pub fn page_to_ask(&mut self, request: u32) -> Option<(i64, Option<ReactionKind>, String)> {
-        if self.asking.is_some() || self.failed || self.selected + LOAD_AHEAD < self.rows.len() {
+        if self.asking.is_some() || self.failed || !self.near_end() {
             return None;
         }
         let (message_id, offset) = self.next.clone()?;
@@ -193,9 +193,15 @@ impl WhoReacted {
         self.tabs.len() > 1
     }
 
-    /// TDLib couldn't give the last page asked for.
+    /// The cursor is close enough to the last row to ask for more.
+    fn near_end(&self) -> bool {
+        self.selected + LOAD_AHEAD >= self.rows.len()
+    }
+
+    /// TDLib couldn't give the last page asked for, which moving asks
+    /// again, though not far from the last row.
     pub fn failed(&self) -> bool {
-        self.failed
+        self.failed && self.near_end()
     }
 
     /// Still waiting for the first people of the tab.
@@ -256,6 +262,21 @@ mod tests {
 
     fn page(users: std::ops::RangeInclusive<i64>, next: &str) -> Option<(Vec<Added>, String)> {
         Some((users.map(added).collect(), next.into()))
+    }
+
+    #[test]
+    fn a_refusal_says_to_move_again_only_where_moving_asks() {
+        let mut list = WhoReacted::new(-100, 7, vec![(7, vec![of(heart(), 90)])]);
+        assert!(list.page_to_ask(1).is_some());
+        list.add_page(1, page(1..=50, "next"));
+        list.move_cursor(45);
+        assert!(list.page_to_ask(2).is_some());
+        // Gone back up while the page was on its way.
+        list.move_cursor(-30);
+        list.add_page(2, None);
+        assert!(!list.failed());
+        list.selected = 45;
+        assert!(list.failed());
     }
 
     #[test]
