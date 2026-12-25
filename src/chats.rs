@@ -13,8 +13,8 @@ use tdlib_rs::enums::{
     NotificationSettingsScope, UserStatus,
 };
 use tdlib_rs::types::{
-    self, AccentColor, ChatFolderInfo, ChatNotificationSettings, ChatPermissions, ChatPhotoInfo,
-    ChatPosition, DraftMessage, FormattedText, Message,
+    self, AccentColor, Audio, ChatFolderInfo, ChatNotificationSettings, ChatPermissions,
+    ChatPhotoInfo, ChatPosition, DraftMessage, FormattedText, Message,
 };
 
 use crate::draft::Draft;
@@ -1408,7 +1408,10 @@ fn labeled_text(
             &format!("{}: {}", lang::t("File"), m.document.file_name),
             &words,
         ),
-        MessageContent::MessageAudio(_) => labeled(lang::t("Audio"), &words),
+        MessageContent::MessageAudio(m) => match song_name(&m.audio) {
+            name if name.is_empty() => labeled(lang::t("Audio"), &words),
+            name => labeled(&format!("{}: {name}", lang::t("Audio")), &words),
+        },
         MessageContent::MessageVoiceNote(_) => labeled(lang::t("Voice message"), &words),
         MessageContent::MessageVideoNote(_) => {
             format!("[{}]", lang::t("Video message"))
@@ -1472,6 +1475,16 @@ fn labeled_text(
         // Newer than TDLib: Telegram's own apps may show it.
         MessageContent::MessageUnsupported => format!("[{}]", lang::t("Unsupported message")),
         _ => format!("[{}]", lang::t("Message")),
+    }
+}
+
+/// A song's name as Telegram's apps show it, "Performer – Title", or
+/// whichever of the two it has, else its file's name. Empty with none.
+pub fn song_name(audio: &Audio) -> String {
+    match (audio.performer.as_str(), audio.title.as_str()) {
+        ("", "") => audio.file_name.clone(),
+        ("", name) | (name, "") => name.into(),
+        (performer, title) => format!("{performer} – {title}"),
     }
 }
 

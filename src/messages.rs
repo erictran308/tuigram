@@ -1167,16 +1167,11 @@ fn body_as(content: &MessageContent, outgoing: bool, cover: bool) -> Body {
         }
         C::MessageAudio(m) => {
             let a = &m.audio;
-            let name = if a.title.is_empty() {
-                &a.file_name
-            } else {
-                &a.title
+            let label = match crate::chats::song_name(a) {
+                name if name.is_empty() => lang::t("Audio").into(),
+                name => format!("{}: {}", lang::t("Audio"), text::clean(&name)),
             };
-            body.file = file(
-                a.audio.id,
-                format!("{}: {}", lang::t("Audio"), text::clean(name)),
-                a.audio.local.is_downloading_completed,
-            );
+            body.file = file(a.audio.id, label, a.audio.local.is_downloading_completed);
             body.editable = Editable::Caption { above: false };
         }
         C::MessageVoiceNote(m) => {
@@ -2908,6 +2903,47 @@ pub(crate) mod tests {
             body.file.map(|f| (f.id, f.photo)),
             Some((3, true)),
             "o opens the same file"
+        );
+    }
+
+    #[test]
+    fn a_song_is_named_as_telegrams_apps_name_it() {
+        let song = |performer: &str, title: &str, file_name: &str, caption: &str| {
+            MessageContent::MessageAudio(types::MessageAudio {
+                audio: types::Audio {
+                    duration: 200,
+                    title: title.into(),
+                    performer: performer.into(),
+                    file_name: file_name.into(),
+                    mime_type: "audio/mpeg".into(),
+                    album_cover_minithumbnail: None,
+                    album_cover_thumbnail: None,
+                    external_album_covers: Vec::new(),
+                    audio: types::File::default(),
+                },
+                caption: types::FormattedText {
+                    text: caption.into(),
+                    entities: Vec::new(),
+                },
+            })
+        };
+        for (content, text) in [
+            (
+                song("Nina", "Feeling [Live] Good", "a.mp3", ""),
+                "Nina – Feeling [Live] Good",
+            ),
+            (song("", "Feeling Good", "a.mp3", ""), "Feeling Good"),
+            (song("Nina", "", "a.mp3", ""), "Nina"),
+            (song("", "", "a.mp3", ""), "a.mp3"),
+        ] {
+            let body = body(&content);
+            assert_eq!(body.text, format!("[Audio: {text}]"));
+            assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
+        }
+        assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");
+        assert_eq!(
+            body(&song("Nina", "Sun", "", "hi")).text,
+            "[Audio: Nina – Sun] hi"
         );
     }
 
