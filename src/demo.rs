@@ -183,8 +183,7 @@ async fn show(dir: &Path) -> Result<()> {
         app.images.send_pictures(&mut terminal);
         app.images.fetch(&tg);
         // Popups fade in here too.
-        let open = app.open.as_ref().map(|o| o.chat_id);
-        let frame_at = app.motion.next_frame(tokio::time::Instant::now(), open);
+        let frame_at = app.next_frame(tokio::time::Instant::now());
         tokio::select! {
             _ = tokio::time::sleep_until(frame_at.unwrap_or_else(tokio::time::Instant::now)),
                 if frame_at.is_some() => {}

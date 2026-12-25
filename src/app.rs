@@ -33,8 +33,8 @@ use crate::images::{self, ImageEvent, Images};
 use crate::info::ChatInfo;
 use crate::lang;
 use crate::messages::{
-    Editable, Editing, Link, MediaFile, Msg, OpenChat, Replied, ScrollAnchor, SendState, Sender,
-    https_url, link_host, one_line, web_url,
+    Editable, Editing, Landed, Light, Link, MediaFile, Msg, OpenChat, Replied, ScrollAnchor,
+    SendState, Sender, https_url, link_host, one_line, web_url,
 };
 use crate::motion::{self, Motion};
 use crate::notify::{self, Note, Notifications, Notifier};
@@ -80,7 +80,9 @@ const MEDIA_ROWS_MAX: usize = 500;
 const MIN_LOADED: usize = 30;
 /// Start loading the next page when the cursor gets this close to the end.
 const LOAD_AHEAD: usize = 10;
-
+/// Messages wanted on both sides of the one landed on, or a row each for
+/// half of a taller pane, so there's enough to put it in the middle.
+const LANDING_ROOM: usize = 20;
 /// Rows moved by Ctrl-d / Ctrl-u.
 const HALF_PAGE: isize = 10;
 /// Lines a wheel tick scrolls the message history by.
@@ -1777,8 +1779,7 @@ impl App {
                 .recording
                 .as_ref()
                 .map(|_| Instant::now() + Duration::from_millis(500));
-            let open = self.open.as_ref().map(|o| o.chat_id);
-            let moving = self.motion.next_frame(Instant::now(), open);
+            let moving = self.next_frame(Instant::now());
             let sliding = self
                 .toast
                 .as_ref()
@@ -2575,12 +2576,14 @@ impl App {
                     if self.pane(pane).is_some_and(newer) {
                         self.load_newer_messages(pane);
                     }
+                    self.load_round_landed(pane, false, true);
                 }
                 Page::Newer(_) => {
                     let older = |o: &OpenChat| o.unread_is_older() || short(o);
                     if self.pane(pane).is_some_and(older) {
                         self.load_older_messages(pane);
                     }
+                    self.load_round_landed(pane, true, false);
                 }
                 _ => return,
             }
@@ -2680,6 +2683,7 @@ impl App {
             // With none older left, as in a chat never read.
             self.load_newer_messages(pane);
         }
+        self.load_round_landed(pane, true, true);
     }
 
     /// `failed`, the page asked for, didn't come, or without the message
@@ -3086,12 +3090,10 @@ impl App {
                     // Someone else's glows as it comes in, if it's in sight:
                     // seen, and the view following the newest messages.
                     let in_sight = seen && open.selected.is_none();
-                    // A theme whose bubbles are the background has none to
-                    // glow, so nothing wakes the run loop for it.
-                    let bubbles = self.colors.other_bubble != self.colors.bg;
-                    let glows = theirs && in_sight && bubbles && self.settings.animations;
+                    let bubble = self.colors.bubble_glows(false);
+                    let glows = theirs && in_sight && bubble && self.settings.animations;
                     if glows && open.messages.contains_key(&id) {
-                        self.motion.arrived(open.chat_id, id, Instant::now());
+                        self.motion.glow(open.chat_id, id, Instant::now());
                     }
                 }
             }
@@ -6179,7 +6181,12 @@ impl App {
         };
         if let Some(&id) = search.results.get(index) {
             search.current = Some(index);
-            self.jump_to_message(Pane::Chat, id);
+            // `from:` alone lights no word.
+            let light = match search.ask.words.clone() {
+                words if words.is_empty() => Light::Bubble(words),
+                words => Light::Match(words),
+            };
+            self.land(Pane::Chat, id, light);
         } else if !search.done {
             search.wanted = Some(index);
             if !search.loading {
@@ -6884,13 +6891,14 @@ impl App {
             || (key.code == KeyCode::Char('l') && !grid && !with_ctrl_or_alt(key))
         {
             let id = menu.current().map(|r| r.id);
+            let words = std::mem::take(&mut menu.ask.words);
             self.media_menu = None;
             if let Some(id) = id {
                 // Ctrl-o comes back.
                 if let Some(here) = self.here() {
                     self.jumps.leave(here);
                 }
-                self.jump_to_message(Pane::Chat, id);
+                self.land(Pane::Chat, id, Light::Bubble(words));
             }
             return;
         }
@@ -6958,7 +6966,7 @@ impl App {
                     if let Some(here) = self.here() {
                         self.jumps.leave(here);
                     }
-                    self.jump_to_message(Pane::Chat, id);
+                    self.land(Pane::Chat, id, Light::Bubble(String::new()));
                 }
             }
             // The list follows once TDLib says it's unpinned.
@@ -8240,6 +8248,48 @@ impl App {
         }
     }
 
+    /// When to draw again for what moves in the panes open.
+    pub fn next_frame(&mut self, now: Instant) -> Option<Instant> {
+        let comments = self.comments.as_ref().map(|c| &c.open);
+        let open: Vec<i64> = (self.open.iter().chain(comments))
+            .map(|o| o.chat_id)
+            .collect();
+        self.motion.next_frame(now, &open)
+    }
+
+    /// [`App::jump_to_message`], with the message in the middle of the pane
+    /// and `light` on it for a moment.
+    fn land(&mut self, pane: Pane, id: i64, light: Light) {
+        self.jump_to_message(pane, id);
+        if let Some(open) = self.pane_mut(pane) {
+            open.landed = Some(Landed::new(id, light));
+        }
+        self.load_round_landed(pane, true, true);
+    }
+
+    /// Loads history on whichever side of the message landed on has too
+    /// little to put it in the middle, one page at a time. The `older` or
+    /// `newer` side only if so: not one just refused.
+    fn load_round_landed(&mut self, pane: Pane, older: bool, newer: bool) {
+        let Some(open) = self.pane(pane) else {
+            return;
+        };
+        let Some(id) = (open.landed.as_ref().map(|l| l.id))
+            .filter(|id| open.selected == Some(*id) && open.messages.contains_key(id))
+        else {
+            return;
+        };
+        let before = open.messages.range(..id).count();
+        let after = open.messages.len() - before - 1;
+        let room = LANDING_ROOM.max(usize::from(self.mouse.history.height) / 2);
+        if older && before < room {
+            self.load_older_messages(pane);
+        }
+        if newer && after < room {
+            self.load_newer_messages(pane);
+        }
+    }
+
     /// Enter in the picker: forwards there, or opens it, looking it up
     /// first if it's a username, a link or a contact with no chat yet. Where
     /// nothing can be forwarded it says why, and the picker stays.
@@ -8544,7 +8594,7 @@ impl App {
                         opening: false,
                     });
                 }
-                self.jump_to_message(pane, to);
+                self.land(pane, to, Light::Bubble(String::new()));
             }
             Err(why) => self.status = Some(why.into()),
         }
@@ -16051,7 +16101,7 @@ mod tests {
         open_comments_of_first(&mut app, vec![tdlib_text(-500, 1, "hi")]);
         screen_rows(&mut app, 100);
         assert!(app.comments_popup());
-        let moving = |app: &mut App| app.motion.next_frame(Instant::now(), None).is_some();
+        let moving = |app: &mut App| app.next_frame(Instant::now()).is_some();
         assert!(!moving(&mut app), "as their pane, nothing fades");
         press(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         screen_rows(&mut app, 100);
@@ -18375,7 +18425,7 @@ mod tests {
         let there = tdlib_text(another_chat(&app), 1000 + at, text);
         app.enter_chat(there.chat_id);
         app.focus = Focus::Messages;
-        app.jump_to_message(Pane::Chat, there.id);
+        app.land(Pane::Chat, there.id, Light::Bubble("tokyo".into()));
         its_page_comes(&mut app, there);
         app
     }
@@ -18396,6 +18446,103 @@ mod tests {
         let mut page = page_of(chat_id, 1001..=1060).unwrap();
         page[id as usize - 1001] = there;
         app.on_history((chat_id, None), Page::Around(id), Some(page));
+    }
+
+    /// The rows inside the history's border, and what's lit in the search
+    /// color.
+    fn history_and_lit(app: &mut App) -> (Vec<String>, String) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let pane = app.mouse.history;
+        let rows = (pane.y + 1..pane.bottom() - 1)
+            .map(|y| {
+                (pane.x..pane.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        let lit = (buf.content().iter())
+            .filter(|c| c.bg == app.colors.search)
+            .map(|c| c.symbol())
+            .collect();
+        (rows, lit)
+    }
+
+    /// The history row "Tokyo" is on, and how many rows there are.
+    fn tokyo_row(app: &mut App) -> (usize, usize) {
+        let (rows, _) = history_and_lit(app);
+        let at = rows.iter().position(|r| r.contains("Tokyo"));
+        (at.unwrap_or_else(|| panic!("{rows:#?}")), rows.len())
+    }
+
+    #[test]
+    fn a_message_landed_on_stays_in_the_middle_until_the_view_moves() {
+        let mut app = gone_to("landed-middle", 30, "Landing in Tokyo at nine");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+
+        // The wheel scrolls from there, rather than being pulled back.
+        app.open.as_mut().unwrap().scroll_lines(3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+        assert_eq!(tokyo_row(&mut app).0, at - 3);
+
+        // The next message is in view already, so a key moves only the cursor.
+        let mut app = gone_to("landed-middle-key", 30, "Landing in Tokyo at nine");
+        let (at, _) = tokyo_row(&mut app);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_eq!(tokyo_row(&mut app).0, at);
+        assert!(app.open.as_ref().unwrap().landed.is_none());
+    }
+
+    #[test]
+    fn a_message_landed_on_in_an_album_is_the_one_in_the_middle() {
+        // Photos share a bubble, here taller than the pane; files, here in
+        // an album that isn't, have one each.
+        for (photos, first) in [(true, 1001), (false, 1040)] {
+            let mut app = gone_to("landed-album", 45, "");
+            let open = app.open.as_mut().unwrap();
+            for (&id, msg) in open
+                .messages
+                .range_mut(first..=1045 + 5 * i64::from(photos))
+            {
+                msg.album = 7;
+                msg.preview = photos.then_some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+            }
+            screen(&mut app);
+            let (rows, _) = history_and_lit(&mut app);
+            let open = app.open.as_ref().unwrap();
+            let spans = &open.layout.as_ref().unwrap().spans;
+            let span = |id| *spans.iter().find(|(m, ..)| *m == id).unwrap();
+            let album = span(1045).2 - span(first).1;
+            assert_eq!(album > rows.len(), photos, "{album} rows");
+            let anchor = open.scroll.unwrap();
+            let top = span(anchor.msg_id).1 + anchor.offset;
+            let (_, start, end) = span(1045);
+            let middle = ((start + end) / 2).checked_sub(top).unwrap();
+            assert!(middle.abs_diff(rows.len() / 2) <= 2, "row {middle}");
+        }
+    }
+
+    #[test]
+    fn a_message_to_land_on_that_could_not_be_loaded_leaves_the_view_alone() {
+        let mut app = gone_to("landed-refused-far", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 5, Light::Bubble(String::new()));
+        app.on_history((chat_id, None), Page::Around(5), None);
+        history_and_lit(&mut app);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, None);
+        assert_eq!(open.selected, Some(1030));
+        assert!(open.landed.is_none());
     }
 
     #[test]
@@ -18424,7 +18571,7 @@ mod tests {
             } else {
                 let here = app.here().unwrap();
                 app.jumps.leave(here);
-                app.jump_to_message(Pane::Chat, 400);
+                app.land(Pane::Chat, 400, Light::Bubble(String::new()));
                 app.on_history(place, Page::Around(400), page_of(chat_id, 380..=440));
             }
             press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
@@ -19030,6 +19177,22 @@ mod tests {
     }
 
     #[test]
+    fn with_the_newer_side_refused_the_older_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-newer-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 97);
+        app.on_history(place, Page::Around(97), page_of(place.0, 95..=140));
+        app.load_newer_messages(Pane::Chat);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(97, Light::Match("message".into())));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Newer(140)));
+        app.on_history(place, Page::Newer(140), None);
+        assert_eq!(loading(&app), Some(Page::Older(95)));
+        app.on_history(place, Page::Older(95), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
+    }
+
+    #[test]
     fn a_short_chat_loads_newer_messages_though_the_older_ones_are_refused() {
         let (mut app, place) = just_opened("older-refused");
         let mut open = OpenChat::new(place.0);
@@ -19075,6 +19238,21 @@ mod tests {
         app.on_history(place, Page::Older(1041), page_of(place.0, 941..=1040));
         let open = app.open.as_ref().unwrap();
         assert_eq!((open.messages.len(), open.selected), (120, None));
+    }
+
+    #[test]
+    fn with_the_older_side_refused_the_newer_side_of_a_found_message_still_loads() {
+        let (mut app, place) = just_opened("landed-refused");
+        app.on_history(place, Page::Latest, None);
+        app.jump_to_message(Pane::Chat, 400);
+        app.open.as_mut().unwrap().landed = Some(Landed::new(400, Light::Match("message".into())));
+        app.on_history(place, Page::Around(400), page_of(place.0, 395..=405));
+        let loading = |app: &App| app.open.as_ref().unwrap().loading;
+        assert_eq!(loading(&app), Some(Page::Older(395)));
+        app.on_history(place, Page::Older(395), None);
+        assert_eq!(loading(&app), Some(Page::Newer(405)));
+        app.on_history(place, Page::Newer(405), None);
+        assert_eq!(loading(&app), None, "nor asked for without end");
     }
 
     #[test]
@@ -19215,7 +19393,7 @@ mod tests {
             .unwrap();
         app.enter_chat(forum);
         app.enter_topic(app.forum.as_ref().unwrap().general());
-        app.jump_to_message(Pane::Chat, 400);
+        app.land(Pane::Chat, 400, Light::Bubble(String::new()));
         let place = app.open.as_ref().unwrap().destination();
 
         // The message isn't in General after all.
@@ -19462,6 +19640,248 @@ mod tests {
         app.show_messages(OpenChat::new(chat_id));
         assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
         (app, (chat_id, None))
+    }
+
+    /// A chat with messages 1 to 60 loaded, the cursor on 50, which answers
+    /// 20, "Landing in Tokyo at nine", yours if `mine`. Animations are on.
+    fn answering_far_up(tag: &str, mine: bool) -> App {
+        let (mut app, place) = just_opened(tag);
+        app.settings.animations = true;
+        app.motion = Default::default();
+        let mut page = page_of(place.0, 1..=60).unwrap();
+        page[19] = tdlib_text(place.0, 20, "Landing in Tokyo at nine");
+        page[19].is_outgoing = mine;
+        page[49] = answer(place.0, 50, 20, "at last");
+        app.on_history(place, Page::Latest, Some(page));
+        app.open.as_mut().unwrap().selected = Some(50);
+        screen(&mut app);
+        app
+    }
+
+    /// "Tokyo" far down a text taller than the pane.
+    fn tall_tokyo(above: usize) -> String {
+        format!("{}Tokyo{}", "above\n".repeat(above), "\nbelow".repeat(70))
+    }
+
+    /// A spoiler over `range`.
+    fn spoiler(range: std::ops::Range<usize>) -> crate::messages::Styled {
+        crate::messages::Styled {
+            range,
+            format: crate::messages::Format {
+                spoiler: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_message_taller_than_the_pane_shows_the_first_match_in_plain_sight() {
+        let mut app = gone_to("lands-tall", 30, &format!("tokyo\n{}", tall_tokyo(70)));
+        let open = app.open.as_mut().unwrap();
+        // The view would tell what it hides.
+        open.messages.get_mut(&1030).unwrap().styles = vec![spoiler(0..5)];
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        app.open.as_mut().unwrap().reveal_spoilers(1030);
+        assert_eq!(tokyo_row(&mut app).0, at, "shown, it leaves the view there");
+
+        // With none, it's shown from its top.
+        let text = format!("First{}", "\nbelow".repeat(90));
+        let mut app = gone_to("lands-tall-top", 30, &text);
+        let (rows, _) = history_and_lit(&mut app);
+        let first = rows.iter().position(|r| r.contains("First"));
+        assert!(first.is_some_and(|at| at <= 2), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_tall_message_edited_keeps_its_match_in_the_middle() {
+        let mut app = gone_to("lands-edited", 30, &tall_tokyo(70));
+        let (at, _) = tokyo_row(&mut app);
+        for above in [120, 40] {
+            let open = app.open.as_mut().unwrap();
+            let edited = tdlib_text(open.chat_id, 1030, &tall_tokyo(above));
+            open.set_content(1030, &edited.content);
+            assert_eq!(tokyo_row(&mut app).0, at, "{above} above");
+        }
+    }
+
+    #[test]
+    fn a_match_in_a_tall_caption_is_found_under_its_photo_or_its_album() {
+        for album in [0, 7] {
+            let mut app = gone_to("lands-caption", 30, &tall_tokyo(70));
+            let open = app.open.as_mut().unwrap();
+            // The caption goes under the album's last photo.
+            for id in 1030..=1030 + i64::from(album != 0) {
+                let msg = open.messages.get_mut(&id).unwrap();
+                msg.album = album;
+                msg.preview = Some(crate::messages::Preview {
+                    file_id: id as i32,
+                    width: 800,
+                    height: 600,
+                    thumbnail: None,
+                    look: crate::messages::Look::Photo,
+                });
+                if id != 1030 {
+                    msg.text.clear();
+                    msg.source_text.clear();
+                }
+            }
+            let (at, height) = tokyo_row(&mut app);
+            assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+        }
+    }
+
+    #[test]
+    fn nothing_glows_with_animations_off_or_where_the_bubble_is_the_background() {
+        let moves = |mine: bool, change: fn(&mut App)| {
+            let mut app = answering_far_up("lands-still", mine);
+            change(&mut app);
+            app.land(Pane::Chat, 20, Light::Bubble(String::new()));
+            screen(&mut app);
+            app.next_frame(Instant::now()).is_some()
+        };
+        assert!(moves(true, |_| {}) && moves(false, |_| {}));
+        assert!(!moves(true, |app| app.settings.animations = false));
+        let own_flat: fn(&mut App) = |app| app.colors.own_bubble = app.colors.bg;
+        assert!(!moves(true, own_flat) && moves(false, own_flat));
+    }
+
+    #[test]
+    fn what_a_search_lights_no_word_in_glows() {
+        // A row of the media browser: its word is what a tall one shows.
+        let mut app = answering_far_up("lands-media", false);
+        let open = app.open.as_mut().unwrap();
+        let tall = tdlib_text(open.chat_id, 20, &tall_tokyo(70));
+        open.messages.insert(20, tall.into());
+        let query = "has:photo tokyo";
+        let ask = crate::search::parse(query).unwrap();
+        let mut menu = crate::search::MediaMenu::new(query.into(), ask);
+        menu.rows = vec![crate::search::MediaRow {
+            id: 20,
+            label: "Photo".into(),
+            sender: Sender::User(7),
+            outgoing: false,
+            date: 0,
+            file_id: None,
+            downloaded: false,
+            preview: None,
+            round: false,
+        }];
+        menu.done = true;
+        app.media_menu = Some(menu);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // `/` with nothing but filters.
+        let mut app = answering_far_up("lands-filter", false);
+        let ask = crate::search::parse("from:me").unwrap();
+        let mut search = MessageSearch::new("from:me".into(), ask);
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.open.as_mut().unwrap().search = Some(search);
+        app.go_to_match(0);
+        assert_ne!(behind_tokyo(&mut app), app.colors.other_bubble, "glowing");
+    }
+
+    /// The background behind "Tokyo" in the history.
+    fn behind_tokyo(app: &mut App) -> Color {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let (buf, pane) = (terminal.backend().buffer(), app.mouse.history);
+        let cells =
+            (pane.y..pane.bottom()).flat_map(|y| (pane.x..pane.right()).map(move |x| (x, y)));
+        let starts = |&(x, y): &(u16, u16)| {
+            let word = (0..5).map(|i| buf.cell((x + i, y)).map_or("", |c| c.symbol()));
+            word.collect::<String>() == "Tokyo"
+        };
+        buf[cells.into_iter().find(starts).unwrap()].bg
+    }
+
+    #[test]
+    fn a_reply_and_a_pin_go_to_the_middle_and_their_bubble_glows() {
+        for mine in [false, true] {
+            for pin in [false, true] {
+                let mut app = answering_far_up("lands-glowing", mine);
+                let own = match mine {
+                    true => app.colors.own_bubble,
+                    false => app.colors.other_bubble,
+                };
+                if pin {
+                    let open = app.open.as_mut().unwrap();
+                    // Not "Tokyo" in the bar at the top too.
+                    open.pinned = vec![crate::pins::Pinned::new(20, &open.messages[&19])];
+                }
+                press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+                press(
+                    &mut app,
+                    KeyCode::Char(if pin { 'p' } else { 'd' }),
+                    KeyModifiers::NONE,
+                );
+                if pin {
+                    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                }
+                assert_eq!(app.open.as_ref().unwrap().selected, Some(20));
+                assert_ne!(behind_tokyo(&mut app), own, "glowing");
+                assert!(app.next_frame(Instant::now()).is_some());
+                let (at, height) = tokyo_row(&mut app);
+                assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+                std::thread::sleep(motion::GLOW + motion::FRAME);
+                assert_eq!(behind_tokyo(&mut app), own, "over, and not again");
+                assert_eq!(tokyo_row(&mut app).0, at, "and stays there");
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_goes_to_the_middle_lit_as_before_and_nothing_glows() {
+        let mut app = answering_far_up("lands-match", false);
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        for c in "tokyo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let search = app.open.as_mut().unwrap().search.as_mut().unwrap();
+        (search.results, search.loading, search.done) = (vec![20], false, true);
+        app.go_to_match(0);
+        assert_eq!(behind_tokyo(&mut app), app.colors.search);
+        assert!(app.next_frame(Instant::now()).is_none(), "nothing moves");
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        // Far down a message taller than the pane, the word is what's there.
+        let tall = format!("{}Tokyo{}", "above\n".repeat(70), "\nbelow".repeat(70));
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        let open = app.open.as_mut().unwrap();
+        open.messages
+            .insert(20, tdlib_text(chat_id, 20, &tall).into());
+        app.go_to_match(0);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+    }
+
+    #[test]
+    fn a_comment_gone_to_glows_until_its_done() {
+        let mut app = test_app("comment-glows");
+        app.settings.animations = true;
+        open_comments_of_first(
+            &mut app,
+            vec![
+                tdlib_text(-500, 20, "Landing"),
+                comment_to(21, 20, "at last"),
+            ],
+        );
+        app.comments.as_mut().unwrap().open.selected = Some(21);
+        screen(&mut app);
+        app.motion = Default::default();
+        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(app.comments.as_ref().unwrap().open.selected, Some(20));
+        screen(&mut app);
+        let now = Instant::now();
+        assert!(app.next_frame(now).is_some(), "drawn as it fades");
+        assert_eq!(app.motion.glowing(-500, now).len(), 1);
     }
 
     #[test]
@@ -20332,6 +20752,48 @@ mod tests {
         assert_eq!(app.open.as_ref().unwrap().loading, None);
         comes(&mut app, 2001);
         assert_eq!(app.open.as_ref().unwrap().loading, Some(Page::Latest));
+    }
+
+    #[test]
+    fn a_message_landed_on_near_the_end_of_what_is_loaded_loads_more_round_it() {
+        // The 3rd of 60: older ones come first, then nothing is missing.
+        let mut app = gone_to("landed-edge", 3, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        let place = (open.chat_id, None);
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+        let older = (900..940).map(|id| tdlib_text(place.0, id, "filler"));
+        app.on_history(place, Page::Older(1001), Some(older.collect()));
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
+
+        let app = gone_to("landed-edge-newer", 58, "Landing in Tokyo at nine");
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Newer(1060)));
+
+        // Half of a pane this tall takes more than the 29 before it.
+        let mut app = gone_to("landed-tall-pane", 30, "Landing in Tokyo at nine");
+        assert_eq!(app.open.as_ref().unwrap().loading, None);
+        let mut terminal = Terminal::new(TestBackend::new(120, 100)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        app.load_round_landed(Pane::Chat, true, true);
+        let open = app.open.as_ref().unwrap();
+        assert_eq!(open.loading, Some(Page::Older(1001)));
+    }
+
+    #[test]
+    fn the_wheel_does_not_stop_a_message_on_its_way_from_landing() {
+        let mut app = gone_to("landed-wheel", 30, "Landing in Tokyo at nine");
+        history_and_lit(&mut app);
+        let chat_id = app.open.as_ref().unwrap().chat_id;
+        app.land(Pane::Chat, 530, Light::Bubble(String::new()));
+        history_and_lit(&mut app);
+        app.open.as_mut().unwrap().scroll_lines(3);
+        let mut page = page_of(chat_id, 501..=560).unwrap();
+        page[29] = tdlib_text(chat_id, 530, "Tokyo again");
+        app.on_history((chat_id, None), Page::Around(530), Some(page));
+        let (at, height) = tokyo_row(&mut app);
+        assert!(at.abs_diff(height / 2) <= 1, "row {at} of {height}");
     }
 
     #[test]

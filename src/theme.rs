@@ -447,6 +447,19 @@ pub struct Colors {
     pub pills: bool,
 }
 
+impl Colors {
+    /// Whether a message's bubble, yours if `mine`, can glow: one that is
+    /// the background can't, so nothing should wake the run loop for it.
+    pub fn bubble_glows(&self, mine: bool) -> bool {
+        self.bg
+            != if mine {
+                self.own_bubble
+            } else {
+                self.other_bubble
+            }
+    }
+}
+
 /// The shape of corners, set in `settings.toml`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

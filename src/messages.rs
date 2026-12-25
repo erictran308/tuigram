@@ -1619,6 +1619,39 @@ impl LineLayout {
     }
 }
 
+/// The message a pinned one, a reply or a match of `/` went to. It sits in
+/// the middle of the pane until the cursor or the wheel moves the view.
+pub struct Landed {
+    pub id: i64,
+    pub light: Light,
+    /// It has been on screen, so it doesn't light up again.
+    pub shown: bool,
+    /// Where in its text the match in plain sight was when it came on
+    /// screen, if any was: a spoiler shown later doesn't move the view to
+    /// its own. `None` until looked for, and once it's edited.
+    pub at: Option<Option<usize>>,
+}
+
+/// What lights up for a moment in the message gone to.
+pub enum Light {
+    /// Its bubble: a pinned message, one replied to, or one found with
+    /// nothing lit in it. With what was searched for in it, if anything.
+    Bubble(String),
+    /// Nothing: these words, which `/` found, stay lit anyway.
+    Match(String),
+}
+
+impl Landed {
+    pub fn new(id: i64, light: Light) -> Self {
+        Self {
+            id,
+            light,
+            shown: false,
+            at: None,
+        }
+    }
+}
+
 /// The loaded messages are one unbroken stretch of the history. It usually
 /// runs up to the newest message, but jumping to an old search match starts a
 /// new stretch around it, and scrolling down then loads the newer ones.
@@ -1648,7 +1681,8 @@ pub struct OpenChat {
     /// with the cursor on it: the frame keeps the view there, where a key's
     /// move onto it shows it from its top. Cleared once the cursor moves.
     pub wheeled: Option<i64>,
-
+    /// Where a jump that centers went, until the view moves on.
+    pub landed: Option<Landed>,
     /// The `getChatHistory` request in flight. Pages for any other request are
     /// stale and get dropped.
     pub loading: Option<Page>,
@@ -1751,7 +1785,7 @@ impl OpenChat {
             selected: None,
             scroll: None,
             wheeled: None,
-
+            landed: None,
             layout: None,
             loading: None,
             asked: 0,
@@ -1851,6 +1885,27 @@ impl OpenChat {
         } else {
             self.uploads.remove(&file.id);
         }
+    }
+
+    /// The page with the message [`Self::landed`] goes to is on its way.
+    fn landing(&self) -> bool {
+        (self.landed.as_ref()).is_some_and(|l| self.loading == Some(Page::Around(l.id)))
+    }
+
+    /// Whether the cursor is on the message landed on, now loaded. One the
+    /// cursor left, or that couldn't be loaded, is forgotten.
+    pub fn has_landed(&mut self) -> bool {
+        let Some(id) = self.landed.as_ref().map(|l| l.id) else {
+            return false;
+        };
+        if self.landing() {
+            return false;
+        }
+        let landed = self.selected == Some(id) && self.messages.contains_key(&id);
+        if !landed {
+            self.landed = None;
+        }
+        landed
     }
 
     /// How far the upload of a message's file is, while it's on its way.
@@ -2440,7 +2495,9 @@ impl OpenChat {
         }
         // New spoilers stay hidden until asked for again.
         msg.revealed = false;
-
+        if let Some(landed) = self.landed.as_mut().filter(|l| l.id == message_id) {
+            landed.at = None;
+        }
         if self.viewing == Some(message_id) {
             self.viewing = None;
             self.opening = None;
@@ -2851,7 +2908,11 @@ impl OpenChat {
             .unwrap_or(max_top)
             .min(max_top);
         let top = before.saturating_add_signed(delta).min(max_top);
-
+        // Else the next frame puts the message landed on back in the
+        // middle. One still loading takes the view when it comes.
+        if !self.landing() {
+            self.landed = None;
+        }
         // The anchor keeps the view there while older messages load above.
         let anchor_at = spans.iter().rposition(|(_, start, _)| *start <= top)?;
         let (anchor_id, anchor_start, _) = spans[anchor_at];
@@ -3955,7 +4016,6 @@ pub(crate) mod tests {
         ] {
             let body = body(&content);
             assert_eq!(body.text, format!("[Audio: {text}]"));
-
             assert_eq!(body.file.unwrap().label, format!("Audio: {text}"));
         }
         assert_eq!(body(&song("", "", "", "hi")).text, "[Audio] hi");

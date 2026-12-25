@@ -23,7 +23,7 @@ use crate::complete::Completion;
 use crate::config;
 use crate::images::Images;
 use crate::lang;
-use crate::messages::{Editing, OpenChat, Replied, SendState, Sender};
+use crate::messages::{Editing, Light, OpenChat, Replied, SendState, Sender};
 use crate::notify::Notifications;
 use crate::picker::{ChatPicker, Choice, Purpose};
 use crate::pins::{PinMenu, PinnedMenu};
@@ -4142,6 +4142,23 @@ fn draw_pane(
     ])
     .areas(area);
     let playing = app.player.playback(open.chat_id);
+    // Lit from the first frame it's on, however long its page took to come.
+    if open.has_landed()
+        && let Some(landed) = open.landed.as_mut()
+    {
+        if landed.at.is_none()
+            && let Some(msg) = open.messages.get(&landed.id)
+        {
+            let (Light::Bubble(words) | Light::Match(words)) = &landed.light;
+            landed.at = Some(messages::match_in_sight(msg, words));
+        }
+        let glows = matches!(landed.light, Light::Bubble(_))
+            && (open.messages.get(&landed.id)).is_some_and(|m| app.colors.bubble_glows(m.outgoing));
+        if glows && !landed.shown && app.settings.animations {
+            app.motion.glow(open.chat_id, landed.id, now);
+        }
+        landed.shown = true;
+    }
     // Empty with animations off: nothing is added then, and turning
     // them off clears what was (`Motion::stop`).
     let glowing = app.motion.glowing(open.chat_id, now);

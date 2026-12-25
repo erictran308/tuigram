@@ -1,8 +1,8 @@
 //! Short animations, while `Settings.animations` is on: lights drawing the
 //! border of the pane with the keys when the window gets focus, popups
-//! fading in, new messages from others glowing as they come, and the toast
-//! sliding in and out. Here is when each started; `ui::motion` draws them,
-//! and the run loop wakes for their frames.
+//! fading in, new messages from others and those a pin or a reply went to
+//! glowing, and the toast sliding in and out. Here is when each started;
+//! `ui::motion` draws them, and the run loop wakes for their frames.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -19,7 +19,7 @@ pub const GLOW_FRAME: Duration = Duration::from_millis(50);
 pub const LIGHTS: Duration = Duration::from_millis(1000);
 /// How long a popup takes to fade in.
 pub const POPUP: Duration = Duration::from_millis(150);
-/// How long a new message glows.
+/// How long a new message, or one a pin or a reply went to, glows.
 pub const GLOW: Duration = Duration::from_millis(1500);
 /// How long the toast takes to slide in, and out.
 pub const SLIDE: Duration = Duration::from_millis(200);
@@ -35,9 +35,9 @@ pub struct Motion {
     popup: Option<Instant>,
     /// A popup was up in the last frame drawn.
     popup_was_up: bool,
-    /// Messages from others that just came into the open chat, by chat and
-    /// message id, and when, while they glow.
-    arrived: VecDeque<(i64, i64, Instant)>,
+    /// The messages glowing, by chat and message id, and since when: from
+    /// others, just come into the open chat, or gone to as a reply or a pin.
+    glowing: VecDeque<(i64, i64, Instant)>,
 }
 
 /// How far into `length` something that started `at` is, while it runs.
@@ -75,20 +75,23 @@ impl Motion {
     pub fn stop(&mut self) {
         self.focused = None;
         self.popup = None;
-        self.arrived.clear();
+        self.glowing.clear();
     }
 
-    /// A message from someone else just came into the open chat.
-    pub fn arrived(&mut self, chat_id: i64, message_id: i64, now: Instant) {
-        if self.arrived.len() >= MAX_GLOWING {
-            self.arrived.pop_front();
+    /// A message starts glowing, over again if it was: from someone else and
+    /// just come into the open chat, or gone to as a reply or a pin.
+    pub fn glow(&mut self, chat_id: i64, message_id: i64, now: Instant) {
+        self.glowing
+            .retain(|&(chat, id, _)| (chat, id) != (chat_id, message_id));
+        if self.glowing.len() >= MAX_GLOWING {
+            self.glowing.pop_front();
         }
-        self.arrived.push_back((chat_id, message_id, now));
+        self.glowing.push_back((chat_id, message_id, now));
     }
 
     /// The messages of `chat_id` glowing, and how far into it each is.
     pub fn glowing(&self, chat_id: i64, now: Instant) -> Vec<(i64, Duration)> {
-        self.arrived
+        self.glowing
             .iter()
             .filter(|&&(chat, _, _)| chat == chat_id)
             .filter_map(|&(_, id, at)| Some((id, running(at, GLOW, now)?)))
@@ -97,20 +100,20 @@ impl Motion {
 
     /// When to draw again, while anything moves. Each keeps going a frame
     /// past its length, so the last frame drawn shows it done; then it's
-    /// dropped. Glows of chats other than the one `open` are dropped too:
-    /// they're out of sight.
-    pub fn next_frame(&mut self, now: Instant, open: Option<i64>) -> Option<Instant> {
+    /// dropped. Glows of chats other than those `open`, the chat and its
+    /// comments, are dropped too: they're out of sight.
+    pub fn next_frame(&mut self, now: Instant, open: &[i64]) -> Option<Instant> {
         let moving = |at: Instant, length: Duration, frame: Duration| {
             running(at, length + frame, now).is_some()
         };
         self.focused = self.focused.filter(|&at| moving(at, LIGHTS, FRAME));
         self.popup = self.popup.filter(|&at| moving(at, POPUP, FRAME));
-        self.arrived
-            .retain(|&(chat, _, at)| Some(chat) == open && moving(at, GLOW, GLOW_FRAME));
+        self.glowing
+            .retain(|&(chat, _, at)| open.contains(&chat) && moving(at, GLOW, GLOW_FRAME));
         if self.focused.is_some() || self.popup.is_some() {
             Some(now + FRAME)
         } else {
-            (!self.arrived.is_empty()).then_some(now + GLOW_FRAME)
+            (!self.glowing.is_empty()).then_some(now + GLOW_FRAME)
         }
     }
 }
@@ -165,30 +168,30 @@ mod tests {
         let mut motion = Motion::default();
         let start = Instant::now();
         assert_eq!(motion.popup(true, false, start), None);
-        assert_eq!(motion.next_frame(start, None), None, "no frames to draw");
+        assert_eq!(motion.next_frame(start, &[]), None, "no frames to draw");
         // Turned on while it's up: it came up before, so it doesn't fade.
         assert_eq!(motion.popup(true, true, start + FRAME), None);
-        assert_eq!(motion.next_frame(start + FRAME, None), None);
+        assert_eq!(motion.next_frame(start + FRAME, &[]), None);
     }
 
     #[test]
     fn frames_go_on_until_one_shows_everything_done() {
         let mut motion = Motion::default();
         let start = Instant::now();
-        assert_eq!(motion.next_frame(start, Some(1)), None, "nothing moves");
+        assert_eq!(motion.next_frame(start, &[1]), None, "nothing moves");
         motion.focused = Some(start);
-        motion.arrived(1, 10, start);
-        assert_eq!(motion.next_frame(start, Some(1)), Some(start + FRAME));
+        motion.glow(1, 10, start);
+        assert_eq!(motion.next_frame(start, &[1]), Some(start + FRAME));
         assert_eq!(motion.lights(start + LIGHTS / 2), Some(LIGHTS / 2));
 
         // The lights are done, but the frame showing it may not be drawn.
         let after_lights = start + LIGHTS;
         assert_eq!(motion.lights(after_lights), None);
-        assert!(motion.next_frame(after_lights, Some(1)).is_some());
+        assert!(motion.next_frame(after_lights, &[1]).is_some());
         assert!(motion.focused.is_some());
         let later = after_lights + FRAME;
         assert_eq!(
-            motion.next_frame(later, Some(1)),
+            motion.next_frame(later, &[1]),
             Some(later + GLOW_FRAME),
             "only a glow left, which needs fewer frames"
         );
@@ -197,10 +200,10 @@ mod tests {
         assert_eq!(motion.glowing(1, after_lights), [(10, LIGHTS)]);
         assert!(motion.glowing(2, after_lights).is_empty(), "another chat's");
         assert!(
-            motion.next_frame(start + GLOW, Some(1)).is_some(),
+            motion.next_frame(start + GLOW, &[1]).is_some(),
             "its last frame"
         );
-        assert_eq!(motion.next_frame(start + GLOW + GLOW_FRAME, Some(1)), None);
+        assert_eq!(motion.next_frame(start + GLOW + GLOW_FRAME, &[1]), None);
         assert!(motion.glowing(1, start).is_empty(), "dropped");
     }
 
@@ -208,10 +211,20 @@ mod tests {
     fn leaving_a_chat_stops_its_glows() {
         let mut motion = Motion::default();
         let start = Instant::now();
-        motion.arrived(1, 10, start);
-        assert!(motion.next_frame(start, Some(1)).is_some());
-        assert_eq!(motion.next_frame(start, Some(2)), None, "another chat open");
+        motion.glow(1, 10, start);
+        assert!(motion.next_frame(start, &[1]).is_some());
+        assert_eq!(motion.next_frame(start, &[2]), None, "another chat open");
         assert!(motion.glowing(1, start).is_empty());
+    }
+
+    #[test]
+    fn a_message_gone_to_again_glows_from_the_start_again() {
+        let mut motion = Motion::default();
+        let start = Instant::now();
+        motion.glow(1, 10, start);
+        motion.glow(1, 10, start + GLOW / 2);
+        let glowing = motion.glowing(1, start + GLOW / 2);
+        assert_eq!(glowing, [(10, Duration::ZERO)]);
     }
 
     #[test]
@@ -219,7 +232,7 @@ mod tests {
         let mut motion = Motion::default();
         let now = Instant::now();
         for id in 0..100 {
-            motion.arrived(1, id, now);
+            motion.glow(1, id, now);
         }
         let glowing = motion.glowing(1, now);
         assert_eq!(glowing.len(), MAX_GLOWING);
